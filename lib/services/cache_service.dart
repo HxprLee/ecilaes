@@ -15,6 +15,8 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'song_cache.dart';
 
 class CacheStats {
@@ -45,7 +47,7 @@ class CacheService {
         }
       }
     } catch (e) {
-      print('Error calculating size for $path: $e');
+      debugPrint('Error calculating size for $path: $e');
     }
     return CacheStats(sizeBytes: size, fileCount: count);
   }
@@ -54,7 +56,7 @@ class CacheService {
     final cacheDir = await SongCache.cacheDir;
     return getDirectoryStats(
       '$cacheDir/album_art', 
-      exclude: (f) => f.path.split('/').last.startsWith('playlist_'),
+      exclude: (f) => p.basename(f.path).startsWith('playlist_'),
     );
   }
 
@@ -97,7 +99,7 @@ class CacheService {
           }
         }
       } catch (e) {
-        print('Error clearing directory $path: $e');
+        debugPrint('Error clearing directory $path: $e');
       }
     }
   }
@@ -106,7 +108,7 @@ class CacheService {
     final cacheDir = await SongCache.cacheDir;
     await clearDirectory(
       '$cacheDir/album_art',
-      exclude: (f) => f.path.split('/').last.startsWith('playlist_'),
+      exclude: (f) => p.basename(f.path).startsWith('playlist_'),
     );
   }
 
@@ -127,7 +129,7 @@ class CacheService {
       try {
         await file.delete();
       } catch (e) {
-        print('Error clearing metadata cache: $e');
+        debugPrint('Error clearing metadata cache: $e');
       }
     }
   }
@@ -147,6 +149,17 @@ class CacheService {
     await clearDirectory('$cacheDir/songs');
   }
 
+  /// The mpv demuxer cache — temporary files mpv writes while demuxing.
+  Future<CacheStats> getMpvCacheStats() async {
+    final cacheDir = await SongCache.cacheDir;
+    return getDirectoryStats('$cacheDir/mpv');
+  }
+
+  Future<void> clearMpvCache() async {
+    final cacheDir = await SongCache.cacheDir;
+    await clearDirectory('$cacheDir/mpv');
+  }
+
   Future<void> clearAll() async {
     await clearAlbumArt();
     await clearArtistArt();
@@ -154,6 +167,7 @@ class CacheService {
     await clearMetadata();
     await clearAudioCache();
     await clearYtData();
+    await clearMpvCache();
   }
 }
 

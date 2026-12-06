@@ -14,8 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../signals/audio_signal.dart';
@@ -25,6 +24,10 @@ import '../widgets/components/standard_sliver_list.dart';
 import '../widgets/components/standard_sliver_grid.dart';
 import '../widgets/components/song_tile.dart';
 import '../widgets/components/sliver_page_header.dart';
+import '../widgets/components/thumbnail_tile.dart';
+import '../widgets/components/tile_constants.dart';
+import '../widgets/components/view_toggle_button.dart';
+import '../theme/app_theme_tokens.dart';
 
 class AlbumsScreen extends StatelessWidget {
   const AlbumsScreen({super.key});
@@ -44,14 +47,7 @@ class AlbumsScreen extends StatelessWidget {
               title: 'Albums',
               subtitle: '${albums.length} albums',
               actions: [
-                IconButton(
-                  onPressed: () => audioSignal.isAlbumsGridView.value = !isGrid,
-                  icon: FaIcon(
-                    isGrid ? FontAwesomeIcons.list : FontAwesomeIcons.borderAll,
-                    color: Theme.of(context).colorScheme.secondary,
-                    size: 18,
-                  ),
-                ),
+                ViewToggleButton(isGrid: audioSignal.isAlbumsGridView),
               ],
             ),
             if (isGrid)
@@ -59,7 +55,10 @@ class AlbumsScreen extends StatelessWidget {
                 items: albums,
                 childAspectRatio: 0.8,
                 itemBuilder: (context, album, index) {
-                  final artPath = SongTile.getArtPath(album.firstSongPath, artDir);
+                  final artPath = SongTile.getArtPath(
+                    album.firstSongPath,
+                    artDir,
+                  );
                   return GestureDetector(
                     onTap: () => navigatePush(
                       context,
@@ -69,26 +68,11 @@ class AlbumsScreen extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Expanded(
-                          child: Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                              image: album.hasAlbumArt
-                                  ? DecorationImage(
-                                      image: FileImage(File(artPath)),
-                                      fit: BoxFit.cover,
-                                    )
-                                  : null,
-                            ),
-                            child: !album.hasAlbumArt
-                                ? Center(
-                                    child: Icon(
-                                      Icons.album,
-                                      size: 48,
-                                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.2),
-                                    ),
-                                  )
-                                : null,
+                          child: ThumbnailTile(
+                            imagePath: album.hasAlbumArt ? artPath : null,
+                            fallbackIcon: FontAwesomeIcons.compactDisc,
+                            size: 200,
+                            borderRadius: 12,
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -97,7 +81,7 @@ class AlbumsScreen extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: Theme.of(context).colorScheme.secondary,
+                            color: context.colorScheme.secondary,
                             fontWeight: FontWeight.w600,
                             fontSize: 14,
                           ),
@@ -108,7 +92,7 @@ class AlbumsScreen extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 12,
-                            color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
+                            color: context.subtitleText(),
                           ),
                         ),
                       ],
@@ -121,41 +105,22 @@ class AlbumsScreen extends StatelessWidget {
                 items: albums,
                 emptyMessage: 'No albums found',
                 itemBuilder: (context, album, index) {
-                  final artPath = SongTile.getArtPath(album.firstSongPath, artDir);
+                  final artPath = SongTile.getArtPath(
+                    album.firstSongPath,
+                    artDir,
+                  );
                   return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      vertical: 4,
-                      horizontal: 24,
-                    ),
-                    leading: Container(
-                      width: 48,
-                      height: 48,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(8),
-                        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                        image: album.hasAlbumArt
-                            ? DecorationImage(
-                                image: FileImage(File(artPath)),
-                                fit: BoxFit.cover,
-                              )
-                            : null,
-                      ),
-                      child: !album.hasAlbumArt
-                          ? Center(
-                              child: Icon(
-                                Icons.album,
-                                size: 24,
-                                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.2),
-                              ),
-                            )
-                          : null,
+                    contentPadding: TileConstants.tileContentPadding,
+                    leading: ThumbnailTile(
+                      imagePath: album.hasAlbumArt ? artPath : null,
+                      fallbackIcon: FontAwesomeIcons.compactDisc,
                     ),
                     title: Text(
                       album.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: Theme.of(context).colorScheme.secondary,
+                        color: context.colorScheme.secondary,
                         fontWeight: FontWeight.w600,
                         fontSize: 14,
                       ),
@@ -165,14 +130,14 @@ class AlbumsScreen extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
+                        color: context.subtitleText(),
                         fontSize: 12,
                       ),
                     ),
                     trailing: Icon(
                       Icons.chevron_right,
                       size: 20,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
+                      color: context.mutedText(),
                     ),
                     onTap: () => navigatePush(
                       context,

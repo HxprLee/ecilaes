@@ -15,13 +15,15 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../models/song.dart';
+import '../models/song_extensions.dart';
 import '../signals/settings_signal.dart';
 import '../signals/audio_signal.dart';
 import '../signals/overlay_signal.dart';
-import '../services/YoutubeDatasource.dart';
+import '../services/youtube_datasource.dart';
+import '../services/song_cache.dart';
 import '../services/share_intent_service.dart';
 import 'dialogs/playlist_dialogs.dart';
 import 'components/app_toast.dart';
@@ -62,7 +64,7 @@ void showSongMoreActionsSheet({
             final showLabels = settingsSignal.actionsSheetShowLabels.value;
             final artDir = audioSignal.albumArtDir.value;
 
-            final isYoutube = song.path.startsWith('yt:');
+            final isYoutube = song.isYt;
             final ytThumbnailUrl = isYoutube
                 ? youtubeDatasource.getSongArtworkUrl(song)
                 : null;
@@ -72,7 +74,7 @@ void showSongMoreActionsSheet({
                 song.hasAlbumArt &&
                 artDir != null &&
                 !isYoutube) {
-              final artPath = '$artDir/${song.path.hashCode.abs()}.jpg';
+              final artPath = '$artDir/${SongCache.artFileName(song.path)}';
               final file = File(artPath);
               if (file.existsSync()) {
                 effectiveArt = file;
@@ -223,7 +225,7 @@ Widget _buildQuickAction({
 
   final isSleepTimer = actionId == 'sleep_timer';
   final isSpeed = actionId == 'speed';
-  final isYoutube = song.path.startsWith('yt:');
+  final isYoutube = song.isYt;
   if (actionId == 'start_radio' && !isYoutube) return const SizedBox();
 
   return Container(
@@ -292,7 +294,7 @@ Widget _buildSheetAction({
     return const SizedBox();
   }
 
-  final isYoutube = song.path.startsWith('yt:');
+  final isYoutube = song.isYt;
   if (actionId == 'start_radio' && !isYoutube) return const SizedBox();
 
   if (actionId == 'sleep_timer') {
@@ -427,7 +429,7 @@ ActionInfo? _getActionInfo(String id) {
         onTap: (context, song, _) async {
           try {
             await shareIntentService.shareSong(song);
-            final isLocal = !song.path.startsWith('yt:');
+            final isLocal = !song.isYt;
             ToastService.show(
               isLocal
                   ? 'File path copied to clipboard'

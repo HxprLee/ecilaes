@@ -15,13 +15,15 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:audio_service/audio_service.dart';
 import '../../models/song.dart';
+import '../../models/song_extensions.dart';
 import '../../signals/audio_signal.dart';
 import '../../services/album_art_cache.dart';
-import '../../services/YoutubeDatasource.dart';
+import '../../services/song_cache.dart';
+import '../../services/youtube_datasource.dart';
 
 /// Sticky "Now playing" row at the top of the Up Next section. Renders the
 /// current song with a mini-player style: artwork + title + artist + a small
@@ -201,7 +203,7 @@ class _Artwork extends StatelessWidget {
       size: size * 0.5,
     );
     if (!song.hasAlbumArt) return fallbackIcon;
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       final url = youtubeDatasource.getSongArtworkUrl(song);
       return Image.network(
         url,
@@ -226,7 +228,7 @@ class _Artwork extends StatelessWidget {
     final artDir = audioSignal.albumArtDir.value;
     if (artDir == null) return fallbackIcon;
     return Image.file(
-      File('$artDir/${song.path.hashCode.abs()}.jpg'),
+      File('$artDir/${SongCache.artFileName(song.path)}'),
       fit: BoxFit.cover,
       cacheWidth: (size * 2).toInt(),
       cacheHeight: (size * 2).toInt(),

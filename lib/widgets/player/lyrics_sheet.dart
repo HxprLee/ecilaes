@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
@@ -38,7 +38,7 @@ void showLyricsSheet(BuildContext context) {
     builder: (context) {
       return const LyricsSheet();
     },
-  );
+  ).whenComplete(() => overlaySignal.pop(ActiveOverlay.lyrics));
 }
 
 class LyricsSheet extends StatefulWidget {

@@ -16,7 +16,7 @@
 
 import 'dart:io';
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../signals/audio_signal.dart';
 
 /// A self-contained sliver header that collapses as the user scrolls.
@@ -135,10 +135,17 @@ class _SliverPageHeaderDelegate extends SliverPersistentHeaderDelegate {
     final range = maxExtent - minExtent;
     final progress = range > 0 ? (shrinkOffset / range).clamp(0.0, 1.0) : 0.0;
 
-    // Sync to global signal so header bars can still show the title
+    // Sync to global signal so header bars can still show the title.
+    // The write MUST be deferred to a post-frame callback: writing to a
+    // signal during a build marks its subscribers as dirty, which calls
+    // markNeedsBuild() on their elements while the framework is already in
+    // the middle of a build pass — that throws a SignalEffectException
+    // (inner: "setState() or markNeedsBuild() called during build").
+    // The previous inline write triggered this on every scroll tick.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      audioSignal.headerTitleProgress.value = progress;
-      audioSignal.headerShowBlur.value = progress > 0;
+      if (audioSignal.headerTitleProgress.value != progress) {
+        audioSignal.headerTitleProgress.value = progress;
+      }
     });
 
     // Interpolations
@@ -293,6 +300,8 @@ class _SliverPageHeaderDelegate extends SliverPersistentHeaderDelegate {
         underTextActions != oldDelegate.underTextActions ||
         maxExtent != oldDelegate.maxExtent ||
         minExtent != oldDelegate.minExtent ||
+        topPadding != oldDelegate.topPadding ||
+        maxWidth != oldDelegate.maxWidth ||
         bottom != oldDelegate.bottom ||
         backgroundImage != oldDelegate.backgroundImage;
   }

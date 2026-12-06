@@ -16,10 +16,11 @@
 
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/settings_signal.dart';
+import '../../services/playback_backend.dart';
 import '../../widgets/components/sliver_page_header.dart';
 import '../../widgets/components/settings_section.dart';
 import '../../widgets/components/spinner_widget.dart';
@@ -159,6 +160,52 @@ class PlaybackSection extends StatelessWidget {
                               );
                             }),
                           ],
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    // Playback engine section
+                    const SettingsSectionLabel('Audio Engine'),
+                    SettingsSection(
+                      child: Column(
+                        children: [
+                          SignalBuilder(builder: (context) {
+                            final current = PlaybackEngine.fromStorage(
+                              settingsSignal.playbackEngine.value,
+                            );
+                            return SettingsTile(
+                              title: 'Engine',
+                              subtitle: current == PlaybackEngine.fouca
+                                  ? 'Fouca (Rust) — experimental decoder'
+                                  : 'Just Audio (MPV) — stable',
+                              showLeading: false,
+                              trailing: DropdownButton<PlaybackEngine>(
+                                value: current,
+                                underline: const SizedBox.shrink(),
+                                items: const [
+                                  DropdownMenuItem(
+                                    value: PlaybackEngine.justAudio,
+                                    child: Text('Just Audio'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: PlaybackEngine.fouca,
+                                    child: Text('Fouca'),
+                                  ),
+                                ],
+                                onChanged: (value) async {
+                                  if (value == null) return;
+                                  await settingsSignal.updatePlaybackEngine(
+                                    value.storageValue,
+                                  );
+                                  await audioSignal.audioHandler.setPlaybackEngine(
+                                    value,
+                                  );
+                                },
+                              ),
+                            );
+                          }),
                         ],
                       ),
                     ),

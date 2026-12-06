@@ -15,12 +15,12 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:window_manager/window_manager.dart';
-import 'package:inspire_blur/inspire_blur.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/search_signal.dart';
 import '../../router/routes.dart';
@@ -37,6 +37,7 @@ class WindowTitleBar extends StatefulWidget {
 
 class _WindowTitleBarState extends State<WindowTitleBar> {
   late final TextEditingController _searchController;
+  void Function()? _searchEffectDispose;
 
   @override
   void initState() {
@@ -46,7 +47,7 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
     );
 
     // Sync controller with signal
-    effect(() {
+    _searchEffectDispose = effect(() {
       final query = searchSignal.searchQuery.value;
       if (_searchController.text != query) {
         _searchController.text = query;
@@ -73,6 +74,7 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
 
   @override
   void dispose() {
+    _searchEffectDispose?.call();
     _searchController.dispose();
     super.dispose();
   }
@@ -86,7 +88,6 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
       builder: (context) {
         final expansion = audioSignal.playerExpansion.value;
         final hideContentOpacity = (1 - expansion * 2).clamp(0.0, 1.0);
-        final showBlur = audioSignal.headerShowBlur.value && expansion < 0.1;
 
         return IgnorePointer(
           ignoring: expansion > 0.5,
@@ -96,45 +97,22 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
                     windowManager.startDragging();
                   }
                 : null,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Inspire.backdropBlur(
-                  config: InspireBlurConfig.topToBottom(sigma: 20, extent: 1.0),
-                ),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  decoration: BoxDecoration(
-                    gradient: showBlur
-                        ? LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Theme.of(
-                                context,
-                              ).colorScheme.surface.withValues(alpha: 0.9),
-                              Theme.of(
-                                context,
-                              ).colorScheme.surface.withValues(alpha: 0.0),
-                            ],
-                          )
-                        : null,
-                  ),
-                  child: isDesktop
-                      ? DesktopHeaderBar(
-                          leftOffset: widget.leftOffset,
-                          hideContentOpacity: hideContentOpacity,
-                          expansion: expansion,
-                          searchController: _searchController,
-                        )
-                      : MobileHeaderBar(
-                          leftOffset: widget.leftOffset,
-                          hideContentOpacity: hideContentOpacity,
-                          expansion: expansion,
-                          searchController: _searchController,
-                        ),
-                ),
-              ],
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              decoration: const BoxDecoration(),
+              child: isDesktop
+                  ? DesktopHeaderBar(
+                      leftOffset: widget.leftOffset,
+                      hideContentOpacity: hideContentOpacity,
+                      expansion: expansion,
+                      searchController: _searchController,
+                    )
+                  : MobileHeaderBar(
+                      leftOffset: widget.leftOffset,
+                      hideContentOpacity: hideContentOpacity,
+                      expansion: expansion,
+                      searchController: _searchController,
+                    ),
             ),
           ),
         );

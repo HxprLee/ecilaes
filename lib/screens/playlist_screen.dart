@@ -16,7 +16,7 @@
 
 import 'dart:io';
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../models/playlist.dart';
@@ -24,7 +24,8 @@ import '../router/routes.dart';
 import '../models/song.dart';
 import '../signals/audio_signal.dart';
 import '../utils/navigation.dart';
-import '../widgets/components/app_dialog.dart';
+import '../widgets/components/delete_confirm_dialog.dart';
+import '../widgets/components/detail_page_header.dart';
 import '../widgets/components/sliver_page_header.dart';
 import '../widgets/components/playlist_cover.dart';
 import '../widgets/song_actions_sheet.dart';
@@ -32,6 +33,8 @@ import '../widgets/components/song_list_view.dart';
 import '../widgets/components/standard_sliver_grid.dart';
 import '../widgets/components/song_grid_card.dart';
 import '../widgets/components/song_tile.dart';
+import '../widgets/components/view_toggle_button.dart';
+import '../theme/app_theme_tokens.dart';
 
 class PlaylistScreen extends StatefulWidget {
   final Playlist playlist;
@@ -42,49 +45,27 @@ class PlaylistScreen extends StatefulWidget {
   State<PlaylistScreen> createState() => _PlaylistScreenState();
 }
 
-class _PlaylistScreenState extends State<PlaylistScreen> {
+class _PlaylistScreenState extends State<PlaylistScreen>
+    with DetailHeaderArtBinding<PlaylistScreen> {
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      audioSignal.headerArtCover.value = widget.playlist.imagePath;
-    });
-  }
+  String? get headerArtCoverPath => widget.playlist.imagePath;
 
   @override
-  void dispose() {
-    audioSignal.headerArtCover.value = null;
-    super.dispose();
-  }
+  String? get headerPageTitle => widget.playlist.name;
 
   @override
   Widget build(BuildContext context) {
     return SignalBuilder(
       builder: (context) {
-        // We need to find the current version of this playlist from the signal
-        // because the one passed in the constructor might be stale
-        final currentPlaylist = audioSignal.playlists.value.firstWhere(
-          (p) => p.id == widget.playlist.id,
-          orElse: () => widget.playlist,
-        );
-
-        // Update header art in case it changed (e.g. user set a new cover)
-        if (audioSignal.headerArtCover.value != currentPlaylist.imagePath) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) {
-              audioSignal.headerArtCover.value = currentPlaylist.imagePath;
-            }
-          });
-        }
+        final playlists = audioSignal.playlists.value;
+        final playlistMap = {for (final p in playlists) p.id: p};
+        final currentPlaylist = playlistMap[widget.playlist.id] ?? widget.playlist;
 
         final allSongs = audioSignal.allSongs.value;
-        final songsList = currentPlaylist.songPaths.map((path) {
-          try {
-            return allSongs.firstWhere((s) => s.path == path);
-          } catch (_) {
-            return Song.fromPath(path);
-          }
-        }).toList();
+        final songMap = {for (final s in allSongs) s.path: s};
+        final songsList = currentPlaylist.songPaths
+            .map((path) => songMap[path] ?? Song.fromPath(path))
+            .toList();
 
         final artDir = audioSignal.albumArtDir.value;
         final isGrid = audioSignal.isPlaylistDetailGridView.value;
@@ -108,57 +89,15 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                 );
               }
             } else if (value == 'delete') {
-              showDialog(
+              await DeleteConfirmDialog.show(
                 context: context,
-                useRootNavigator: true,
-                builder: (dialogContext) => AppDialog(
-                  titleIcon: const Icon(
-                    Icons.delete_outline,
-                    color: Colors.red,
-                  ),
-                  title: 'Delete Playlist',
-                  content: Text(
+                title: 'Delete Playlist',
+                message:
                     'Are you sure you want to delete "${currentPlaylist.name}"?',
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
-                  ),
-                  actions: [
-                    OutlinedButton(
-                      onPressed: () => Navigator.pop(dialogContext),
-                      style: OutlinedButton.styleFrom(
-                        side: BorderSide(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.secondary.withValues(alpha: 0.2),
-                        ),
-                        shape: const StadiumBorder(),
-                      ),
-                      child: Text(
-                        'Cancel',
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: Theme.of(context).colorScheme.secondary,
-                        ),
-                      ),
-                    ),
-                    FilledButton(
-                      onPressed: () {
-                        Navigator.pop(dialogContext); // Close dialog
-                        navigateTab(
-                          context,
-                          AppRoutes.playlists,
-                        ); // Go back from screen safely
-                        audioSignal.deletePlaylist(currentPlaylist.id);
-                      },
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Theme.of(context).colorScheme.error,
-                        foregroundColor: Theme.of(context).colorScheme.onError,
-                        shape: const StadiumBorder(),
-                      ),
-                      child: const Text('Delete'),
-                    ),
-                  ],
-                ),
+                onConfirm: () {
+                  navigateTab(context, AppRoutes.playlists);
+                  audioSignal.deletePlaylist(currentPlaylist.id);
+                },
               );
             }
           },
@@ -192,9 +131,7 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
             padding: const EdgeInsets.all(8),
             child: FaIcon(
               FontAwesomeIcons.ellipsisVertical,
-              color: Theme.of(
-                context,
-              ).colorScheme.onSurface.withValues(alpha: 0.54),
+              color: context.unselectedIcon(),
               size: 20,
             ),
           ),
@@ -204,22 +141,12 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
           backgroundColor: Colors.transparent,
           body: CustomScrollView(
             slivers: [
-              // Header
               SliverPageHeader(
                 title: currentPlaylist.name,
                 subtitle: '${songsList.length} songs',
                 actions: [
-                  IconButton(
-                    onPressed: () =>
-                        audioSignal.isPlaylistDetailGridView.value = !isGrid,
-                    icon: FaIcon(
-                      isGrid
-                          ? FontAwesomeIcons.list
-                          : FontAwesomeIcons.borderAll,
-                      color: Theme.of(context).colorScheme.secondary,
-                      size: 18,
-                    ),
-                  ),
+                  ViewToggleButton(
+                      isGrid: audioSignal.isPlaylistDetailGridView),
                 ],
                 leading: PlaylistCover(
                   playlist: currentPlaylist,
@@ -230,14 +157,13 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                 topActions: isSmallScreen ? [moreOptionsMenu] : null,
                 underTextActions: [
                   ElevatedButton.icon(
-                    onPressed: () => audioSignal.playPlaylist(currentPlaylist),
+                    onPressed: () =>
+                        audioSignal.playPlaylist(currentPlaylist),
                     icon: const FaIcon(FontAwesomeIcons.play, size: 14),
                     label: const Text('Play'),
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: Theme.of(context).colorScheme.secondary,
-                      foregroundColor: Theme.of(
-                        context,
-                      ).colorScheme.onSecondary,
+                      backgroundColor: context.colorScheme.secondary,
+                      foregroundColor: context.colorScheme.onSecondary,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 20,
                         vertical: 8,
@@ -255,15 +181,13 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                       shape: const CircleBorder(),
                       padding: const EdgeInsets.all(12),
                       side: BorderSide(
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.secondary.withValues(alpha: 0.3),
+                        color: context.accentBorder(0.3),
                       ),
                     ),
                     child: FaIcon(
                       FontAwesomeIcons.shuffle,
                       size: 14,
-                      color: Theme.of(context).colorScheme.secondary,
+                      color: context.colorScheme.secondary,
                     ),
                   ),
                 ],
@@ -272,7 +196,6 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                     : null,
               ),
 
-              // Song List/Grid
               if (isGrid)
                 StandardSliverGrid<Song>(
                   items: songsList,
@@ -301,9 +224,7 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                       },
                       icon: FaIcon(
                         FontAwesomeIcons.ellipsisVertical,
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.onSurface.withValues(alpha: 0.38),
+                        color: context.mutedText(),
                         size: 16,
                       ),
                     );

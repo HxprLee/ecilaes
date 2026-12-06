@@ -14,11 +14,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../models/song.dart';
 import '../../../signals/search_signal.dart';
-import '../../../services/YoutubeDatasource.dart';
+import '../../../services/youtube_datasource.dart';
 import '../../../widgets/components/standard_sliver_list.dart';
 import '../../../widgets/components/song_tile.dart';
 import '../../../widgets/components/search_skeleton.dart';
@@ -30,8 +30,8 @@ class YouTubeResultsTab extends StatefulWidget {
   final bool isSearching;
   final String query;
   final String? artDirPath;
-  final SearchFilter? currentFilter;
-  final ValueChanged<SearchFilter?> onFilterChanged;
+  final SearchFilterType? currentFilter;
+  final ValueChanged<SearchFilterType?> onFilterChanged;
 
   const YouTubeResultsTab({
     super.key,
@@ -107,7 +107,7 @@ class _YouTubeResultsTabState extends State<YouTubeResultsTab> {
   }
 
   List<Widget> _buildResultsSlivers(BuildContext context) {
-    if (widget.currentFilter == SearchFilter.songs ||
+    if (widget.currentFilter == SearchFilterType.songs ||
         widget.currentFilter == null) {
       return _buildSongsSlivers(context);
     }
@@ -116,7 +116,7 @@ class _YouTubeResultsTabState extends State<YouTubeResultsTab> {
       context,
       results: widget.rawResults,
       isSearching: widget.isSearching,
-      filterType: widget.currentFilter ?? SearchFilter.songs,
+      filterType: widget.currentFilter ?? SearchFilterType.songs,
     );
   }
 

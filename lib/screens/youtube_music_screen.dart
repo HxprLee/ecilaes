@@ -14,28 +14,40 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../signals/audio_signal.dart';
 import '../signals/search_signal.dart';
+import '../models/song.dart';
 import '../router/routes.dart';
-import '../services/YoutubeDatasource.dart';
-import '../theme/app_theme_tokens.dart';
+import '../services/streaming/provider_registry.dart';
 import '../utils/navigation.dart';
+import '../widgets/components/image_card.dart';
+import '../widgets/components/loading_sliver.dart';
+import '../widgets/components/section_title_row.dart';
 import '../widgets/components/sliver_page_header.dart';
 import '../widgets/components/song_tile.dart';
 import '../widgets/components/yt_home_skeleton.dart';
 import '../widgets/song_actions_sheet.dart';
 
 class YoutubeMusicScreen extends StatefulWidget {
-  const YoutubeMusicScreen({super.key});
+  /// The streaming source to display. Defaults to [SongSource.youtubeMusic].
+  /// Each registered provider gets its own home screen at `/<source.name>`.
+  final SongSource source;
+
+  const YoutubeMusicScreen({
+    super.key,
+    this.source = SongSource.youtubeMusic,
+  });
 
   @override
   State<YoutubeMusicScreen> createState() => _YoutubeMusicScreenState();
 }
 
 class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
+  late final StreamingDatasource _ds;
+
   final List<Map<String, dynamic>> _sections = [];
   final List<Map<String, dynamic>> _homeSections = [];
   final List<Map<String, dynamic>> _chartSections = [];
@@ -52,6 +64,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
   @override
   void initState() {
     super.initState();
+    _ds = providerRegistry.datasource(widget.source);
     _scrollController.addListener(_onScroll);
     _loadHome();
   }
@@ -138,16 +151,29 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     // Cache browsed songs so resolveSong can find them later.
     // Only do this for freshly-fetched data to avoid duplicating already-cached entries.
     if (!isFromCache) {
+      final existing = {for (final s in searchSignal.ytBrowseResults.value) s.path};
+      final newSongs = <Song>[];
       for (final section in newSections) {
         final items = section['items'] as List? ?? [];
         for (final item in items) {
           if (item is Map && item['videoId'] != null) {
-            searchSignal.ytBrowseResults.value = [
-              ...searchSignal.ytBrowseResults.value,
-              youtubeDatasource.mapToSong(Map<String, dynamic>.from(item)),
-            ];
+            final song = _ds.mapToSong(Map<String, dynamic>.from(item));
+            if (!existing.contains(song.path)) {
+              newSongs.add(song);
+              existing.add(song.path);
+            }
           }
         }
+      }
+      if (newSongs.isNotEmpty) {
+        searchSignal.ytBrowseResults.value = [
+          ...searchSignal.ytBrowseResults.value,
+          ...newSongs,
+        ];
+        searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+          ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
+          ...newSongs,
+        ];
       }
     }
   }
@@ -155,9 +181,9 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
   Future<void> _loadHome() async {
     // 1. Try to load from cache first for instant UI.
     // Show skeleton while attempting cache (if empty) or fetching fresh.
-    final cachedMoods = await youtubeDatasource.getCachedMoodCategories();
-    final cachedExplore = await youtubeDatasource.getCachedExplore();
-    final cachedSections = await youtubeDatasource.getCachedHomeSections();
+    final cachedMoods = await _ds.getCachedMoodCategories();
+    final cachedExplore = await _ds.getCachedExplore();
+    final cachedSections = await _ds.getCachedHomeSections();
 
     if (cachedMoods != null && cachedExplore != null && cachedSections != null && cachedSections.isNotEmpty) {
       _updateStateWithData(cachedMoods, cachedExplore, cachedSections, isFromCache: true);
@@ -169,10 +195,10 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     // 2. Fetch fresh data in parallel (cache writes are non-awaited).
     try {
       final (moodsData, exploreData) = await (
-        youtubeDatasource.getMoodCategories(),
-        youtubeDatasource.getExplore(),
+        _ds.getMoodCategories(),
+        _ds.getExplore(),
       ).wait;
-      final sections = await youtubeDatasource.getHomeSections();
+      final sections = await _ds.getHomeSections();
       _updateStateWithData(moodsData, exploreData, sections, isFromCache: false);
       _maybePrefetchCharts();
     } catch (e) {
@@ -217,7 +243,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     }
 
     // Show skeleton immediately while we fetch, but only if no cached data.
-    final cached = await youtubeDatasource.getCachedMoodPlaylists(params);
+    final cached = await _ds.getCachedMoodPlaylists(params);
     if (!mounted) return;
     if (cached != null && cached.isNotEmpty) {
       setState(() {
@@ -237,7 +263,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     }
 
     try {
-      final fresh = await youtubeDatasource.getMoodPlaylists(params);
+      final fresh = await _ds.getMoodPlaylists(params);
       if (!mounted || _activeGenreParams != params) return;
       setState(() {
         _sections
@@ -259,17 +285,18 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
 
     try {
       // Use cache first for instant render, then refresh.
-      final cached = await youtubeDatasource.getCachedCharts();
+      final cached = await _ds.getCachedCharts();
       if (mounted && cached != null && cached.isNotEmpty) {
         _appendChartsToHome(cached);
       }
 
-      final fresh = await youtubeDatasource.getCharts();
+      final fresh = await _ds.getCharts();
       if (!mounted) return;
       _appendChartsToHome(fresh);
       setState(() => _isChartsLoading = false);
     } catch (e) {
       if (!mounted) return;
+      _chartsRequested = false;
       setState(() => _isChartsLoading = false);
       debugPrint('Error loading YTM charts: $e');
     }
@@ -335,7 +362,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
       body: CustomScrollView(
         controller: _scrollController,
         slivers: [
-          const SliverPageHeader(title: 'YouTube Music'),
+          SliverPageHeader(title: _ds.displayName),
           if (_moods.isNotEmpty)
             SliverToBoxAdapter(
               child: Padding(
@@ -388,7 +415,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
               child: Center(
                 child: Text(
                   _activeGenreTitle == null
-                      ? 'Failed to load YouTube Music home.'
+                      ? 'Failed to load ${_ds.displayName} home.'
                       : 'No playlists found for $_activeGenreTitle.',
                 ),
               ),
@@ -415,9 +442,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
           ] else if (_isChartsLoading) ...[
             const SliverPadding(
               padding: EdgeInsets.symmetric(vertical: 24),
-              sliver: SliverToBoxAdapter(
-                child: Center(child: CircularProgressIndicator()),
-              ),
+              sliver: LoadingSliver(),
             ),
           ],
 
@@ -451,25 +476,13 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     return SliverMainAxisGroup(
       slivers: [
         SliverToBoxAdapter(
-          child: Padding(
+          child: SectionTitleRow(
+            title: title,
             padding: const EdgeInsets.fromLTRB(24, 32, 8, 16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w500,
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.chevron_right),
-                  onPressed: () => navigatePush(context, AppRoutes.seeMore, extra: {'sectionKey': sectionKey, 'title': title}),
-                ),
-              ],
+            onChevronTap: () => navigatePush(
+              context,
+              AppRoutes.seeMore,
+              extra: {'sectionKey': sectionKey, 'title': title},
             ),
           ),
         ),
@@ -493,7 +506,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                   rawThumbnail = dItem['thumbnail']['url'];
                 }
 
-                final thumbnailUrl = youtubeDatasource.transformThumbnail(rawThumbnail ?? '');
+                final thumbnailUrl = _ds.transformThumbnail(rawThumbnail ?? '');
                 
                 final String itemTitle = dItem['title'] ?? dItem['name'] ?? 'Unknown';
                 
@@ -505,10 +518,10 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                   itemSubtitle = dItem['subtitle'] ?? '';
                 }
 
-                return _YtmCard(
+                return ImageCard.square(
                   title: itemTitle,
                   subtitle: itemSubtitle,
-                  thumbnailUrl: thumbnailUrl,
+                  imageUrl: thumbnailUrl,
                   onTap: () => _onItemTap(context, dItem, itemTitle, thumbnailUrl),
                 );
               },
@@ -528,25 +541,13 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     return SliverMainAxisGroup(
       slivers: [
         SliverToBoxAdapter(
-          child: Padding(
+          child: SectionTitleRow(
+            title: title,
             padding: const EdgeInsets.fromLTRB(24, 32, 8, 16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w500,
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.chevron_right),
-                  onPressed: () => navigatePush(context, AppRoutes.seeMore, extra: {'sectionKey': sectionKey, 'title': title}),
-                ),
-              ],
+            onChevronTap: () => navigatePush(
+              context,
+              AppRoutes.seeMore,
+              extra: {'sectionKey': sectionKey, 'title': title},
             ),
           ),
         ),
@@ -567,7 +568,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                   width: width,
                   child: Column(
                     children: chunk.map((dItem) {
-                      final song = youtubeDatasource.mapToSong(dItem);
+                      final song = _ds.mapToSong(dItem);
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 8.0),
                         child: SongTile(
@@ -594,106 +595,39 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     final browseId = dItem['browseId']?.toString() ?? '';
     final playlistId = dItem['playlistId']?.toString() ?? '';
     final videoId = dItem['videoId']?.toString() ?? '';
+    final basePath = '/${widget.source.name}';
 
     // Song/video: check videoId first because items like "Listen again" can have
     // both videoId and playlistId, and playlistId should not take priority.
     if (videoId.isNotEmpty) {
-      final song = youtubeDatasource.mapToSong(dItem);
+      final song = _ds.mapToSong(dItem);
       searchSignal.ytBrowseResults.value = [
         ...searchSignal.ytBrowseResults.value,
+        song,
+      ];
+      searchSignal.streamingBrowseResults[widget.source]!.value = [
+        ...searchSignal.streamingBrowseResults[widget.source]!.value,
         song,
       ];
       audioSignal.playSong(song);
     } else if (browseId.startsWith('MPRE')) {
       // It's an album
-      navigatePush(context, '${AppRoutes.youtube}/album/${Uri.encodeComponent(browseId)}',
+      navigatePush(context, '$basePath/album/${Uri.encodeComponent(browseId)}',
         extra: {'title': title, 'thumbnailUrl': thumbnailUrl});
     } else if (browseId.startsWith('UC') || browseId.startsWith('MPLA')) {
       // It's an artist
-      navigatePush(context, '${AppRoutes.youtube}/artist/${Uri.encodeComponent(browseId)}',
+      navigatePush(context, '$basePath/artist/${Uri.encodeComponent(browseId)}',
         extra: {'name': title, 'thumbnailUrl': thumbnailUrl});
     } else if (playlistId.isNotEmpty) {
       // It's a playlist
-      navigatePush(context, '${AppRoutes.youtube}/playlist/${Uri.encodeComponent(playlistId)}',
+      navigatePush(context, '$basePath/playlist/${Uri.encodeComponent(playlistId)}',
         extra: {'title': title, 'thumbnailUrl': thumbnailUrl});
     } else if (browseId.isNotEmpty) {
       // Generic browse — try as playlist (some community playlists are VL prefixed)
       String cleanId = browseId;
       if (cleanId.startsWith('VL')) cleanId = cleanId.substring(2);
-      navigatePush(context, '${AppRoutes.youtube}/playlist/${Uri.encodeComponent(cleanId)}',
+      navigatePush(context, '$basePath/playlist/${Uri.encodeComponent(cleanId)}',
         extra: {'title': title, 'thumbnailUrl': thumbnailUrl});
     }
-  }
-}
-
-class _YtmCard extends StatelessWidget {
-  final String title;
-  final String subtitle;
-  final String thumbnailUrl;
-  final VoidCallback onTap;
-
-  const _YtmCard({
-    required this.title,
-    required this.subtitle,
-    required this.thumbnailUrl,
-    required this.onTap,
-  });
-
-  Color _placeholderIconColor(BuildContext context) {
-    if (context.isMaterial3) {
-      return context.colorScheme.onSurface.withValues(alpha: 0.2);
-    }
-    return Colors.white24;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: SizedBox(
-        width: 160,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            AspectRatio(
-              aspectRatio: 1,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: thumbnailUrl.isNotEmpty
-                    ? Image.network(
-                        thumbnailUrl,
-                        fit: BoxFit.cover,
-                        errorBuilder: (context, error, stackTrace) => Container(
-                          color: Colors.grey[900],
-                          child: Icon(Icons.music_note, color: _placeholderIconColor(context),),
-                        ),
-                      )
-                    : Container(color: Colors.grey[900]),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.secondary,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.6),
-                fontSize: 12,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }

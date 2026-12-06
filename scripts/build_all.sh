@@ -103,6 +103,11 @@ if ! $skip_linux; then
     flutter build linux --release "${FLUTTER_ARGS[@]}"
   fi
 
+  # The fouca Rust library ships next to the executable. Build it after the
+  # Flutter build so the bundle directory already exists.
+  echo "=== Building fouca (Rust engine) ==="
+  bash "$SCRIPT_DIR/build_fouca.sh" release
+
   if [[ ! -d "$RELEASE_BUNDLE" ]]; then
     echo "Error: Linux release bundle not found at $RELEASE_BUNDLE"
     echo "Run without --skip-build or 'flutter build linux --release' first."

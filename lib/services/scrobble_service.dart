@@ -26,8 +26,8 @@ class ScrobbleService {
 
   // Public Last.fm API keys (using common open source keys for simplicity,
   // users can provide their own if needed)
-  static const String _apiKey = 'f1cd2958ec7ec91d29d8975a898a9d15'; // Dummy public key
-  static const String _sharedSecret = '0b86556e9cffc16ed5b0789766cd591c'; // Dummy secret
+  static const String _apiKey = 'f1cd2958ec7ec91d29d8975a898a9d15';
+  static const String _sharedSecret = '0b86556e9cffc16ed5b0789766cd591c';
   static const String _apiUrl = 'https://ws.audioscrobbler.com/2.0/';
 
   String _generateSignature(Map<String, String> params) {
@@ -48,17 +48,19 @@ class ScrobbleService {
       final params = {
         'method': 'auth.getMobileSession',
         'username': username,
-        'password': password, // Last.fm wants plaintext password here, MD5 is generated internally by them or sent in SSL. Wait, it needs to be sent as password.
+        'password': md5.convert(utf8.encode(password)).toString(),
         'api_key': _apiKey,
       };
-      
+
       params['api_sig'] = _generateSignature(params);
       params['format'] = 'json';
 
-      final response = await http.post(
-        Uri.parse(_apiUrl),
-        body: params,
-      );
+      final response = await http
+          .post(
+            Uri.parse(_apiUrl),
+            body: params,
+          )
+          .timeout(const Duration(seconds: 5));
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -93,11 +95,13 @@ class ScrobbleService {
       params['api_sig'] = _generateSignature(params);
       params['format'] = 'json';
 
-      final response = await http.post(
-        Uri.parse(_apiUrl),
-        body: params,
-      );
-      
+      final response = await http
+          .post(
+            Uri.parse(_apiUrl),
+            body: params,
+          )
+          .timeout(const Duration(seconds: 5));
+
       if (response.statusCode != 200) {
         debugPrint('Last.fm NowPlaying Error: ${response.body}');
       }
@@ -123,10 +127,12 @@ class ScrobbleService {
       params['api_sig'] = _generateSignature(params);
       params['format'] = 'json';
 
-      final response = await http.post(
-        Uri.parse(_apiUrl),
-        body: params,
-      );
+      final response = await http
+          .post(
+            Uri.parse(_apiUrl),
+            body: params,
+          )
+          .timeout(const Duration(seconds: 5));
 
       if (response.statusCode != 200) {
         debugPrint('Last.fm Scrobble Error: ${response.body}');

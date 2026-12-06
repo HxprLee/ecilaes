@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../models/song.dart';
@@ -23,9 +23,11 @@ import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
 import '../../signals/queue_signal.dart' as q;
 import '../../services/album_art_cache.dart';
-import '../../services/YoutubeDatasource.dart';
+import '../../services/song_cache.dart';
+import '../../services/youtube_datasource.dart';
 import '../../theme/app_theme_tokens.dart';
 import '../components/flyout_sheet.dart';
+import '../components/delete_confirm_dialog.dart';
 import '../../widgets/dialogs/playlist_dialogs.dart';
 import '../../widgets/dialogs/song_info_dialog.dart';
 
@@ -213,31 +215,17 @@ class _QueueListCoreState extends State<QueueListCore> {
   void _confirmClearHistory(BuildContext context) {
     overlaySignal.push(ActiveOverlay.clearHistoryConfirm);
 
-    showDialog(
+    DeleteConfirmDialog.show(
       context: context,
-      useRootNavigator: true,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Clear History?'),
-        content: const Text('This will remove all songs from history.'),
-        actions: [
-          TextButton(
-            onPressed: () {
-              overlaySignal.pop(ActiveOverlay.clearHistoryConfirm);
-              Navigator.pop(ctx);
-            },
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () {
-              overlaySignal.pop(ActiveOverlay.clearHistoryConfirm);
-              Navigator.pop(ctx);
-              q.queueSignal.clearHistory();
-            },
-            child: const Text('Clear'),
-          ),
-        ],
-      ),
-    );
+      title: 'Clear History?',
+      message: 'This will remove all songs from history.',
+      confirmLabel: 'Clear',
+      onConfirm: () {
+        q.queueSignal.clearHistory();
+      },
+    ).whenComplete(() {
+      overlaySignal.pop(ActiveOverlay.clearHistoryConfirm);
+    });
   }
 
 }
@@ -594,7 +582,6 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
               label: 'Play now',
               onTap: () {
                 Navigator.pop(ctx);
-                overlaySignal.pop(ActiveOverlay.unknown);
                 audioSignal.playSong(song);
               },
             ),
@@ -603,7 +590,6 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
               label: 'Move to top',
               onTap: () {
                 Navigator.pop(ctx);
-                overlaySignal.pop(ActiveOverlay.unknown);
                 q.queueSignal.moveToTop(song.path);
               },
             ),
@@ -612,7 +598,6 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
               label: 'Remove from queue',
               onTap: () {
                 Navigator.pop(ctx);
-                overlaySignal.pop(ActiveOverlay.unknown);
                 audioSignal.removeFromUpNext(queueIndex);
               },
             ),
@@ -621,7 +606,6 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
               label: 'Add to playlist',
               onTap: () {
                 Navigator.pop(ctx);
-                overlaySignal.pop(ActiveOverlay.unknown);
                 PlaylistPickerDialog.show(context, song: song);
               },
             ),
@@ -630,7 +614,6 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
               label: 'Song info',
               onTap: () {
                 Navigator.pop(ctx);
-                overlaySignal.pop(ActiveOverlay.unknown);
                 showSongInfoDialog(context, song);
               },
             ),
@@ -638,7 +621,7 @@ class _AnimatedUpNextListState extends State<_AnimatedUpNextList> {
           ],
         ),
       ),
-    );
+    ).whenComplete(() => overlaySignal.pop(ActiveOverlay.unknown));
   }
 
   @override
@@ -1170,7 +1153,7 @@ class _Artwork extends StatelessWidget {
 
     if (!song.hasAlbumArt) return fallbackIcon;
 
-    if (song.path.startsWith('yt:')) {
+    if (song.isStreaming) {
       final url = youtubeDatasource.getSongArtworkUrl(song);
       return Image.network(
         url,
@@ -1199,7 +1182,7 @@ class _Artwork extends StatelessWidget {
 
     final artDir = audioSignal.albumArtDir.value;
     if (artDir == null) return fallbackIcon;
-    final artPath = '$artDir/${song.path.hashCode.abs()}.jpg';
+    final artPath = '$artDir/${SongCache.artFileName(song.path)}';
     return Image.file(
       File(artPath),
       fit: BoxFit.cover,

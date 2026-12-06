@@ -16,7 +16,7 @@
 
 import 'dart:io';
 import 'package:bitsdojo_window/bitsdojo_window.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:window_manager/window_manager.dart';
@@ -32,7 +32,7 @@ import '../../../utils/navigation.dart';
 import '../../components/playlist_cover.dart';
 
 class DesktopHeaderBar extends StatefulWidget {
-  static _DesktopHeaderBarState? current;
+  static DesktopHeaderBarState? current;
 
   final double leftOffset;
   final double hideContentOpacity;
@@ -48,10 +48,10 @@ class DesktopHeaderBar extends StatefulWidget {
   });
 
   @override
-  State<DesktopHeaderBar> createState() => _DesktopHeaderBarState();
+  State<DesktopHeaderBar> createState() => DesktopHeaderBarState();
 }
 
-class _DesktopHeaderBarState extends State<DesktopHeaderBar> {
+class DesktopHeaderBarState extends State<DesktopHeaderBar> {
   final FocusNode _searchFocusNode = FocusNode();
   final LayerLink _layerLink = LayerLink();
   OverlayEntry? _overlayEntry;

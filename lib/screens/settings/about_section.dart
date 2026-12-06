@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
@@ -44,17 +44,19 @@ class AboutSection extends StatelessWidget {
                     Center(
                       child: Column(
                         children: [
-                          SignalBuilder(builder: (context) {
-                            return SvgPicture.asset(
-                              'assets/app_icon.svg',
-                              width: 100,
-                              height: 100,
-                              colorFilter: ColorFilter.mode(
-                                Theme.of(context).colorScheme.secondary,
-                                BlendMode.srcIn,
-                              ),
-                            );
-                          }),
+                          SignalBuilder(
+                            builder: (context) {
+                              return SvgPicture.asset(
+                                'assets/app_icon.svg',
+                                width: 100,
+                                height: 100,
+                                colorFilter: ColorFilter.mode(
+                                  Theme.of(context).colorScheme.secondary,
+                                  BlendMode.srcIn,
+                                ),
+                              );
+                            },
+                          ),
                           const SizedBox(height: 20),
                           Text(
                             'ecilaes',
@@ -113,7 +115,8 @@ class AboutSection extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 24),
-                    SignalBuilder(builder: (context) =>
+                    SignalBuilder(
+                      builder: (context) =>
                           SizedBox(height: audioSignal.reservedHeight.value),
                     ),
                   ],

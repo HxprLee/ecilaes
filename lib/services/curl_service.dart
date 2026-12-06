@@ -115,10 +115,22 @@ class CurlService {
     // Without this, a stalled `Process.run` Future never resolves.
     final proc = await Process.start('curl', args);
     try {
-      final exitCode = await proc.exitCode
-          .timeout(const Duration(seconds: 15));
-      final stdout = await proc.stdout.transform(utf8.decoder).join();
-      final stderr = await proc.stderr.transform(utf8.decoder).join();
+      // The pipes must be drained BEFORE waiting for the exit code. curl
+      // writes ~600KB to stdout; the OS pipe buffer is 64KB, so curl blocks
+      // on write until the reader drains it. Awaiting exitCode first
+      // deadlocks until the timeout.
+      //
+      // The timeout covers the whole read, not just the exit code, so a curl
+      // that hangs without writing is still bounded.
+      final result = await Future.wait([
+        proc.stdout.transform(utf8.decoder).join(),
+        proc.stderr.transform(utf8.decoder).join(),
+      ]).timeout(const Duration(seconds: 15));
+      final exitCode = await proc.exitCode.timeout(
+        const Duration(seconds: 15),
+      );
+      final stdout = result[0];
+      final stderr = result[1];
 
       if (exitCode != 0) {
         throw Exception('curl failed with exit code $exitCode: $stderr');

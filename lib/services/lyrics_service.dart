@@ -22,6 +22,7 @@ import 'dart:io';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import '../signals/settings_signal.dart';
 import 'song_cache.dart';
+import '../models/song_extensions.dart';
 
 /// Service to fetch lyrics from embedded metadata or online sources.
 class LyricsService {
@@ -29,8 +30,18 @@ class LyricsService {
   factory LyricsService() => _instance;
   LyricsService._internal();
 
-  // In-memory cache to avoid redundant lookups within a session
+  // In-memory cache to avoid redundant lookups within a session.
+  // Evict oldest entries when the cache exceeds 5000 entries.
+  static const int _maxCacheSize = 5000;
   final Map<String, String?> _cache = {};
+
+  void _cachePut(String key, String? value) {
+    if (_cache.length >= _maxCacheSize) {
+      // Evict the first (oldest) entry.
+      _cache.remove(_cache.keys.first);
+    }
+    _cache[key] = value;
+  }
 
   Future<String> get _cacheDir async {
     final baseDir = await SongCache.cacheDir;
@@ -61,13 +72,13 @@ class LyricsService {
     }
 
     // 2. Try embedded lyrics from metadata using audio_metadata_reader
-    if (!path.startsWith('yt:')) {
+    if (!path.isStreaming) {
       try {
         final metadata = readMetadata(File(path), getImage: false);
         final embeddedLyrics = metadata.lyrics;
         if (embeddedLyrics != null && embeddedLyrics.trim().isNotEmpty) {
           debugPrint('LyricsService: Found embedded lyrics');
-          _cache[path] = embeddedLyrics;
+          _cachePut(path, embeddedLyrics);
           return embeddedLyrics;
         }
       } catch (e) {
@@ -81,7 +92,7 @@ class LyricsService {
       final file = File('$dir/${_getCacheFilename(path)}');
       if (await file.exists()) {
         final content = await file.readAsString();
-        _cache[path] = content;
+        _cachePut(path, content);
         debugPrint('LyricsService: Found lyrics in persistent cache');
         return content;
       }
@@ -114,7 +125,7 @@ class LyricsService {
         try {
           final result = await fetcher();
           if (result != null && result.trim().isNotEmpty) {
-            _cache[path] = result;
+            _cachePut(path, result);
             _saveToFileCache(path, result);
             return result;
           }
@@ -124,7 +135,7 @@ class LyricsService {
       }
     }
 
-    _cache[path] = null;
+    _cachePut(path, null);
     return null;
   }
 
@@ -226,7 +237,7 @@ class LyricsService {
 
     // 1. Search for candidates
     final searchUrl =
-        'http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=$keyword&duration=$durationMs&hash=';
+        'https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=$keyword&duration=$durationMs&hash=';
 
     debugPrint(
       'LyricsService: Searching KuGou for "$cleanArtist - $cleanTitle"',
@@ -251,7 +262,7 @@ class LyricsService {
 
         // 2. Download lyrics
         final downloadUrl =
-            'http://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$accesskey&fmt=lrc&charset=utf8';
+            'https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$accesskey&fmt=lrc&charset=utf8';
 
         debugPrint('LyricsService: Downloading from KuGou id=$id');
 
@@ -283,8 +294,10 @@ class LyricsService {
     final cleanTitle = _cleanQuery(title);
     final cleanArtist = _cleanQuery(artist);
 
-    final query = Uri.encodeQueryComponent('a=$cleanArtist&s=$cleanTitle');
-    final url = 'https://better-lyrics.vercel.app/api/getLyrics?$query';
+    final url = Uri.https('better-lyrics.vercel.app', '/api/getLyrics', {
+      'a': cleanArtist,
+      's': cleanTitle,
+    });
 
     debugPrint(
       'LyricsService: Searching BetterLyrics for "$cleanArtist - $cleanTitle"',
@@ -292,7 +305,7 @@ class LyricsService {
 
     try {
       final response = await http
-          .get(Uri.parse(url), headers: {'User-Agent': 'Ecilaes/1.0.0 (https://github.com/hxprlee/ecilaes)'})
+          .get(url, headers: {'User-Agent': 'Ecilaes/1.0.0 (https://github.com/hxprlee/ecilaes)'})
           .timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
@@ -316,19 +329,14 @@ class LyricsService {
         .trim();
   }
 
-  /// Convert plain text lyrics to a basic LRC format
-  /// Each line gets a timestamp spaced 5 seconds apart (approximation)
-  String _plainToLrc(String plain) {
-    final lines = plain.split('\n');
-    final buffer = StringBuffer();
-    for (int i = 0; i < lines.length; i++) {
-      final seconds = i * 5;
-      final min = (seconds ~/ 60).toString().padLeft(2, '0');
-      final sec = (seconds % 60).toString().padLeft(2, '0');
-      buffer.writeln('[$min:$sec.00] ${lines[i]}');
-    }
-    return buffer.toString();
-  }
+/// Plain text lyrics are returned as-is. The lyrics view auto-detects
+/// whether the input contains LRC timestamps; without timestamps it
+/// renders in plain-text mode (no auto-scroll). Previously we wrapped
+/// plain lyrics in synthetic 5-second-spaced LRC timestamps which made
+/// the view auto-scroll on a fabricated timeline.
+String _plainToLrc(String plain) {
+  return plain;
+}
 
   /// Clear the in-memory cache (e.g., on library rescan)
   void clearCache() {
@@ -356,8 +364,12 @@ class LyricLine {
 
 /// Simple LRC parser
 List<LyricLine> parseLyrics(String lyrics) {
+  // Strip BOM if present
+  lyrics = lyrics.replaceAll('\uFEFF', '');
+
   final lines = <LyricLine>[];
-  final regex = RegExp(r'\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)');
+  // Allow 1-2 digit minutes for real-world LRC files
+  final regex = RegExp(r'\[(\d{1,2}):(\d{2})\.(\d{2,3})\](.*)');
 
   for (final line in lyrics.split('\n')) {
     final match = regex.firstMatch(line);

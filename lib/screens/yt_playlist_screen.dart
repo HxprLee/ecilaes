@@ -14,16 +14,20 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../signals/audio_signal.dart';
 import '../signals/search_signal.dart';
 import '../models/song.dart';
-import '../services/YoutubeDatasource.dart';
-import '../widgets/components/sliver_page_header.dart';
+import '../services/youtube_datasource.dart';
+import '../widgets/components/detail_page_header.dart';
+import '../widgets/components/empty_sliver.dart';
+import '../widgets/components/loading_sliver.dart';
 import '../widgets/components/song_list_view.dart';
+import '../widgets/components/view_toggle_button.dart';
 import '../widgets/song_actions_sheet.dart';
+import '../theme/app_theme_tokens.dart';
 
 class YtPlaylistScreen extends StatefulWidget {
   final String playlistId;
@@ -41,31 +45,28 @@ class YtPlaylistScreen extends StatefulWidget {
   State<YtPlaylistScreen> createState() => _YtPlaylistScreenState();
 }
 
-class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
+class _YtPlaylistScreenState extends State<YtPlaylistScreen>
+    with DetailHeaderArtBinding<YtPlaylistScreen> {
   Map<String, dynamic> _playlistData = {};
   bool _loading = true;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      audioSignal.headerPageTitle.value = widget.title;
-      final thumb = widget.thumbnailUrl;
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
-    });
-    _load();
+  bool get headerArtCoverIsNetwork => true;
+
+  @override
+  String? get headerArtCoverPath {
+    final thumb = _playlistData['thumbnailUrl'] ?? widget.thumbnailUrl;
+    return thumb.toString().isNotEmpty ? thumb.toString() : null;
   }
 
   @override
-  void dispose() {
-    audioSignal.headerPageTitle.value = null;
-    audioSignal.headerArtCover.value = null;
-    audioSignal.headerArtCoverIsNetwork.value = false;
-    super.dispose();
+  String? get headerPageTitle =>
+      _playlistData['title']?.toString() ?? widget.title;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
   }
 
   Future<void> _load() async {
@@ -75,16 +76,14 @@ class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
         _playlistData = data;
         _loading = false;
       });
-      audioSignal.headerPageTitle.value = data['title'] ?? widget.title;
-      final thumb = data['thumbnailUrl'] ?? '';
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
       final tracks = data['tracks'] as List<Song>? ?? [];
       if (tracks.isNotEmpty) {
         searchSignal.ytBrowseResults.value = [
           ...searchSignal.ytBrowseResults.value,
+          ...tracks,
+        ];
+        searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+          ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
           ...tracks,
         ];
       }
@@ -93,41 +92,24 @@ class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     final title = _playlistData['title'] ?? widget.title;
     final author = _playlistData['author'] ?? '';
     final thumbUrl = _playlistData['thumbnailUrl'] ?? widget.thumbnailUrl;
     final tracks = (_playlistData['tracks'] as List<Song>?) ?? [];
     final trackCount = _playlistData['trackCount'] ?? tracks.length;
 
-    final playButton = ElevatedButton(
-      onPressed: tracks.isEmpty
-          ? null
-          : () => audioSignal.playSong(tracks.first, fromList: tracks),
-      style: ElevatedButton.styleFrom(
-        backgroundColor: cs.secondary,
-        foregroundColor: cs.onSecondary,
-        padding: const EdgeInsets.all(12),
-        shape: const CircleBorder(),
-      ),
-      child: const FaIcon(FontAwesomeIcons.play, size: 14),
-    );
-
-    final shuffleButton = OutlinedButton(
-      onPressed: tracks.isEmpty
-          ? null
-          : () => audioSignal.playShuffledFromList(tracks),
-      style: OutlinedButton.styleFrom(
-        shape: const CircleBorder(),
-        padding: const EdgeInsets.all(12),
-        side: BorderSide(color: cs.secondary.withValues(alpha: 0.3)),
-        foregroundColor: cs.secondary,
-      ),
-      child: FaIcon(FontAwesomeIcons.shuffle, size: 14),
-    );
-
     final moreOptionsMenu = PopupMenuButton<String>(
-      onSelected: (value) {},
+      onSelected: (value) {
+        if (value == 'save') {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Saving YouTube playlists to the library is not supported yet.',
+              ),
+            ),
+          );
+        }
+      },
       itemBuilder: (context) => [
         const PopupMenuItem(
           value: 'save',
@@ -144,7 +126,7 @@ class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
         padding: const EdgeInsets.all(8),
         child: FaIcon(
           FontAwesomeIcons.ellipsisVertical,
-          color: cs.onSurface.withValues(alpha: 0.54),
+          color: context.unselectedIcon(),
           size: 20,
         ),
       ),
@@ -154,77 +136,28 @@ class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
       backgroundColor: Colors.transparent,
       body: CustomScrollView(
         slivers: [
-          SliverPageHeader(
+          DetailPageHeader(
             title: title,
             subtitle: [
-              if (author.isNotEmpty) author,
+              if (author.toString().isNotEmpty) author,
               '$trackCount songs',
             ].join(' • '),
+            songs: tracks,
+            artNetworkUrl: thumbUrl,
+            fallbackIcon: FontAwesomeIcons.music,
+            isCircular: true,
             actions: [
-              IconButton(
-                onPressed: () => audioSignal.isPlaylistDetailGridView.value =
-                    !audioSignal.isPlaylistDetailGridView.value,
-                icon: FaIcon(
-                  audioSignal.isPlaylistDetailGridView.value
-                      ? FontAwesomeIcons.list
-                      : FontAwesomeIcons.borderAll,
-                  color: cs.secondary,
-                  size: 18,
-                ),
+              ViewToggleButton(
+                isGrid: audioSignal.isPlaylistDetailGridView,
               ),
             ],
-            leading: Container(
-              width: 120,
-              height: 120,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                color: cs.surfaceContainerHighest,
-                image: thumbUrl.isNotEmpty
-                    ? DecorationImage(
-                        image: NetworkImage(thumbUrl),
-                        fit: BoxFit.cover,
-                      )
-                    : null,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.35),
-                    blurRadius: 24,
-                    offset: const Offset(0, 12),
-                  ),
-                ],
-              ),
-              child: thumbUrl.isEmpty
-                  ? Center(
-                      child: Icon(
-                        Icons.queue_music,
-                        size: 48,
-                        color: cs.onSurface.withValues(alpha: 0.2),
-                      ),
-                    )
-                  : null,
-            ),
             topActions: [moreOptionsMenu],
-            underTextActions: !_loading && tracks.isNotEmpty
-                ? [playButton, const SizedBox(width: 8), shuffleButton]
-                : null,
-            backgroundImage: thumbUrl.isNotEmpty
-                ? NetworkImage(thumbUrl)
-                : null,
           ),
 
           if (_loading)
-            const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            )
+            const LoadingSliver()
           else if (tracks.isEmpty)
-            SliverFillRemaining(
-              child: Center(
-                child: Text(
-                  'No tracks found',
-                  style: TextStyle(color: cs.secondary.withValues(alpha: 0.6)),
-                ),
-              ),
-            )
+            const EmptySliver(message: 'No tracks found')
           else
             SongListView(
               songs: tracks,
@@ -236,7 +169,7 @@ class _YtPlaylistScreenState extends State<YtPlaylistScreen> {
                 icon: FaIcon(
                   FontAwesomeIcons.ellipsisVertical,
                   size: 16,
-                  color: cs.onSurface.withValues(alpha: 0.38),
+                  color: context.mutedText(),
                 ),
               ),
             ),

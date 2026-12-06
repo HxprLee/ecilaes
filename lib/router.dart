@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:go_router/go_router.dart';
 import 'screens/home_shell.dart';
@@ -68,6 +68,7 @@ void initNavigationListener() {
   _navigationListenerInitialized = true;
 
   navigationSignal.clear();
+  navigationSignal.setRouter(router);
   // Seed the back-stack with the absolute root so the canonical "/" route
   // is always present in history — even if the router's initial event fires
   // before the listener is wired up (which happens during cold start).
@@ -102,7 +103,6 @@ void _handleRouteChange() {
 }
 
 void _resetHeaderState() {
-  audioSignal.headerShowBlur.value = false;
   audioSignal.headerTitleProgress.value = 0.0;
   audioSignal.headerArtCover.value = null;
 }

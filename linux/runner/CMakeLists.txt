@@ -24,4 +24,20 @@ target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 target_link_libraries(${BINARY_NAME} PRIVATE ${MIMALLOC_LIB})
 
+# The Flutter engine (`libflutter_linux_gtk.so`) statically links LLVM's
+# libunwind and exports its `_Unwind_*` symbols. Because the engine sits in
+# the executable's DT_NEEDED list, those symbols land in the global scope
+# before libmpv (and LuaJIT, which mpv uses for its Lua scripts) are loaded.
+# LuaJIT then binds `_Unwind_RaiseException` to the engine's copy instead of
+# libgcc_s's, and any Lua error inside mpv -- e.g. the "Failed to create file
+# cache" demuxer error -- unwinds through a foreign unwinder and segfaults.
+#
+# Listing libgcc_s first puts the canonical GCC unwinder in the global scope
+# ahead of the engine, so every C++ exception unwinds with the unwinder the
+# system libraries were built against.
+find_library(GCC_S_LIB NAMES gcc_s libgcc_s.so.1)
+if(GCC_S_LIB)
+  target_link_libraries(${BINARY_NAME} PRIVATE ${GCC_S_LIB})
+endif()
+
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")

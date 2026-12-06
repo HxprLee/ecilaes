@@ -21,7 +21,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../signals/audio_signal.dart';
 import '../signals/settings_signal.dart';
-import 'YoutubeDatasource.dart';
+import 'youtube_datasource.dart';
 
 class YtLoginResult {
   YtLoginResult({

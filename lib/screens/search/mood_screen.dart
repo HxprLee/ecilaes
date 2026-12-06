@@ -14,10 +14,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../signals/audio_signal.dart';
-import '../../../services/YoutubeDatasource.dart';
+import '../../../services/youtube_datasource.dart';
 import '../../../utils/navigation.dart';
 import '../../../widgets/components/sliver_page_header.dart';
 

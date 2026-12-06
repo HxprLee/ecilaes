@@ -15,18 +15,23 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:convert';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class PaletteCacheService {
   static const String _keyPrefix = 'palette_cache_';
 
+  /// Build the cache key from the full song path. Using the path verbatim
+  /// (rather than `hashCode`) avoids hash collisions between unrelated
+  /// songs — a 32-bit hash can collide on a library of just a few
+  /// thousand tracks, which would cause the wrong palette to be applied
+  /// to a song.
+  static String _keyFor(String songPath) => '$_keyPrefix$songPath';
+
   static Future<Map<String, Color?>?> getPalette(String songPath) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final hash = songPath.hashCode.abs().toString();
-      final key = '$_keyPrefix$hash';
-      final jsonStr = prefs.getString(key);
+      final jsonStr = prefs.getString(_keyFor(songPath));
       if (jsonStr == null) return null;
 
       final map = jsonDecode(jsonStr) as Map<String, dynamic>;
@@ -43,15 +48,12 @@ class PaletteCacheService {
   static Future<void> savePalette(String songPath, Color? dominant, Color? muted, Color? seed) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final hash = songPath.hashCode.abs().toString();
-      final key = '$_keyPrefix$hash';
-      
       final map = {
         'dominant': _colorToHex(dominant),
         'muted': _colorToHex(muted),
         'seed': _colorToHex(seed),
       };
-      await prefs.setString(key, jsonEncode(map));
+      await prefs.setString(_keyFor(songPath), jsonEncode(map));
     } catch (e) {
       // Ignore
     }
@@ -59,7 +61,7 @@ class PaletteCacheService {
 
   static String? _colorToHex(Color? color) {
     if (color == null) return null;
-    return color.value.toRadixString(16).padLeft(8, '0');
+    return color.toARGB32().toRadixString(16).padLeft(8, '0');
   }
 
   static Color? _colorFromHex(String? hex) {

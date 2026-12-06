@@ -21,10 +21,12 @@ import 'package:signals/signals_flutter.dart';
 import '../models/song.dart';
 import '../models/playlist.dart';
 import '../models/library_models.dart';
-import '../services/YoutubeDatasource.dart';
+import '../services/youtube_datasource.dart';
 import '../services/youtube_service.dart';
 import '../services/local_search_service.dart';
+import '../services/streaming/provider_registry.dart';
 import 'audio_signal.dart';
+import 'settings_signal.dart';
 
 enum LocalSearchFilter { songs, playlists, albums, artists, folders }
 
@@ -44,15 +46,44 @@ class SearchSignal {
   final youtubeSearchResults = listSignal<Song>([]);
   final ytBrowseResults = listSignal<Song>([]);
   final ytSearchResults = listSignal<Map<String, dynamic>>([]);
-  final ytSearchFilter = signal<SearchFilter?>(SearchFilter.songs);
+  final ytSearchFilter = signal<SearchFilterType?>(SearchFilterType.songs);
   final isSearchingYoutube = signal<bool>(false);
   final hasMoreYtResults = signal<bool>(false);
   int _ytSearchLoadedCount = 0;
 
-  // Explore & Moods
-  final exploreData = signal<Map<String, dynamic>>({});
-  final moodCategories = signal<Map<String, dynamic>>({});
+  // Per-provider search results (SongSource → results).
+  // ytBrowseResults above is equivalent to streamingBrowseResults[SongSource.youtubeMusic].
+  Map<SongSource, ListSignal<Song>> streamingBrowseResults = {
+    for (final src in SongSource.values) src: listSignal<Song>([]),
+  };
+  Map<SongSource, ListSignal<Song>> streamingSearchResults = {
+    for (final src in SongSource.values) src: listSignal<Song>([]),
+  };
+  Map<SongSource, ListSignal<Map<String, dynamic>>> streamingRawResults = {
+    for (final src in SongSource.values) src: listSignal<Map<String, dynamic>>([]),
+  };
+
+  // Explore & Moods (per-provider, plain maps updated by loadExploreData)
+  Map<SongSource, Map<String, dynamic>> exploreData = {
+    for (final src in SongSource.values) src: <String, dynamic>{},
+  };
+  Map<SongSource, Map<String, dynamic>> moodCategories = {
+    for (final src in SongSource.values) src: <String, dynamic>{},
+  };
   final isLoadingExplore = signal<bool>(false);
+
+  /// Which provider's explore data is currently shown in the UI.
+  final currentExploreProvider = signal<SongSource>(SongSource.youtubeMusic);
+
+  /// Computed explore data for the currently selected provider.
+  late final currentExploreData = computed(
+    () => exploreData[currentExploreProvider.value] ?? {},
+  );
+
+  /// Computed mood categories for the currently selected provider.
+  late final currentMoodCategories = computed(
+    () => moodCategories[currentExploreProvider.value] ?? {},
+  );
 
   // Local search state
   final localSearchResults = listSignal<Song>([]);
@@ -67,6 +98,15 @@ class SearchSignal {
   Timer? _suggestionsDebounce;
 
   final _effectDisposals = <EffectCleanup>[];
+  int _searchGeneration = 0;
+
+  void dispose() {
+    cancelSearches();
+    for (final dispose in _effectDisposals) {
+      dispose();
+    }
+    _effectDisposals.clear();
+  }
 
   void _initEffects() {
     // Search suggestions effect
@@ -74,6 +114,7 @@ class SearchSignal {
       effect(() {
         final query = searchQuery.value;
         _suggestionsDebounce?.cancel();
+        final gen = ++_searchGeneration;
 
         if (query.isEmpty) {
           searchSuggestions.value = [];
@@ -87,6 +128,7 @@ class SearchSignal {
               final suggestions = await youtubeDatasource.getSearchSuggestions(
                 query.trim(),
               );
+              if (gen != _searchGeneration) return;
               searchSuggestions.value = suggestions;
             } catch (e) {
               debugPrint('Search suggestions error: $e');
@@ -163,6 +205,7 @@ class SearchSignal {
         final query = searchQuery.value;
         final filter = ytSearchFilter.value;
         _searchDebounce?.cancel();
+        final gen = ++_searchGeneration;
 
         if (query.isEmpty) {
           youtubeSearchResults.value = [];
@@ -190,11 +233,15 @@ class SearchSignal {
               filter: filter,
               limit: 20,
             );
+
+            // A newer search superseded this one while we were awaiting.
+            if (gen != _searchGeneration) return;
+
             _ytSearchLoadedCount = rawResults.length;
             hasMoreYtResults.value = rawResults.length >= 20;
             ytSearchResults.value = rawResults;
 
-            if (filter == SearchFilter.songs || filter == null) {
+            if (filter == SearchFilterType.songs || filter == null) {
               youtubeSearchResults.value = rawResults
                   .map((s) => youtubeDatasource.mapToSong(s))
                   .toList();
@@ -209,6 +256,41 @@ class SearchSignal {
             debugPrint('SearchSignal: YouTube search error: $e');
           } finally {
             isSearchingYoutube.value = false;
+          }
+        });
+      }),
+    );
+
+    // SoundCloud search effect
+    _effectDisposals.add(
+      effect(() {
+        final query = searchQuery.value;
+        final defaultSrc = settingsSignal.defaultStreamingProvider.value;
+        _searchDebounce?.cancel();
+        final gen = ++_searchGeneration;
+
+        if (query.isEmpty) {
+          streamingSearchResults[SongSource.soundcloud]!.value = [];
+          streamingRawResults[SongSource.soundcloud]!.value = [];
+          return;
+        }
+
+        _searchDebounce = Timer(const Duration(milliseconds: 700), () async {
+          try {
+            final trimmedQuery = query.trim();
+            if (trimmedQuery.isEmpty) return;
+            if (defaultSrc != SongSource.soundcloud) return;
+
+            final sc = providerRegistry.datasource(SongSource.soundcloud);
+            final songs = await sc.searchSongs(trimmedQuery, limit: 20);
+            if (gen != _searchGeneration) return;
+
+            streamingSearchResults[SongSource.soundcloud]!.value = songs;
+            debugPrint(
+              'SearchSignal: SoundCloud search results updated (${songs.length} items)',
+            );
+          } catch (e) {
+            debugPrint('SearchSignal: SoundCloud search error: $e');
           }
         });
       }),
@@ -242,7 +324,7 @@ class SearchSignal {
       ytSearchResults.value = currentYt;
 
       final currentSongs = List<Song>.from(youtubeSearchResults.value);
-      if (filter == SearchFilter.songs || filter == null) {
+      if (filter == SearchFilterType.songs || filter == null) {
         currentSongs.addAll(
           newItems.map((s) => youtubeDatasource.mapToSong(s)),
         );
@@ -277,6 +359,14 @@ class SearchSignal {
     await prefs.setStringList('recentSearches', current);
   }
 
+  Future<void> removeRecentSearch(String query) async {
+    final current = List<String>.from(recentSearches.value);
+    current.remove(query);
+    recentSearches.value = current;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('recentSearches', current);
+  }
+
   Future<void> clearRecentSearches() async {
     recentSearches.value = [];
     final prefs = await SharedPreferences.getInstance();
@@ -284,37 +374,44 @@ class SearchSignal {
   }
 
   Future<void> loadExploreData({bool force = false}) async {
-    if (!force && (exploreData.value.isNotEmpty || isLoadingExplore.value))
-      return;
-    if (force && isLoadingExplore.value) return;
+    if (isLoadingExplore.value) return;
+    final sources = settingsSignal.enabledStreamingProviders.value;
 
     if (!force) {
-      // 1. Try cache first
-      try {
-        final cachedExplore = await youtubeDatasource.getCachedExplore();
-        final cachedMoods = await youtubeDatasource.getCachedMoodCategories();
-
-        if (cachedExplore != null && cachedMoods != null) {
-          exploreData.value = cachedExplore;
-          moodCategories.value = cachedMoods;
-        } else {
-          isLoadingExplore.value = true;
-        }
-      } catch (_) {
-        isLoadingExplore.value = true;
+      // 1. Try cache first for all enabled sources
+      final cached = <SongSource, Map<String, dynamic>>{};
+      final cachedMoods = <SongSource, Map<String, dynamic>>{};
+      for (final src in sources) {
+        try {
+          final ds = providerRegistry.datasource(src);
+          cached[src] = await ds.getCachedExplore() ?? {};
+          cachedMoods[src] = await ds.getCachedMoodCategories() ?? {};
+        } catch (_) {}
       }
-    } else {
-      isLoadingExplore.value = true;
+      // If any source had a cache hit, populate and skip fetching
+      if (cached.values.any((m) => m.isNotEmpty)) {
+        exploreData = cached;
+        moodCategories = cachedMoods;
+        return;
+      }
     }
 
-    // 2. Fetch fresh data
+    isLoadingExplore.value = true;
     try {
-      final results = await Future.wait([
-        youtubeDatasource.getExplore(),
-        youtubeDatasource.getMoodCategories(),
-      ]);
-      exploreData.value = results[0];
-      moodCategories.value = results[1];
+      final futures = <SongSource, Future<Map<String, dynamic>>>{};
+      final moodFutures = <SongSource, Future<Map<String, dynamic>>>{};
+      for (final src in sources) {
+        final ds = providerRegistry.datasource(src);
+        futures[src] = ds.getExplore();
+        moodFutures[src] = ds.getMoodCategories();
+      }
+      final exploreResults = await Future.wait(futures.values);
+      final moodResults = await Future.wait(moodFutures.values);
+      final srcs = sources.toList();
+      for (var i = 0; i < srcs.length; i++) {
+        exploreData[srcs[i]] = exploreResults[i];
+        moodCategories[srcs[i]] = moodResults[i];
+      }
     } catch (e) {
       debugPrint('Error loading explore data: $e');
     } finally {

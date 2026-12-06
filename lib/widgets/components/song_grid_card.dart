@@ -15,9 +15,10 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../models/song.dart';
+import '../../models/song_extensions.dart';
 
 class SongGridCard extends StatelessWidget {
   final Song song;
@@ -53,20 +54,18 @@ class SongGridCard extends StatelessWidget {
                     context,
                   ).colorScheme.secondary.withValues(alpha: 0.15),
                 ),
-                image:
-                    artPath.isNotEmpty &&
-                        (song.hasAlbumArt || song.path.startsWith('yt:'))
+                image: artPath.isNotEmpty &&
+                        (song.hasAlbumArt || song.isYt)
                     ? DecorationImage(
-                        image: song.path.startsWith('yt:')
+                        image: song.isYt
                             ? NetworkImage(artPath)
                             : FileImage(File(artPath)) as ImageProvider,
                         fit: BoxFit.cover,
                       )
                     : null,
               ),
-              child:
-                  !(artPath.isNotEmpty &&
-                      (song.hasAlbumArt || song.path.startsWith('yt:')))
+              child: !(artPath.isNotEmpty &&
+                      (song.hasAlbumArt || song.isYt))
                   ? Center(
                       child: FaIcon(
                         FontAwesomeIcons.music,

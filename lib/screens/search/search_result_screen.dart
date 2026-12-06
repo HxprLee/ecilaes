@@ -14,14 +14,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/search_signal.dart';
+import '../../signals/settings_signal.dart';
 import '../../services/navigation/back_handler.dart';
 import '../../services/song_cache.dart';
-import '../../services/YoutubeDatasource.dart';
+import '../../services/youtube_datasource.dart';
+import '../../models/song.dart';
 import 'widgets/search_filter_chips.dart';
 import 'local_search_tab.dart';
 import 'youtube_search_tab.dart';
@@ -38,14 +40,14 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
   late TabController _tabController;
 
   static const _ytFilterOptions = [
-    FilterOption('Songs', SearchFilter.songs, FontAwesomeIcons.music),
-    FilterOption('Videos', SearchFilter.videos, FontAwesomeIcons.video),
-    FilterOption('Albums', SearchFilter.albums, FontAwesomeIcons.recordVinyl),
-    FilterOption('Artists', SearchFilter.artists, FontAwesomeIcons.userGroup),
-    FilterOption('Community Playlists', SearchFilter.community_playlists, FontAwesomeIcons.users),
-    FilterOption('Trending Playlists', SearchFilter.featured_playlists, FontAwesomeIcons.fire),
-    FilterOption('Podcasts', SearchFilter.podcasts, FontAwesomeIcons.podcast),
-    FilterOption('Episodes', SearchFilter.episodes, FontAwesomeIcons.circlePlay),
+    FilterOption('Songs', SearchFilterType.songs, FontAwesomeIcons.music),
+    FilterOption('Videos', SearchFilterType.videos, FontAwesomeIcons.video),
+    FilterOption('Albums', SearchFilterType.albums, FontAwesomeIcons.recordVinyl),
+    FilterOption('Artists', SearchFilterType.artists, FontAwesomeIcons.userGroup),
+    FilterOption('Community Playlists', SearchFilterType.community_playlists, FontAwesomeIcons.users),
+    FilterOption('Trending Playlists', SearchFilterType.featured_playlists, FontAwesomeIcons.fire),
+    FilterOption('Podcasts', SearchFilterType.podcasts, FontAwesomeIcons.podcast),
+    FilterOption('Episodes', SearchFilterType.episodes, FontAwesomeIcons.circlePlay),
   ];
 
   static const _localFilterOptions = [
@@ -129,9 +131,9 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
                           fontSize: 14,
                         ),
                         padding: const EdgeInsets.symmetric(horizontal: 4),
-                        tabs: const [
+                        tabs: [
                           Tab(text: 'Local'),
-                          Tab(text: 'YouTube'),
+                          Tab(text: settingsSignal.defaultStreamingProvider.value?.name ?? 'YouTube'),
                         ],
                       ),
                     ),
@@ -146,7 +148,7 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
                       onFilterChanged: (filter) => searchSignal.localSearchFilter.value = filter,
                     );
                   } else {
-                    return SearchFilterChips<SearchFilter?>(
+                    return SearchFilterChips<SearchFilterType?>(
                       options: _ytFilterOptions,
                       currentFilter: searchSignal.ytSearchFilter.value,
                       onFilterChanged: (filter) => searchSignal.ytSearchFilter.value = filter,
@@ -165,15 +167,19 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
                         query: searchSignal.searchQuery.value,
                         artDirPath: _artDirPath,
                       )),
-                      SignalBuilder(builder: (context) => YouTubeResultsTab(
-                        rawResults: searchSignal.ytSearchResults.value,
-                        songResults: searchSignal.youtubeSearchResults.value,
-                        isSearching: searchSignal.searchQuery.value.isNotEmpty,
-                        query: searchSignal.searchQuery.value,
-                        artDirPath: _artDirPath,
-                        currentFilter: searchSignal.ytSearchFilter.value,
-                        onFilterChanged: (filter) => searchSignal.ytSearchFilter.value = filter,
-                      )),
+                      SignalBuilder(builder: (context) {
+                        final defaultSrc = settingsSignal.defaultStreamingProvider.value ?? SongSource.youtubeMusic;
+                        final isYtDefault = defaultSrc == SongSource.youtubeMusic;
+                        return YouTubeResultsTab(
+                          rawResults: isYtDefault ? searchSignal.ytSearchResults.value : [],
+                          songResults: searchSignal.streamingSearchResults[defaultSrc]!.value,
+                          isSearching: searchSignal.searchQuery.value.isNotEmpty,
+                          query: searchSignal.searchQuery.value,
+                          artDirPath: _artDirPath,
+                          currentFilter: isYtDefault ? searchSignal.ytSearchFilter.value : null,
+                          onFilterChanged: isYtDefault ? (filter) => searchSignal.ytSearchFilter.value = filter : (_) {},
+                        );
+                      }),
                     ],
                   ),
                 ),

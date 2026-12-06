@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import 'package:path/path.dart' as p;
 import '../models/song.dart';
 import '../models/playlist.dart';
 import '../models/library_models.dart';
@@ -51,8 +52,8 @@ class LocalSearchService {
   static List<String> searchFolders(String query, List<Song> allSongs) {
     if (query.isEmpty) return [];
     final dirs = allSongs
-        .where((song) => !song.path.startsWith('yt:'))
-        .map((s) => s.path.substring(0, s.path.lastIndexOf('/')))
+        .where((song) => !song.isStreaming)
+        .map((s) => p.dirname(s.path))
         .where((dir) => _matches(query, dir))
         .toSet()
         .toList()

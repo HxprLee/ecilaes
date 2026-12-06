@@ -14,15 +14,20 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
+import '../../../models/library_models.dart';
+import '../../../models/playlist.dart';
 import '../../../models/song.dart';
 import '../../../router/routes.dart';
 import '../../../signals/search_signal.dart';
 import '../../../utils/navigation.dart';
-import '../../../widgets/components/standard_sliver_list.dart';
 import '../../../widgets/components/song_tile.dart';
+import '../../../widgets/components/standard_sliver_list.dart';
+import '../../../widgets/components/thumbnail_tile.dart';
+import '../../../widgets/components/tile_constants.dart';
+import '../../../theme/app_theme_tokens.dart';
 
 class LocalResultsTab extends StatelessWidget {
   final LocalSearchFilter filter;
@@ -47,417 +52,150 @@ class LocalResultsTab extends StatelessWidget {
         case LocalSearchFilter.songs:
           return CustomScrollView(
             slivers: [
-              ..._buildSongsSlivers(context),
+              StandardSliverList<Song>(
+                items: songs,
+                isLoading: false,
+                emptyMessage: isSearching
+                    ? 'No local songs found'
+                    : 'Start typing to search',
+                itemBuilder: (context, song, index) => SongTile(
+                  song: song,
+                  artDirPath: artDirPath,
+                  trailing: Text(
+                    song.duration == null || song.duration == Duration.zero
+                        ? '--:--'
+                        : '${song.duration!.inMinutes}:${song.duration!.inSeconds.remainder(60).toString().padLeft(2, '0')}',
+                    style: TextStyle(
+                      color: context.mutedText(),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ),
             ],
           );
         case LocalSearchFilter.playlists:
-          return _LocalPlaylistsList(
+          return LocalResultsList<Playlist>(
+            items: searchSignal.localSearchPlaylists.value,
             isSearching: isSearching,
-            query: query,
+            emptyMessage: 'No playlists found',
+            titleBuilder: (p) => p.name,
+            subtitleBuilder: (p) => '${p.songPaths.length} songs',
+            icon: FontAwesomeIcons.list,
+            onTap: (p) => navigatePush(
+              context,
+              '${AppRoutes.playlists}/${p.id}',
+            ),
           );
         case LocalSearchFilter.albums:
-          return _LocalAlbumsList(
+          return LocalResultsList<Album>(
+            items: searchSignal.localSearchAlbums.value,
             isSearching: isSearching,
-            query: query,
+            emptyMessage: 'No albums found',
+            titleBuilder: (a) => a.name,
+            subtitleBuilder: (a) => '${a.artist} · ${a.songCount} songs',
+            icon: FontAwesomeIcons.recordVinyl,
+            onTap: (a) => navigatePush(
+              context,
+              '/albums/${Uri.encodeComponent(a.artist)}/${Uri.encodeComponent(a.name)}',
+            ),
           );
         case LocalSearchFilter.artists:
-          return _LocalArtistsList(
+          return LocalResultsList<Artist>(
+            items: searchSignal.localSearchArtists.value,
             isSearching: isSearching,
-            query: query,
+            emptyMessage: 'No artists found',
+            titleBuilder: (a) => a.name,
+            subtitleBuilder: (a) => '${a.songCount} songs',
+            icon: FontAwesomeIcons.userGroup,
+            circularLeading: true,
+            onTap: (a) => navigatePush(
+              context,
+              '/artists/${Uri.encodeComponent(a.name)}',
+            ),
           );
         case LocalSearchFilter.folders:
-          return _LocalFoldersList(
+          return LocalResultsList<String>(
+            items: searchSignal.localSearchFolders.value,
             isSearching: isSearching,
-            query: query,
+            emptyMessage: 'No folders found',
+            titleBuilder: (s) => s.split('/').last,
+            subtitleBuilder: (s) => s,
+            icon: FontAwesomeIcons.folder,
+            onTap: (s) => navigatePush(context, AppRoutes.explorer),
           );
       }
     });
   }
-
-  List<Widget> _buildSongsSlivers(BuildContext context) {
-    final resultsWidget = SignalBuilder(builder: (context) {
-      return StandardSliverList<Song>(
-        items: songs,
-        isLoading: false,
-        emptyMessage: isSearching ? 'No local songs found' : 'Start typing to search',
-        itemBuilder: (context, song, index) => SongTile(
-          song: song,
-          artDirPath: artDirPath,
-          trailing: Text(
-            song.duration == null || song.duration == Duration.zero
-                ? '--:--'
-                : '${song.duration!.inMinutes}:${song.duration!.inSeconds.remainder(60).toString().padLeft(2, '0')}',
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-              fontSize: 12,
-            ),
-          ),
-        ),
-      );
-    });
-
-    return [resultsWidget];
-  }
 }
 
-class _LocalPlaylistsList extends StatelessWidget {
+/// Generic local-search results list shared by playlists, albums,
+/// artists, and folders. Replaces the four duplicated
+/// `_LocalXList` widgets that previously lived here.
+class LocalResultsList<T> extends StatelessWidget {
+  final List<T> items;
   final bool isSearching;
-  final String query;
+  final String emptyMessage;
+  final String Function(T) titleBuilder;
+  final String Function(T) subtitleBuilder;
+  final FaIconData icon;
+  final bool circularLeading;
+  final void Function(T) onTap;
 
-  const _LocalPlaylistsList({required this.isSearching, required this.query});
+  const LocalResultsList({
+    super.key,
+    required this.items,
+    required this.isSearching,
+    required this.emptyMessage,
+    required this.titleBuilder,
+    required this.subtitleBuilder,
+    required this.icon,
+    required this.onTap,
+    this.circularLeading = false,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final playlists = searchSignal.localSearchPlaylists.value;
     return CustomScrollView(
       slivers: [
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final playlist = playlists[index];
-              return ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  vertical: 4,
-                  horizontal: 24,
-                ),
-                leading: Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Center(
-                    child: FaIcon(
-                      FontAwesomeIcons.list,
-                      size: 18,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
+        StandardSliverList<T>(
+          items: items,
+          emptyMessage: isSearching ? emptyMessage : 'Start typing to search',
+          itemBuilder: (context, item, index) {
+            return ListTile(
+              contentPadding: TileConstants.tileContentPadding,
+              leading: circularLeading
+                  ? ThumbnailTile.circular(
+                      fallbackIcon: icon,
+                      size: TileConstants.tileLeadingSize,
+                    )
+                  : ThumbnailTile(
+                      fallbackIcon: icon,
+                      borderRadius: 4,
                     ),
-                  ),
+              title: Text(
+                titleBuilder(item),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: context.colorScheme.secondary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14,
                 ),
-                title: Text(
-                  playlist.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
+              ),
+              subtitle: Text(
+                subtitleBuilder(item),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: context.subtitleText(),
+                  fontSize: 12,
                 ),
-                subtitle: Text(
-                  '${playlist.songPaths.length} songs',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                    fontSize: 12,
-                  ),
-                ),
-                onTap: () => navigatePush(context, '${AppRoutes.playlists}/${playlist.id}'),
-              );
-            },
-            childCount: playlists.length,
-          ),
+              ),
+              onTap: () => onTap(item),
+            );
+          },
         ),
-        if (playlists.isEmpty && isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'No playlists found',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-        if (!isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'Start typing to search',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _LocalAlbumsList extends StatelessWidget {
-  final bool isSearching;
-  final String query;
-
-  const _LocalAlbumsList({required this.isSearching, required this.query});
-
-  @override
-  Widget build(BuildContext context) {
-    final albums = searchSignal.localSearchAlbums.value;
-    return CustomScrollView(
-      slivers: [
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final album = albums[index];
-              return ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  vertical: 4,
-                  horizontal: 24,
-                ),
-                leading: Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Center(
-                    child: FaIcon(
-                      FontAwesomeIcons.recordVinyl,
-                      size: 18,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
-                    ),
-                  ),
-                ),
-                title: Text(
-                  album.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                subtitle: Text(
-                  '${album.artist} · ${album.songCount} songs',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                    fontSize: 12,
-                  ),
-                ),
-                onTap: () => navigatePush(
-                  context,
-                  '/albums/${Uri.encodeComponent(album.artist)}/${Uri.encodeComponent(album.name)}',
-                ),
-              );
-            },
-            childCount: albums.length,
-          ),
-        ),
-        if (albums.isEmpty && isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'No albums found',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-        if (!isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'Start typing to search',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _LocalArtistsList extends StatelessWidget {
-  final bool isSearching;
-  final String query;
-
-  const _LocalArtistsList({required this.isSearching, required this.query});
-
-  @override
-  Widget build(BuildContext context) {
-    final artists = searchSignal.localSearchArtists.value;
-    return CustomScrollView(
-      slivers: [
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final artist = artists[index];
-              return ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  vertical: 4,
-                  horizontal: 24,
-                ),
-                leading: Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: Center(
-                    child: FaIcon(
-                      FontAwesomeIcons.userGroup,
-                      size: 18,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
-                    ),
-                  ),
-                ),
-                title: Text(
-                  artist.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                subtitle: Text(
-                  '${artist.songCount} songs',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                    fontSize: 12,
-                  ),
-                ),
-                onTap: () => navigatePush(
-                  context,
-                  '/artists/${Uri.encodeComponent(artist.name)}',
-                ),
-              );
-            },
-            childCount: artists.length,
-          ),
-        ),
-        if (artists.isEmpty && isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'No artists found',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-        if (!isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'Start typing to search',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _LocalFoldersList extends StatelessWidget {
-  final bool isSearching;
-  final String query;
-
-  const _LocalFoldersList({required this.isSearching, required this.query});
-
-  @override
-  Widget build(BuildContext context) {
-    final folders = searchSignal.localSearchFolders.value;
-    return CustomScrollView(
-      slivers: [
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final folder = folders[index];
-              final name = folder.split('/').last;
-              return ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  vertical: 4,
-                  horizontal: 24,
-                ),
-                leading: Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Center(
-                    child: FaIcon(
-                      FontAwesomeIcons.folder,
-                      size: 18,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
-                    ),
-                  ),
-                ),
-                title: Text(
-                  name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                subtitle: Text(
-                  folder,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                    fontSize: 12,
-                  ),
-                ),
-                onTap: () => navigatePush(context, AppRoutes.explorer),
-              );
-            },
-            childCount: folders.length,
-          ),
-        ),
-        if (folders.isEmpty && isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'No folders found',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-        if (!isSearching)
-          SliverFillRemaining(
-            child: Center(
-              child: Text(
-                'Start typing to search',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
       ],
     );
   }

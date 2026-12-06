@@ -16,6 +16,7 @@
 
 import 'dart:developer' as developer;
 
+import 'dart:async';
 import 'dart:io';
 import 'package:audio_service_mpris/mpris.dart';
 import 'package:audio_service_mpris/metadata.dart';
@@ -42,11 +43,55 @@ void registerMprisPlatformImpl() {
 
 /// Extended MPRIS D-Bus object that fixes [doSeek] to forward the seek
 /// request to the audio handler instead of being a no-op.
-class _EcilaesMprisPlayer extends OrgMprisMediaPlayer2 {
-  _EcilaesMprisPlayer({required super.identity})
+///
+/// Public so the teardown behaviour can be exercised by a test.
+class EcilaesMprisPlayer extends OrgMprisMediaPlayer2 {
+  EcilaesMprisPlayer({required super.identity})
       : super(
           path: DBusObjectPath('/org/mpris/MediaPlayer2'),
         );
+
+  /// Whether the D-Bus client this object was exported on is gone.
+  ///
+  /// The property setters below are fire-and-forget: `emitPropertiesChanged`
+  /// is async and unawaited, so a setter that runs after the client was
+  /// closed lands its emit on a dead connection and throws
+  /// `DBusClosedException` out of an unhandled future.
+  bool _closed = false;
+
+  /// Marks the object as detached from a live D-Bus client.
+  void markClosed() {
+    _closed = true;
+  }
+
+  /// Sets the MPRIS playback status, if the bus is still up.
+  ///
+  /// The status is tracked locally even after the bus is gone, so a
+  /// `playPause` request still sees the right state.
+  void setPlaybackStatus(String state) {
+    if (_closed) return;
+    try {
+      playbackState = state;
+    } catch (e) {
+      _swallowClosed(e);
+    }
+  }
+
+  /// Sets the MPRIS metadata, if the bus is still up.
+  void setMetadata(Metadata value) {
+    if (_closed) return;
+    try {
+      metadata = value;
+    } catch (e) {
+      _swallowClosed(e);
+    }
+  }
+
+  /// Swallows the teardown-race exception and nothing else.
+  static void _swallowClosed(Object error) {
+    if (error is DBusClosedException) return;
+    developer.log('MPRIS emit failed: $error', name: 'ecilaes.mpris');
+  }
 
   @override
   Future<DBusMethodResponse> doSeek(int offset) async {
@@ -54,7 +99,13 @@ class _EcilaesMprisPlayer extends OrgMprisMediaPlayer2 {
     // MPRIS Seek() is relative — add offset to current position.
     final newPosition = position + Duration(microseconds: offset);
     position = newPosition;
-    await emitSeeked(newPosition);
+    if (!_closed) {
+      try {
+        await emitSeeked(newPosition);
+      } catch (e) {
+        _swallowClosed(e);
+      }
+    }
     // Forward to the audio handler so playback actually scrubs.
     _seekCallback?.call(newPosition);
     return DBusMethodSuccessResponse([]);
@@ -73,49 +124,91 @@ class _EcilaesMprisPlayer extends OrgMprisMediaPlayer2 {
 /// 2. playPause now defaults to play instead of crashing on an uninitialized flag
 class EcilaesMprisService extends AudioServicePlatform {
   late final DBusClient _dBusClient;
-  late final _EcilaesMprisPlayer _mpris;
+  late final EcilaesMprisPlayer _mpris;
   AudioHandlerCallbacks? _handlerCallbacks;
 
+  /// Active stream subscriptions. Stored so they can be cancelled and the
+  /// D-Bus client closed during teardown.
+  final List<StreamSubscription<dynamic>> _subscriptions = [];
+  bool _disposed = false;
+
   void _listenToOpenUriStream() {
-    _mpris.openUriStream.listen((uri) {
-      if (_handlerCallbacks == null) return;
-      _handlerCallbacks!.playFromUri(PlayFromUriRequest(uri: uri));
-    });
+    _subscriptions.add(
+      _mpris.openUriStream.listen((uri) {
+        if (_disposed || _handlerCallbacks == null) return;
+        _handlerCallbacks!.playFromUri(PlayFromUriRequest(uri: uri));
+      }),
+    );
   }
 
   void _listenToSeekStream() {
-    _mpris.positionStream.listen((position) {
-      if (_handlerCallbacks == null) return;
-      _handlerCallbacks!.seek(SeekRequest(position: position));
-    });
+    _subscriptions.add(
+      _mpris.positionStream.listen((position) {
+        if (_disposed || _handlerCallbacks == null) return;
+        _handlerCallbacks!.seek(SeekRequest(position: position));
+      }),
+    );
   }
 
   void _listenToControlStream() {
-    _mpris.controlStream.listen((event) {
-      if (_handlerCallbacks == null) return;
+    _subscriptions.add(
+      _mpris.controlStream.listen((event) {
+        if (_disposed || _handlerCallbacks == null) return;
 
-      switch (event) {
-        case 'play':
-          _handlerCallbacks!.play(const PlayRequest());
-        case 'pause':
-          _handlerCallbacks!.pause(const PauseRequest());
-        case 'next':
-          _handlerCallbacks!.skipToNext(const SkipToNextRequest());
-        case 'previous':
-          _handlerCallbacks!.skipToPrevious(const SkipToPreviousRequest());
-        case 'playPause':
-          _handlerCallbacks!.play(const PlayRequest());
-      }
-    });
+        switch (event) {
+          case 'play':
+            _handlerCallbacks!.play(const PlayRequest());
+          case 'pause':
+            _handlerCallbacks!.pause(const PauseRequest());
+          case 'next':
+            _handlerCallbacks!.skipToNext(const SkipToNextRequest());
+          case 'previous':
+            _handlerCallbacks!.skipToPrevious(const SkipToPreviousRequest());
+          case 'playPause':
+            if (_mpris.playbackState == 'Playing') {
+              _handlerCallbacks!.pause(const PauseRequest());
+            } else {
+              _handlerCallbacks!.play(const PlayRequest());
+            }
+        }
+      }),
+    );
   }
 
   void _listenToVolumeStream() {
-    _mpris.volumeStream.listen((value) {
-      if (_handlerCallbacks == null) return;
-      final req = CustomActionRequest(
-          name: 'dbusVolume', extras: {'value': value});
-      _handlerCallbacks!.customAction(req);
-    });
+    _subscriptions.add(
+      _mpris.volumeStream.listen((value) {
+        if (_disposed || _handlerCallbacks == null) return;
+        final req = CustomActionRequest(
+            name: 'dbusVolume', extras: {'value': value});
+        _handlerCallbacks!.customAction(req);
+      }),
+    );
+  }
+
+  /// Cancel all stream subscriptions and close the D-Bus client. Idempotent
+  /// so it can be called from `stopService` and from a future explicit
+  /// teardown path without risk of double-close.
+  Future<void> _disposeBus() async {
+    if (_disposed) return;
+    _disposed = true;
+    // The player must stop emitting before the client goes away: the
+    // property setters fire un-awaited emits that would otherwise land on a
+    // closed connection and throw `DBusClosedException`.
+    _mpris.markClosed();
+    for (final sub in _subscriptions) {
+      try {
+        await sub.cancel();
+      } catch (_) {
+        // Subscription may already be cancelled; safe to ignore.
+      }
+    }
+    _subscriptions.clear();
+    try {
+      await _dBusClient.close();
+    } catch (_) {
+      // DBusClient may already be closed (e.g. by process exit).
+    }
   }
 
   static void registerWith() {
@@ -125,7 +218,7 @@ class EcilaesMprisService extends AudioServicePlatform {
   @override
   Future<void> configure(ConfigureRequest request) async {
     _dBusClient = DBusClient.session();
-    _mpris = _EcilaesMprisPlayer(
+    _mpris = EcilaesMprisPlayer(
       identity: request.config.androidNotificationChannelName,
     );
 
@@ -148,9 +241,9 @@ class EcilaesMprisService extends AudioServicePlatform {
 
   @override
   Future<void> setState(SetStateRequest request) async {
+    if (_disposed) return;
     _mpris.position = request.state.updatePosition;
-    _mpris.playbackState =
-        request.state.playing ? 'Playing' : 'Paused';
+    _mpris.setPlaybackStatus(request.state.playing ? 'Playing' : 'Paused');
   }
 
   @override
@@ -158,6 +251,8 @@ class EcilaesMprisService extends AudioServicePlatform {
 
   @override
   Future<void> setMediaItem(SetMediaItemRequest request) async {
+    if (_disposed) return;
+
     List<String>? artist;
     if (request.mediaItem.artist != null) {
       artist = [request.mediaItem.artist!];
@@ -168,19 +263,22 @@ class EcilaesMprisService extends AudioServicePlatform {
       genre = [request.mediaItem.genre!];
     }
 
-    _mpris.metadata = Metadata(
+    _mpris.setMetadata(Metadata(
       title: request.mediaItem.title,
       length: request.mediaItem.duration,
       artist: artist,
-      artUrl: request.mediaItem.artUri.toString(),
+      artUrl: request.mediaItem.artUri?.toString(),
       album: request.mediaItem.album,
       genre: genre,
-    );
+    ));
   }
 
   @override
   Future<void> stopService(StopServiceRequest request) async {
-    _mpris.playbackState = 'Stopped';
+    // The bus is going away: stop emitting before it closes, otherwise the
+    // un-awaited emit lands on a closed connection.
+    _mpris.setPlaybackStatus('Stopped');
+    await _disposeBus();
   }
 
   @override

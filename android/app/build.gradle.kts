@@ -16,23 +16,19 @@ plugins {
 
 android {
     namespace = "org.hxprlee.ecilaes"
-    // compileSdk must be 36 — many plugins (file_selector, flutter_curl,
-    // media_kit, shared_preferences, sqflite, url_launcher, etc.) require it
-    // via AAR metadata. targetSdk stays at 34: it controls the Android
-    // runtime contract (MediaSession behavior, etc.) and 34 is what
-    // audio_service 0.18.18 was built and tested against, so its
+    // compileSdk must be 37 — many plugins (file_selector, flutter_curl,
+    // media_kit, shared_preferences, sqflite, url_launcher, permission_handler,
+    // etc.) require it via AAR metadata. targetSdk stays at 34: it controls
+    // the Android runtime contract (MediaSession behavior, etc.) and 34 is
+    // what audio_service 0.18.18 was built and tested against, so its
     // notification / lock-screen / headset callbacks fire correctly on
     // Android 14+.
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
     }
 
     defaultConfig {
@@ -90,6 +86,12 @@ android {
 
 dependencies {
     implementation("androidx.palette:palette-ktx:1.0.0")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
 }
 
 flutter {

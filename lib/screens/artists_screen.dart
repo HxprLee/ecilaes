@@ -15,16 +15,20 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
-import '../router/routes.dart';
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../signals/audio_signal.dart';
+import '../models/library_models.dart';
+import '../services/song_cache.dart';
 import '../utils/navigation.dart';
-import '../widgets/components/sliver_page_header.dart';
 import '../widgets/components/standard_sliver_list.dart';
 import '../widgets/components/standard_sliver_grid.dart';
-import '../models/library_models.dart';
+import '../widgets/components/sliver_page_header.dart';
+import '../widgets/components/thumbnail_tile.dart';
+import '../widgets/components/tile_constants.dart';
+import '../widgets/components/view_toggle_button.dart';
+import '../theme/app_theme_tokens.dart';
 
 class ArtistsScreen extends StatelessWidget {
   const ArtistsScreen({super.key});
@@ -33,6 +37,7 @@ class ArtistsScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return SignalBuilder(builder: (context) {
       final artists = audioSignal.artists.value;
+      final artDir = audioSignal.albumArtDir.value;
       final isGrid = audioSignal.isArtistsGridView.value;
 
       return Scaffold(
@@ -43,14 +48,7 @@ class ArtistsScreen extends StatelessWidget {
               title: 'Artists',
               subtitle: '${artists.length} artists',
               actions: [
-                IconButton(
-                  onPressed: () => audioSignal.isArtistsGridView.value = !isGrid,
-                  icon: FaIcon(
-                    isGrid ? FontAwesomeIcons.list : FontAwesomeIcons.borderAll,
-                    color: Theme.of(context).colorScheme.secondary,
-                    size: 18,
-                  ),
-                ),
+                ViewToggleButton(isGrid: audioSignal.isArtistsGridView),
               ],
             ),
             if (isGrid)
@@ -58,60 +56,51 @@ class ArtistsScreen extends StatelessWidget {
                 items: artists,
                 childAspectRatio: 0.8,
                 itemBuilder: (context, artist, index) {
+                  String? picturePath = artist.picturePath;
+                  if ((picturePath == null || !File(picturePath).existsSync()) &&
+                      artist.songs.isNotEmpty) {
+                    final fallback = artist.songs.first.path;
+                    final p = '$artDir/${SongCache.artFileName(fallback)}';
+                    if (File(p).existsSync()) {
+                      picturePath = p;
+                    }
+                  }
                   return GestureDetector(
                     onTap: () => navigatePush(
                       context,
                       '/artists/${Uri.encodeComponent(artist.name)}',
                     ),
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Expanded(
-                          child: Container(
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                              image: artist.picturePath != null
-                                  ? DecorationImage(
-                                      image: FileImage(File(artist.picturePath!)),
-                                      fit: BoxFit.cover,
-                                    )
-                                  : null,
-                            ),
-                            child: artist.picturePath == null
-                                ? Center(
-                                    child: FaIcon(
-                                      FontAwesomeIcons.user,
-                                      size: 32,
-                                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
-                                    ),
-                                  )
-                                : null,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Center(
-                          child: Text(
-                            artist.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.secondary,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 14,
+                          child: Center(
+                            child: ThumbnailTile.circular(
+                              imagePath: picturePath,
+                              fallbackIcon: FontAwesomeIcons.user,
+                              size: 120,
                             ),
                           ),
                         ),
-                        Center(
-                          child: Text(
-                            '${artist.songCount} songs',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                              fontSize: 12,
-                            ),
+                        const SizedBox(height: 8),
+                        Text(
+                          artist.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: context.colorScheme.secondary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                          ),
+                        ),
+                        Text(
+                          '${artist.songCount} songs',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: context.subtitleText(),
                           ),
                         ),
                       ],
@@ -124,62 +113,52 @@ class ArtistsScreen extends StatelessWidget {
                 items: artists,
                 emptyMessage: 'No artists found',
                 itemBuilder: (context, artist, index) {
-                return ListTile(
-                  contentPadding: const EdgeInsets.symmetric(
-                    vertical: 4,
-                    horizontal: 24,
-                  ),
-                  leading: Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                      image: artist.picturePath != null
-                          ? DecorationImage(
-                              image: FileImage(File(artist.picturePath!)),
-                              fit: BoxFit.cover,
-                            )
-                          : null,
+                  String? picturePath = artist.picturePath;
+                  if ((picturePath == null || !File(picturePath).existsSync()) &&
+                      artist.songs.isNotEmpty) {
+                    final fallback = artist.songs.first.path;
+                    final p = '$artDir/${SongCache.artFileName(fallback)}';
+                    if (File(p).existsSync()) {
+                      picturePath = p;
+                    }
+                  }
+                  return ListTile(
+                    contentPadding: TileConstants.tileContentPadding,
+                    leading: ThumbnailTile.circular(
+                      imagePath: picturePath,
+                      fallbackIcon: FontAwesomeIcons.user,
                     ),
-                    child: artist.picturePath == null
-                        ? Center(
-                            child: FaIcon(
-                              FontAwesomeIcons.user,
-                              size: 18,
-                              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.24),
-                            ),
-                          )
-                        : null,
-                  ),
-                  title: Text(
-                    artist.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.secondary,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
+                    title: Text(
+                      artist.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: context.colorScheme.secondary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
                     ),
-                  ),
-                  subtitle: Text(
-                    '${artist.songCount} songs • ${artist.albums.length} albums',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.7),
-                      fontSize: 12,
+                    subtitle: Text(
+                      '${artist.songCount} songs • ${artist.albums.length} albums',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: context.subtitleText(),
+                        fontSize: 12,
+                      ),
                     ),
-                  ),
-                  trailing: Icon(
-                    Icons.chevron_right,
-                    size: 20,
-                    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38),
-                  ),
-                  onTap: () => navigatePush(context, '${AppRoutes.artists}/${Uri.encodeComponent(artist.name)}'),
-                );
-              },
-            ),
+                    trailing: Icon(
+                      Icons.chevron_right,
+                      size: 20,
+                      color: context.mutedText(),
+                    ),
+                    onTap: () => navigatePush(
+                      context,
+                      '/artists/${Uri.encodeComponent(artist.name)}',
+                    ),
+                  );
+                },
+              ),
           ],
         ),
       );

@@ -22,15 +22,28 @@ import '../yt_album_screen.dart';
 import '../yt_artist_screen.dart';
 import '../yt_playlist_screen.dart';
 import '../search/yt_library_screen.dart';
+import '../../models/song.dart';
 
 List<GoRoute> get youtubeRoutes => [
   GoRoute(
-    path: AppRoutes.youtube,
-    pageBuilder: (context, state) =>
-        buildPageWithTransition(state, const YoutubeMusicScreen()),
+    path: AppRoutes.youtubeMusic,
+    pageBuilder: (context, state) {
+      final source = (state.extra as Map<String, dynamic>?)?['source'] as SongSource? ??
+          SongSource.youtubeMusic;
+      return buildPageWithTransition(state, YoutubeMusicScreen(source: source));
+    },
+  ),
+  // SoundCloud uses the same screen — it has no detail screens, so tapping
+  // items only plays them (the `mapToSong` path handles that correctly).
+  GoRoute(
+    path: AppRoutes.soundcloud,
+    pageBuilder: (context, state) => buildPageWithTransition(
+      state,
+      YoutubeMusicScreen(source: SongSource.soundcloud),
+    ),
   ),
   GoRoute(
-    path: '${AppRoutes.youtube}/album/:id',
+    path: '${AppRoutes.youtubeMusic}/album/:id',
     pageBuilder: (context, state) {
       final id = Uri.decodeComponent(state.pathParameters['id'] ?? '');
       final extra = state.extra as Map<String, dynamic>? ?? {};
@@ -42,7 +55,7 @@ List<GoRoute> get youtubeRoutes => [
     },
   ),
   GoRoute(
-    path: '${AppRoutes.youtube}/artist/:id',
+    path: '${AppRoutes.youtubeMusic}/artist/:id',
     pageBuilder: (context, state) {
       final id = Uri.decodeComponent(state.pathParameters['id'] ?? '');
       final extra = state.extra as Map<String, dynamic>? ?? {};
@@ -54,7 +67,7 @@ List<GoRoute> get youtubeRoutes => [
     },
   ),
   GoRoute(
-    path: '${AppRoutes.youtube}/playlist/:id',
+    path: '${AppRoutes.youtubeMusic}/playlist/:id',
     pageBuilder: (context, state) {
       final id = Uri.decodeComponent(state.pathParameters['id'] ?? '');
       final extra = state.extra as Map<String, dynamic>? ?? {};

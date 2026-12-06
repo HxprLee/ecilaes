@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:file_selector/file_selector.dart';
 import '../../models/song.dart';
 import '../../signals/audio_signal.dart';
@@ -76,7 +76,7 @@ class _EditMetadataDialogState extends State<EditMetadataDialog> {
       acceptedTypeGroups: [typeGroup],
       confirmButtonText: 'Select Image',
     );
-    if (result != null) {
+    if (result != null && mounted) {
       setState(() {
         _newImagePath = result.path;
       });

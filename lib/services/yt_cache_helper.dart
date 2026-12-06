@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'song_cache.dart';
 
 /// A stamped cache entry wrapping data with a write timestamp.
@@ -35,7 +36,7 @@ class YTCacheHelper {
       final file = File('$dir/$key.json');
       await file.writeAsString(jsonEncode(envelope));
     } catch (e) {
-      print('YTCacheHelper write error: $e');
+      debugPrint('YTCacheHelper write error: $e');
     }
   }
 
@@ -66,7 +67,7 @@ class YTCacheHelper {
       }
       return (data: data, timestamp: timestamp);
     } catch (e) {
-      print('YTCacheHelper read error: $e');
+      debugPrint('YTCacheHelper read error: $e');
       return null;
     }
   }
@@ -79,7 +80,7 @@ class YTCacheHelper {
         await directory.delete(recursive: true);
       }
     } catch (e) {
-      print('YTCacheHelper clear error: $e');
+      debugPrint('YTCacheHelper clear error: $e');
     }
   }
 }

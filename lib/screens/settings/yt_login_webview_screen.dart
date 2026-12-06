@@ -17,7 +17,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:go_router/go_router.dart';
@@ -84,9 +84,9 @@ class _YtLoginWebViewScreenState extends State<YtLoginWebViewScreen> {
             : 'YouTube Music Account connected successfully!',
         variant: AppToastVariant.success,
       );
-      if (context.canPop()) {
+      if (context.mounted && context.canPop()) {
         context.pop();
-      } else {
+      } else if (context.mounted) {
         navigateTab(context, AppRoutes.settingsIntegrations);
       }
       return;

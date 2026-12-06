@@ -15,13 +15,14 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../models/playlist.dart';
 import '../../models/song.dart';
+import '../../models/song_extensions.dart';
 import '../../signals/audio_signal.dart';
-import '../../services/YoutubeDatasource.dart';
+import '../../services/youtube_datasource.dart';
 import '../../theme/app_theme_tokens.dart';
 import 'song_tile.dart';
 
@@ -75,7 +76,7 @@ class PlaylistCover extends StatelessWidget {
           // We include file size because many songs (e.g. singles) might have 
           // different album tags but identical artwork files.
           String artKey;
-          if (song.path.startsWith('yt:')) {
+          if (song.isStreaming) {
             artKey = song.path;
           } else {
             int? size;
@@ -123,7 +124,7 @@ class PlaylistCover extends StatelessWidget {
   }
 
   Widget _buildSongArt(Song song, String? artDir) {
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       final videoId = song.path.substring(3);
       return _buildImage(
         NetworkImage(youtubeDatasource.getArtworkUrl(videoId)),
@@ -213,7 +214,7 @@ child: FaIcon(
 
   Widget _buildGridItem(Song song, String? artDir) {
     ImageProvider image;
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       final videoId = song.path.substring(3);
       image = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
     } else {

@@ -38,12 +38,21 @@ abstract class AppRoutes {
   static const String seeMore = '/see-more';
   static const String mood = '/mood';
 
-  // YouTube Music
-  static const String youtube = '/youtube';
+  // Streaming providers
+  /// Canonical path for the YouTube Music provider home tab. Dynamic per
+  /// provider: `<source.name>` (e.g. `/youtubeMusic`, `/soundcloud`).
+  static const String youtubeMusic = '/youtubeMusic';
+  static const String soundcloud = '/soundcloud';
+  static const String streamingHome = '/streaming';
+
+  // Back-compat: legacy path still resolves to the YouTube Music screen.
+  static const String youtube = youtubeMusic;
+
+  // Provider library routes
   static const String ytLibraryPlaylists = '/yt-library/playlists';
   static const String ytLibraryAlbums = '/yt-library/albums';
   static const String ytLibraryArtists = '/yt-library/artists';
-  static const String ytPlaylistLM = '/youtube/playlist/LM';
+  static const String ytPlaylistLM = '/youtubeMusic/playlist/LM';
 
   // Settings
   static const String settings = '/settings';
@@ -66,4 +75,7 @@ abstract class AppRoutes {
       '/settings/library/manage_cache';
   static const String settingsIntegrationsYoutubeLogin =
       '/settings/integrations/youtube-login';
+  static const String settingsIntegrationsSoundcloudLogin =
+      '/settings/integrations/soundcloud-login';
+  static const String settingsProviders = '/settings/providers';
 }

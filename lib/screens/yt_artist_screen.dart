@@ -14,16 +14,19 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../router/routes.dart';
 import '../signals/audio_signal.dart';
 import '../signals/search_signal.dart';
 import '../models/song.dart';
-import '../services/YoutubeDatasource.dart';
+import '../services/youtube_datasource.dart';
 import '../utils/navigation.dart';
-import '../widgets/components/sliver_page_header.dart';
+import '../widgets/components/detail_page_header.dart';
+import '../widgets/components/horizontal_card_row.dart';
+import '../widgets/components/image_card.dart';
+import '../widgets/components/loading_sliver.dart';
 import '../widgets/components/song_list_view.dart';
 import '../widgets/song_actions_sheet.dart';
 import '../theme/app_theme_tokens.dart';
@@ -44,32 +47,35 @@ class YtArtistScreen extends StatefulWidget {
   State<YtArtistScreen> createState() => _YtArtistScreenState();
 }
 
-class _YtArtistScreenState extends State<YtArtistScreen> {
+class _YtArtistScreenState extends State<YtArtistScreen>
+    with DetailHeaderArtBinding<YtArtistScreen> {
   late final Signal<Map<String, dynamic>> _artistData;
   late final Signal<bool> _loading;
+
+  @override
+  bool get headerArtCoverIsNetwork => true;
+
+  @override
+  String? get headerArtCoverPath {
+    final data = _artistData.value;
+    final thumb = data['thumbnailUrl'] ?? widget.thumbnailUrl;
+    return thumb.toString().isNotEmpty ? thumb.toString() : null;
+  }
+
+  @override
+  String? get headerPageTitle =>
+      _artistData.value['name']?.toString() ?? widget.name;
 
   @override
   void initState() {
     super.initState();
     _artistData = signal<Map<String, dynamic>>({});
     _loading = signal<bool>(true);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      audioSignal.headerPageTitle.value = widget.name;
-      final thumb = widget.thumbnailUrl;
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
-    });
     _load();
   }
 
   @override
   void dispose() {
-    audioSignal.headerPageTitle.value = null;
-    audioSignal.headerArtCover.value = null;
-    audioSignal.headerArtCoverIsNetwork.value = false;
     _artistData.dispose();
     _loading.dispose();
     super.dispose();
@@ -82,27 +88,49 @@ class _YtArtistScreenState extends State<YtArtistScreen> {
     _loading.value = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      audioSignal.headerPageTitle.value = data['name'] ?? widget.name;
-      final thumb = data['thumbnailUrl'] ?? '';
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
       final topSongs = data['topSongs'] as List<Song>? ?? [];
       if (topSongs.isNotEmpty) {
         searchSignal.ytBrowseResults.value = [
           ...searchSignal.ytBrowseResults.value,
           ...topSongs,
         ];
+        searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+          ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
+          ...topSongs,
+        ];
       }
     });
+  }
+
+  Widget _sectionHeader(BuildContext context, String text) {
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 32, 24, 16),
+        child: Text(
+          text,
+          style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.bold,
+                letterSpacing: -0.5,
+              ),
+        ),
+      ),
+    );
+  }
+
+  String _artUrlForItem(Map<String, dynamic> item) {
+    final thumbs = item['thumbnails'];
+    if (thumbs is List && thumbs.isNotEmpty) {
+      return youtubeDatasource.transformThumbnail(
+        thumbs.last['url']?.toString() ?? '',
+      );
+    }
+    return '';
   }
 
   @override
   Widget build(BuildContext context) {
     return SignalBuilder(
       builder: (context) {
-        final cs = Theme.of(context).colorScheme;
         final data = _artistData.value;
         final loading = _loading.value;
         final name = data['name'] ?? widget.name;
@@ -116,107 +144,22 @@ class _YtArtistScreenState extends State<YtArtistScreen> {
           backgroundColor: Colors.transparent,
           body: CustomScrollView(
             slivers: [
-              SliverPageHeader(
+              DetailPageHeader(
                 title: name,
                 subtitle: subscribers.isNotEmpty
                     ? '$subscribers subscribers'
                     : null,
-                leading: Container(
-                  width: 120,
-                  height: 120,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: cs.surfaceContainerHighest,
-                    image: thumbUrl.isNotEmpty
-                        ? DecorationImage(
-                            image: NetworkImage(thumbUrl),
-                            fit: BoxFit.cover,
-                          )
-                        : null,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.25),
-                        blurRadius: 20,
-                        offset: const Offset(0, 10),
-                      ),
-                    ],
-                  ),
-                  child: thumbUrl.isEmpty
-                      ? Center(
-                          child: FaIcon(
-                            FontAwesomeIcons.user,
-                            size: 48,
-                            color: cs.secondary.withValues(alpha: 0.5),
-                          ),
-                        )
-                      : null,
-                ),
-                underTextActions: !loading && topSongs.isNotEmpty
-                    ? [
-                        ElevatedButton.icon(
-                          onPressed: () => audioSignal.playSong(
-                            topSongs.first,
-                            fromList: topSongs,
-                          ),
-                          icon: const FaIcon(FontAwesomeIcons.play, size: 14),
-                          label: const Text('Play'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: cs.secondary,
-                            foregroundColor: cs.onSecondary,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 20,
-                              vertical: 8,
-                            ),
-                            shape: const StadiumBorder(),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton(
-                          onPressed: () =>
-                              audioSignal.playShuffledFromList(topSongs),
-                          style: OutlinedButton.styleFrom(
-                            shape: const CircleBorder(),
-                            padding: const EdgeInsets.all(12),
-                            side: BorderSide(
-                              color: cs.secondary.withValues(alpha: 0.3),
-                            ),
-                            foregroundColor: cs.secondary,
-                          ),
-                          child: FaIcon(
-                            FontAwesomeIcons.shuffle,
-                            size: 14,
-                            color: cs.secondary,
-                          ),
-                        ),
-                      ]
-                    : null,
-                backgroundImage: thumbUrl.isNotEmpty
-                    ? NetworkImage(thumbUrl)
-                    : null,
+                songs: topSongs,
+                artNetworkUrl: thumbUrl,
+                fallbackIcon: FontAwesomeIcons.user,
+                circularLeading: true,
               ),
 
               if (loading)
-                const SliverFillRemaining(
-                  child: Center(child: CircularProgressIndicator()),
-                )
+                const LoadingSliver()
               else ...[
-                // Top Songs header
                 if (topSongs.isNotEmpty) ...[
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24.0,
-                        vertical: 12.0,
-                      ),
-                      child: Text(
-                        'Popular Songs',
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: -0.5,
-                        ),
-                      ),
-                    ),
-                  ),
+                  _sectionHeader(context, 'Popular Songs'),
                   SongListView(
                     songs: topSongs,
                     showIndex: false,
@@ -229,117 +172,63 @@ class _YtArtistScreenState extends State<YtArtistScreen> {
                       icon: FaIcon(
                         FontAwesomeIcons.ellipsisVertical,
                         size: 16,
-                        color: cs.onSurface.withValues(alpha: 0.38),
+                        color: context.mutedText(),
                       ),
                     ),
                   ),
                 ],
 
-                // Albums
                 if (albums.isNotEmpty) ...[
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 32, 24, 16),
-                      child: Text(
-                        'Albums',
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: -0.5,
-                        ),
-                      ),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: SizedBox(
-                      height: 220,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        itemCount: albums.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 16),
-                        itemBuilder: (context, index) {
-                          final album = albums[index];
-                          final thumbs = album['thumbnails'];
-                          String artUrl = '';
-                          if (thumbs is List && thumbs.isNotEmpty) {
-                            artUrl = youtubeDatasource.transformThumbnail(
-                              thumbs.last['url']?.toString() ?? '',
+                  _sectionHeader(context, 'Albums'),
+                  HorizontalCardRow<Map<String, dynamic>>(
+                    items: albums,
+                    itemBuilder: (context, album) {
+                      final artUrl = _artUrlForItem(album);
+                      return ImageCard.square(
+                        title: album['title'] ?? '',
+                        subtitle: album['year']?.toString() ?? '',
+                        imageUrl: artUrl,
+                        onTap: () {
+                          if (album['browseId'] != null) {
+                            navigatePush(
+                              context,
+                              '${AppRoutes.youtube}/album/${Uri.encodeComponent(album['browseId'])}',
+                              extra: {
+                                'title': album['title'] ?? '',
+                                'thumbnailUrl': artUrl,
+                              },
                             );
                           }
-                          return _AlbumCard(
-                            title: album['title'] ?? '',
-                            subtitle: album['year']?.toString() ?? '',
-                            thumbnailUrl: artUrl,
-                            onTap: () {
-                              if (album['browseId'] != null) {
-                                navigatePush(
-                                  context,
-                                  '${AppRoutes.youtube}/album/${Uri.encodeComponent(album['browseId'])}',
-                                  extra: {
-                                    'title': album['title'] ?? '',
-                                    'thumbnailUrl': artUrl,
-                                  },
-                                );
-                              }
-                            },
-                          );
                         },
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 ],
 
-                // Singles
                 if (singles.isNotEmpty) ...[
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 32, 24, 16),
-                      child: Text(
-                        'Singles',
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: -0.5,
-                        ),
-                      ),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: SizedBox(
-                      height: 220,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        itemCount: singles.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 16),
-                        itemBuilder: (context, index) {
-                          final single = singles[index];
-                          final thumbs = single['thumbnails'];
-                          String artUrl = '';
-                          if (thumbs is List && thumbs.isNotEmpty) {
-                            artUrl = youtubeDatasource.transformThumbnail(
-                              thumbs.last['url']?.toString() ?? '',
+                  _sectionHeader(context, 'Singles'),
+                  HorizontalCardRow<Map<String, dynamic>>(
+                    items: singles,
+                    itemBuilder: (context, single) {
+                      final artUrl = _artUrlForItem(single);
+                      return ImageCard.square(
+                        title: single['title'] ?? '',
+                        subtitle: single['year']?.toString() ?? '',
+                        imageUrl: artUrl,
+                        onTap: () {
+                          if (single['browseId'] != null) {
+                            navigatePush(
+                              context,
+                              '${AppRoutes.youtube}/album/${Uri.encodeComponent(single['browseId'])}',
+                              extra: {
+                                'title': single['title'] ?? '',
+                                'thumbnailUrl': artUrl,
+                              },
                             );
                           }
-                          return _AlbumCard(
-                            title: single['title'] ?? '',
-                            subtitle: single['year']?.toString() ?? '',
-                            thumbnailUrl: artUrl,
-                            onTap: () {
-                              if (single['browseId'] != null) {
-                                navigatePush(
-                                  context,
-                                  '${AppRoutes.youtube}/album/${Uri.encodeComponent(single['browseId'])}',
-                                  extra: {
-                                    'title': single['title'] ?? '',
-                                    'thumbnailUrl': artUrl,
-                                  },
-                                );
-                              }
-                            },
-                          );
                         },
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 ],
               ],
@@ -354,83 +243,6 @@ class _YtArtistScreenState extends State<YtArtistScreen> {
           ),
         );
       },
-    );
-  }
-}
-
-class _AlbumCard extends StatelessWidget {
-  final String title;
-  final String subtitle;
-  final String thumbnailUrl;
-  final VoidCallback onTap;
-
-  const _AlbumCard({
-    required this.title,
-    required this.subtitle,
-    required this.thumbnailUrl,
-    required this.onTap,
-  });
-
-  static Color _placeholderIconColor(BuildContext context) {
-    if (context.isMaterial3) {
-      return context.colorScheme.onSurface.withValues(alpha: 0.2);
-    }
-    return Colors.white24;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: SizedBox(
-        width: 160,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            AspectRatio(
-              aspectRatio: 1,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: thumbnailUrl.isNotEmpty
-                    ? Image.network(
-                        thumbnailUrl,
-                        fit: BoxFit.cover,
-                        errorBuilder: (context, _, _) => Container(
-                          color: Colors.grey[900],
-                          child: Icon(
-                            Icons.album,
-                            color: _AlbumCard._placeholderIconColor(context),
-                          ),
-                        ),
-                      )
-                    : Container(color: Colors.grey[900]),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.secondary,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Theme.of(
-                  context,
-                ).colorScheme.secondary.withValues(alpha: 0.6),
-                fontSize: 12,
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

@@ -14,19 +14,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../signals/audio_signal.dart';
 import '../models/song.dart';
 import '../models/library_models.dart';
-import '../widgets/components/sliver_page_header.dart';
+import '../widgets/components/detail_page_header.dart';
+import '../widgets/components/empty_sliver.dart';
 import '../widgets/components/song_list_view.dart';
 import '../widgets/song_actions_sheet.dart';
 import '../widgets/components/song_tile.dart';
 import '../widgets/components/standard_sliver_grid.dart';
 import '../widgets/components/song_grid_card.dart';
+import '../widgets/components/view_toggle_button.dart';
+import '../theme/app_theme_tokens.dart';
 
 class ArtistDetailScreen extends StatefulWidget {
   final String artistName;
@@ -37,191 +39,62 @@ class ArtistDetailScreen extends StatefulWidget {
   State<ArtistDetailScreen> createState() => _ArtistDetailScreenState();
 }
 
-class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
-  @override
-  void initState() {
-    super.initState();
-    _updateHeaderArt();
-  }
-
-  @override
-  void dispose() {
-    audioSignal.headerArtCover.value = null;
-    super.dispose();
-  }
-
-  void _updateHeaderArt() {
+class _ArtistDetailScreenState extends State<ArtistDetailScreen>
+    with DetailHeaderArtBinding<ArtistDetailScreen> {
+  Artist get _artist {
     final artists = audioSignal.artists.value;
-    final artist = artists.firstWhere(
-      (a) => a.name == widget.artistName,
-      orElse: () => Artist(name: widget.artistName, songs: []),
-    );
-
-    if (artist.songs.isNotEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        audioSignal.headerArtCover.value = artist.songs.first.path;
-      });
-    }
+    final map = {for (final a in artists) a.name: a};
+    return map[widget.artistName] ?? Artist(name: widget.artistName, songs: []);
   }
+
+  @override
+  String? get headerArtCoverPath => _artist.picturePath ??
+      (_artist.songs.isNotEmpty ? _artist.songs.first.path : null);
+
+  @override
+  String? get headerPageTitle => widget.artistName;
 
   @override
   Widget build(BuildContext context) {
     return SignalBuilder(
       builder: (context) {
-        final artists = audioSignal.artists.value;
-        final artist = artists.firstWhere(
-          (a) => a.name == widget.artistName,
-          orElse: () => Artist(name: widget.artistName, songs: []),
-        );
-
+        final artist = _artist;
         final artDir = audioSignal.albumArtDir.value;
-        final firstSongWithArt = artist.songs.firstWhere(
-          (s) => s.path.isNotEmpty,
-          orElse: () =>
-              artist.songs.isNotEmpty ? artist.songs.first : Song.fromPath(''),
-        );
-        final artPath = firstSongWithArt.path.isNotEmpty
-            ? SongTile.getArtPath(firstSongWithArt.path, artDir)
-            : '';
+
+        String fallbackArtPath = '';
+        if (artist.songs.isNotEmpty) {
+          final firstSongWithArt = artist.songs.firstWhere(
+            (s) => s.path.isNotEmpty,
+            orElse: () => artist.songs.first,
+          );
+          if (firstSongWithArt.path.isNotEmpty) {
+            fallbackArtPath =
+                SongTile.getArtPath(firstSongWithArt.path, artDir);
+          }
+        }
+
+        final isEmpty = artist.songs.isEmpty;
 
         return Scaffold(
           backgroundColor: Colors.transparent,
           body: CustomScrollView(
             slivers: [
-              SliverPageHeader(
+              DetailPageHeader(
                 title: artist.name,
                 subtitle:
                     '${artist.songCount} songs • ${artist.albums.length} albums',
+                songs: artist.songs,
+                artPath: artist.picturePath ?? fallbackArtPath,
+                fallbackIcon: FontAwesomeIcons.user,
+                circularLeading: true,
                 actions: [
-                  IconButton(
-                    onPressed: () => audioSignal.isArtistDetailGridView.value =
-                        !audioSignal.isArtistDetailGridView.value,
-                    icon: FaIcon(
-                      audioSignal.isArtistDetailGridView.value
-                          ? FontAwesomeIcons.list
-                          : FontAwesomeIcons.borderAll,
-                      color: Theme.of(context).colorScheme.secondary,
-                      size: 18,
-                    ),
-                  ),
+                  ViewToggleButton(isGrid: audioSignal.isArtistDetailGridView),
                 ],
-                leading: Container(
-                  width: 120,
-                  height: 120,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.surfaceContainerHighest,
-                    image: artist.picturePath != null
-                        ? DecorationImage(
-                            image: ResizeImage(
-                              FileImage(File(artist.picturePath!)),
-                              width: 240,
-                            ),
-                            fit: BoxFit.cover,
-                          )
-                        : (artPath.isNotEmpty && File(artPath).existsSync()
-                              ? DecorationImage(
-                                  image: ResizeImage(
-                                    FileImage(File(artPath)),
-                                    width: 240,
-                                  ),
-                                  fit: BoxFit.cover,
-                                )
-                              : null),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.25),
-                        blurRadius: 20,
-                        offset: const Offset(0, 10),
-                      ),
-                    ],
-                  ),
-                  child:
-                      (artist.picturePath == null &&
-                          (artPath.isEmpty || !File(artPath).existsSync()))
-                      ? Center(
-                          child: FaIcon(
-                            FontAwesomeIcons.user,
-                            size: 48,
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.secondary.withValues(alpha: 0.5),
-                          ),
-                        )
-                      : null,
-                ),
-                underTextActions: [
-                  ElevatedButton.icon(
-                    onPressed: () => audioSignal.playSong(
-                      artist.songs.first,
-                      fromList: artist.songs,
-                    ),
-                    icon: const FaIcon(FontAwesomeIcons.play, size: 14),
-                    label: const Text('Play'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Theme.of(context).colorScheme.secondary,
-                      foregroundColor: Theme.of(
-                        context,
-                      ).colorScheme.onSecondary,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 8,
-                      ),
-                      shape: const StadiumBorder(),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: () =>
-                        audioSignal.playShuffledFromList(artist.songs),
-                    style: OutlinedButton.styleFrom(
-                      shape: const CircleBorder(),
-                      padding: const EdgeInsets.all(12),
-                      side: BorderSide(
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.secondary.withValues(alpha: 0.3),
-                      ),
-                    ),
-                    child: FaIcon(
-                      FontAwesomeIcons.shuffle,
-                      size: 14,
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
-                  ),
-                ],
-                backgroundImage:
-                    (artist.picturePath != null &&
-                        File(artist.picturePath!).existsSync())
-                    ? FileImage(File(artist.picturePath!))
-                    : (artPath.isNotEmpty && File(artPath).existsSync()
-                          ? FileImage(File(artPath))
-                          : null),
               ),
 
-              // Songs Title
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24.0,
-                    vertical: 12.0,
-                  ),
-                  child: Text(
-                    audioSignal.isArtistDetailGridView.value
-                        ? 'Songs'
-                        : 'Popular Songs',
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: -0.5,
-                    ),
-                  ),
-                ),
-              ),
-
-              // Songs List/Grid
-              if (audioSignal.isArtistDetailGridView.value)
+              if (isEmpty)
+                const EmptySliver(message: 'No tracks for this artist')
+              else if (audioSignal.isArtistDetailGridView.value)
                 StandardSliverGrid<Song>(
                   items: artist.songs,
                   childAspectRatio: 0.8,
@@ -237,17 +110,17 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               else
                 SongListView(
                   songs: artist.songs,
-                  showIndex: false,
+                  showIndex: true,
                   addBottomPadding: false,
                   trailingBuilder: (context, song, index) => IconButton(
-                    onPressed: () =>
-                        showSongMoreActionsSheet(context: context, song: song),
+                    onPressed: () => showSongMoreActionsSheet(
+                      context: context,
+                      song: song,
+                    ),
                     icon: FaIcon(
                       FontAwesomeIcons.ellipsisVertical,
                       size: 16,
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.38),
+                      color: context.mutedText(0.38),
                     ),
                   ),
                 ),

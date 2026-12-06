@@ -21,6 +21,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/song.dart';
+import '../models/song_extensions.dart';
+import 'streaming/provider_registry.dart';
 
 class SharedPayload {
   final String kind;
@@ -46,6 +48,7 @@ class ShareIntentService {
 
   final StreamController<SharedPayload> _controller =
       StreamController<SharedPayload>.broadcast();
+  StreamSubscription<dynamic>? _eventsSubscription;
   bool _subscribed = false;
   bool _coldStartConsumed = false;
 
@@ -64,7 +67,7 @@ class ShareIntentService {
   Future<void> _ensureSubscribed() async {
     if (_subscribed) return;
     _subscribed = true;
-    _events.receiveBroadcastStream().listen(
+    _eventsSubscription = _events.receiveBroadcastStream().listen(
       (event) {
         if (event is Map) {
           _controller.add(SharedPayload.fromMap(event));
@@ -91,10 +94,17 @@ class ShareIntentService {
   /// does something useful.
   Future<void> shareSong(Song song) async {
     final path = song.path;
-    if (path.startsWith('yt:')) {
-      final url = buildMusicUrl(path);
-      final subject = '${song.title} – ${song.artist}';
-      await shareText(url, subject: subject, hint: 'URL');
+    if (path.isStreaming) {
+      try {
+        final ds = providerRegistry.datasource(song.streamingSource!);
+        final url = ds.getSongShareUrl(song);
+        if (url.isNotEmpty) {
+          await shareText(url, subject: '${song.title} – ${song.artist}', hint: 'URL');
+        }
+      } catch (_) {
+        // Fallback: copy path to clipboard
+        await shareText(path, subject: '${song.title} – ${song.artist}', hint: 'URL');
+      }
     } else {
       await shareFile(path, mimeType: detectMime(path));
     }
@@ -103,8 +113,9 @@ class ShareIntentService {
   /// Build a music.youtube.com watch URL for a videoId.
   /// All `yt:` paths in Ecilaes originate from the YT Music API, so the
   /// share URL is always music.youtube.com.
+  @Deprecated('Use providerRegistry.datasource(source).getSongShareUrl(song) instead.')
   static String buildMusicUrl(String path) {
-    final videoId = path.startsWith('yt:') ? path.substring(3) : path;
+    final videoId = path.isYt ? path.substring(3) : path;
     return 'https://music.youtube.com/watch?v=$videoId';
   }
 
@@ -126,7 +137,7 @@ class ShareIntentService {
     try {
       await _method.invokeMethod('shareText', {
         'text': text,
-        if (subject != null) 'subject': subject,
+        'subject': ?subject,
       });
     } catch (_) {
       await _copyToClipboard(text);
@@ -141,7 +152,7 @@ class ShareIntentService {
     try {
       await _method.invokeMethod('shareFile', {
         'path': path,
-        if (mimeType != null) 'mimeType': mimeType,
+        'mimeType': ?mimeType,
       });
     } catch (_) {
       await _copyToClipboard(path);
@@ -192,8 +203,10 @@ class ShareIntentService {
     return null;
   }
 
-  void dispose() {
-    _controller.close();
+  Future<void> dispose() async {
+    await _eventsSubscription?.cancel();
+    _eventsSubscription = null;
+    await _controller.close();
   }
 }
 

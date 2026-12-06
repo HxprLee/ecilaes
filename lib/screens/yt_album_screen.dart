@@ -14,16 +14,19 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../signals/audio_signal.dart';
 import '../signals/search_signal.dart';
 import '../models/song.dart';
-import '../services/YoutubeDatasource.dart';
-import '../widgets/components/sliver_page_header.dart';
+import '../services/youtube_datasource.dart';
+import '../widgets/components/detail_page_header.dart';
+import '../widgets/components/empty_sliver.dart';
+import '../widgets/components/loading_sliver.dart';
 import '../widgets/components/song_list_view.dart';
 import '../widgets/song_actions_sheet.dart';
+import '../theme/app_theme_tokens.dart';
 
 class YtAlbumScreen extends StatefulWidget {
   final String browseId;
@@ -41,31 +44,28 @@ class YtAlbumScreen extends StatefulWidget {
   State<YtAlbumScreen> createState() => _YtAlbumScreenState();
 }
 
-class _YtAlbumScreenState extends State<YtAlbumScreen> {
+class _YtAlbumScreenState extends State<YtAlbumScreen>
+    with DetailHeaderArtBinding<YtAlbumScreen> {
   Map<String, dynamic> _albumData = {};
   bool _loading = true;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      audioSignal.headerPageTitle.value = widget.title;
-      final thumb = widget.thumbnailUrl;
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
-    });
-    _load();
+  bool get headerArtCoverIsNetwork => true;
+
+  @override
+  String? get headerArtCoverPath {
+    final thumb = _albumData['thumbnailUrl'] ?? widget.thumbnailUrl;
+    return thumb.isNotEmpty ? thumb : null;
   }
 
   @override
-  void dispose() {
-    audioSignal.headerPageTitle.value = null;
-    audioSignal.headerArtCover.value = null;
-    audioSignal.headerArtCoverIsNetwork.value = false;
-    super.dispose();
+  String? get headerPageTitle =>
+      _albumData['title']?.toString() ?? widget.title;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
   }
 
   Future<void> _load() async {
@@ -75,16 +75,14 @@ class _YtAlbumScreenState extends State<YtAlbumScreen> {
         _albumData = data;
         _loading = false;
       });
-      audioSignal.headerPageTitle.value = data['title'] ?? widget.title;
-      final thumb = data['thumbnailUrl'] ?? widget.thumbnailUrl;
-      if (thumb.isNotEmpty) {
-        audioSignal.headerArtCover.value = thumb;
-        audioSignal.headerArtCoverIsNetwork.value = true;
-      }
       final tracks = data['tracks'] as List<Song>? ?? [];
       if (tracks.isNotEmpty) {
         searchSignal.ytBrowseResults.value = [
           ...searchSignal.ytBrowseResults.value,
+          ...tracks,
+        ];
+        searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+          ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
           ...tracks,
         ];
       }
@@ -93,7 +91,6 @@ class _YtAlbumScreenState extends State<YtAlbumScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     final title = _albumData['title'] ?? widget.title;
     final artist = _albumData['artistName'] ?? '';
     final year = _albumData['year'] ?? '';
@@ -104,92 +101,19 @@ class _YtAlbumScreenState extends State<YtAlbumScreen> {
       backgroundColor: Colors.transparent,
       body: CustomScrollView(
         slivers: [
-          SliverPageHeader(
+          DetailPageHeader(
             title: title,
-            subtitle: [artist, if (year.isNotEmpty) year].join(' • '),
-            leading: Container(
-              width: 120,
-              height: 120,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                color: cs.surfaceContainerHighest,
-                image: thumbUrl.isNotEmpty
-                    ? DecorationImage(
-                        image: NetworkImage(thumbUrl),
-                        fit: BoxFit.cover,
-                      )
-                    : null,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.35),
-                    blurRadius: 24,
-                    offset: const Offset(0, 12),
-                  ),
-                ],
-              ),
-              child: thumbUrl.isEmpty
-                  ? Center(
-                      child: Icon(
-                        Icons.album,
-                        size: 48,
-                        color: cs.onSurface.withValues(alpha: 0.2),
-                      ),
-                    )
-                  : null,
-            ),
-            underTextActions: !_loading && tracks.isNotEmpty
-                ? [
-                    ElevatedButton.icon(
-                      onPressed: () =>
-                          audioSignal.playSong(tracks.first, fromList: tracks),
-                      icon: const FaIcon(FontAwesomeIcons.play, size: 14),
-                      label: const Text('Play'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: cs.secondary,
-                        foregroundColor: cs.onSecondary,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 8,
-                        ),
-                        shape: const StadiumBorder(),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton(
-                      onPressed: () => audioSignal.playShuffledFromList(tracks),
-                      style: OutlinedButton.styleFrom(
-                        shape: const CircleBorder(),
-                        padding: const EdgeInsets.all(12),
-                        side: BorderSide(
-                          color: cs.secondary.withValues(alpha: 0.3),
-                        ),
-                      ),
-                      child: FaIcon(
-                        FontAwesomeIcons.shuffle,
-                        size: 14,
-                        color: cs.secondary,
-                      ),
-                    ),
-                  ]
-                : null,
-            backgroundImage: thumbUrl.isNotEmpty
-                ? NetworkImage(thumbUrl)
-                : null,
+            subtitle: [artist, if (year.toString().isNotEmpty) year]
+                .join(' • '),
+            songs: tracks,
+            artNetworkUrl: thumbUrl,
+            fallbackIcon: FontAwesomeIcons.compactDisc,
           ),
 
           if (_loading)
-            const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            )
+            const LoadingSliver()
           else if (tracks.isEmpty)
-            SliverFillRemaining(
-              child: Center(
-                child: Text(
-                  'No tracks found',
-                  style: TextStyle(color: cs.secondary.withValues(alpha: 0.6)),
-                ),
-              ),
-            )
+            const EmptySliver(message: 'No tracks found')
           else
             SongListView(
               songs: tracks,
@@ -201,7 +125,7 @@ class _YtAlbumScreenState extends State<YtAlbumScreen> {
                 icon: FaIcon(
                   FontAwesomeIcons.ellipsisVertical,
                   size: 16,
-                  color: cs.onSurface.withValues(alpha: 0.38),
+                  color: context.mutedText(),
                 ),
               ),
             ),

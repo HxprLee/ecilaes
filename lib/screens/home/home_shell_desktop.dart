@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../../signals/shell_layout_signal.dart';
 import '../../services/navigation/back_handler.dart';
@@ -41,16 +41,22 @@ class _HomeShellDesktopState extends State<HomeShellDesktop> {
     super.didChangeDependencies();
     final width = MediaQuery.of(context).size.width;
 
+    bool? newCollapsed;
     if (_lastWidth == null) {
-      _isSidebarCollapsed = width < 1200;
+      newCollapsed = width < 1200;
     } else {
       if (_lastWidth! >= 1200 && width < 1200) {
-        _isSidebarCollapsed = true;
+        newCollapsed = true;
       } else if (_lastWidth! < 1200 && width >= 1200) {
-        _isSidebarCollapsed = false;
+        newCollapsed = false;
       }
     }
     _lastWidth = width;
+    if (newCollapsed != null && newCollapsed != _isSidebarCollapsed) {
+      setState(() {
+        _isSidebarCollapsed = newCollapsed!;
+      });
+    }
   }
 
   void _toggleSidebar() {
@@ -78,8 +84,14 @@ class _HomeShellDesktopState extends State<HomeShellDesktop> {
     // Publish the sidebar's effective width so widgets mounted above the
     // Navigator (e.g. the toast host) can dodge it. Done in a post-frame
     // callback to avoid mutating signals during build.
+    //
+    // The width only changes at the collapsed/expanded breakpoints, but this
+    // callback runs on every frame the shell rebuilds. Guarding the write
+    // keeps a resize from waking every `SignalBuilder` that reads
+    // `sidebarWidth` for no reason.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (shellLayoutSignal.sidebarWidth.value == contentLeftOffset) return;
       shellLayoutSignal.setSidebarWidth(contentLeftOffset);
     });
 

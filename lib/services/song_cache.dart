@@ -16,13 +16,17 @@
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
+import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/song.dart';
 
 class SongCache {
   static const String _cacheFileName = 'song_cache.json';
   static const String _artDirName = 'album_art';
+
+  // Serializes cache writes so concurrent saves can't interleave.
+  static Future<void> _writeTail = Future.value();
 
   static Future<String> get cacheDir async {
     final dir = await getApplicationDocumentsDirectory();
@@ -52,9 +56,11 @@ class SongCache {
     }
   }
 
-  /// Generate a unique filename for album art based on song path
-  static String _artFileName(String songPath) {
-    return '${songPath.hashCode.abs()}.jpg';
+  /// Generate a unique filename for album art based on song path.
+  /// SHA-1 avoids the 32-bit collision risk of String.hashCode.
+  static String artFileName(String songPath) {
+    final digest = sha1.convert(utf8.encode(songPath));
+    return '${digest.toString()}.jpg';
   }
 
   /// Load all cached songs (without loading album art bytes into memory)
@@ -71,23 +77,29 @@ class SongCache {
 
       final songs = <Song>[];
       
-      // Perform existence checks in parallel to avoid sequential IO bottlenecks
-      final existenceChecks = jsonList.map((json) {
-        final artPath = '$artDirPath/${_artFileName(json['path'])}';
-        return File(artPath).exists();
-      }).toList();
-      
-      final hasArtList = await Future.wait(existenceChecks);
+      final existingArtFiles = <String>{};
+      final artDirectory = Directory(artDirPath);
+      if (await artDirectory.exists()) {
+        await for (final entity in artDirectory.list(followLinks: false)) {
+          if (entity is File) {
+            existingArtFiles.add(entity.path.split(Platform.pathSeparator).last);
+          }
+        }
+      }
 
       for (int i = 0; i < jsonList.length; i++) {
         final json = jsonList[i];
-        final hasArt = hasArtList[i];
+        if (json is! Map<String, dynamic>) continue;
+        final path = json['path'];
+        if (path is! String || path.isEmpty) continue;
+        final expectedArtFileName = artFileName(path);
+        final hasArt = existingArtFiles.contains(expectedArtFileName);
 
         songs.add(
           Song(
-            path: json['path'],
+            path: path,
             title: (json['title'] == null || json['title'] == 'Unknown')
-                ? Song.fromPath(json['path']).title
+                ? Song.fromPath(path).title
                 : json['title'],
             artist: json['artist'] ?? 'Unknown Artist',
             album: json['album'],
@@ -111,42 +123,46 @@ class SongCache {
 
       return songs;
     } catch (e) {
-      print('Error loading cache: $e');
+      debugPrint('Error loading cache: $e');
       return [];
     }
   }
 
   /// Save all songs to cache (album art saved to disk separately)
-  static Future<void> saveCache(List<Song> songs) async {
-    try {
-      await init();
-
-      final jsonList = <Map<String, dynamic>>[];
-      for (final song in songs) {
-        jsonList.add({
-          'path': song.path,
-          'title': song.title,
-          'artist': song.artist,
-          'album': song.album,
-          'hasAlbumArt': song.hasAlbumArt,
-          'lyrics': song.lyrics,
-          'durationMs': song.duration?.inMilliseconds,
-          'bitrate': song.bitrate,
-          'size': song.size,
-          'modifiedAt': song.modifiedAt?.millisecondsSinceEpoch,
-          'gainDb': song.gainDb,
-          'trackPeak': song.trackPeak,
-          'albumGainDb': song.albumGainDb,
-          'albumPeak': song.albumPeak,
-        });
-      }
-
-      final file = File(await _cacheFilePath);
-      await file.writeAsString(jsonEncode(jsonList));
-      print('Saved ${songs.length} songs to cache');
-    } catch (e) {
-      print('Error saving cache: $e');
+  static Future<void> saveCache(List<Song> songs) {
+    final jsonList = <Map<String, dynamic>>[];
+    for (final song in songs) {
+      jsonList.add({
+        'path': song.path,
+        'title': song.title,
+        'artist': song.artist,
+        'album': song.album,
+        'hasAlbumArt': song.hasAlbumArt,
+        'lyrics': song.lyrics,
+        'durationMs': song.duration?.inMilliseconds,
+        'bitrate': song.bitrate,
+        'size': song.size,
+        'modifiedAt': song.modifiedAt?.millisecondsSinceEpoch,
+        'gainDb': song.gainDb,
+        'trackPeak': song.trackPeak,
+        'albumGainDb': song.albumGainDb,
+        'albumPeak': song.albumPeak,
+      });
     }
+
+    _writeTail = _writeTail.then((_) async {
+      try {
+        await init();
+        final file = File(await _cacheFilePath);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(jsonEncode(jsonList));
+        await tmp.rename(file.path);
+        debugPrint('Saved ${songs.length} songs to cache');
+      } catch (e) {
+        debugPrint('Error saving cache: $e');
+      }
+    });
+    return _writeTail;
   }
 
   /// Save album art bytes to disk (called during metadata scan)
@@ -154,10 +170,10 @@ class SongCache {
     try {
       await init();
       final artDirPath = await artDir;
-      final artPath = '$artDirPath/${_artFileName(songPath)}';
+      final artPath = '$artDirPath/${artFileName(songPath)}';
       await File(artPath).writeAsBytes(artBytes);
     } catch (e) {
-      print('Error saving album art: $e');
+      debugPrint('Error saving album art: $e');
     }
   }
 
@@ -170,7 +186,7 @@ class SongCache {
   /// Get the album art file for a song
   static Future<File> getAlbumArtFile(String songPath) async {
     final artDirPath = await artDir;
-    return File('$artDirPath/${_artFileName(songPath)}');
+    return File('$artDirPath/${artFileName(songPath)}');
   }
 
   /// Clear the song cache file
@@ -190,7 +206,7 @@ class SongCache {
         }
       }
     } catch (e) {
-      print('Error clearing cache: $e');
+      debugPrint('Error clearing cache: $e');
     }
   }
 }

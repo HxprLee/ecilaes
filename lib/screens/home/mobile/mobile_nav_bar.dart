@@ -14,11 +14,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'dart:ui';
-import 'package:flutter/material.dart';
+import 'dart:ui' show ImageFilter;
+
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:inspire_blur/inspire_blur.dart';
 import 'package:signals/signals_flutter.dart';
+import '../../../services/streaming/provider_registry.dart';
 import '../../../signals/settings_signal.dart';
 import '../../../utils/navigation.dart';
 
@@ -50,16 +51,15 @@ class MobileNavBar extends StatelessWidget {
               : SignalBuilder(
                   builder: (context) {
                     final enableBlur = settingsSignal.enableGlobalBlur.value;
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (enableBlur)
-                          Inspire.backdropBlur(
-                            config: InspireBlurConfig.topToBottom(
-                              sigma: 20,
-                              extent: 1.0,
+                    return ClipRect(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (enableBlur)
+                            BackdropFilter(
+                              filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                              child: const SizedBox.expand(),
                             ),
-                          ),
                         Container(
                           height: mobileNavBarHeight,
                           padding: EdgeInsets.only(bottom: bottomPadding),
@@ -76,24 +76,33 @@ class MobileNavBar extends StatelessWidget {
                                 '/',
                                 0,
                               ),
-                              _buildNavItem(
-                                context,
-                                FontAwesomeIcons.youtube,
-                                'YouTube Music',
-                                '/youtube',
-                                1,
-                              ),
+                              ...settingsSignal.enabledStreamingProviders.value
+                                  .toList()
+                                  .asMap()
+                                  .entries
+                                  .map((e) {
+                                final src = e.value;
+                                final ds = providerRegistry.datasource(src);
+                                return _buildNavItem(
+                                  context,
+                                  _providerIcon(ds.iconName),
+                                  ds.displayName,
+                                  '/${src.name}',
+                                  e.key + 1,
+                                );
+                              }),
                               _buildNavItem(
                                 context,
                                 FontAwesomeIcons.recordVinyl,
                                 'Library',
                                 '/library',
-                                2,
+                                settingsSignal.enabledStreamingProviders.value.length + 1,
                               ),
                             ],
                           ),
                         ),
                       ],
+                      ),
                     );
                   },
                 ),
@@ -104,12 +113,32 @@ class MobileNavBar extends StatelessWidget {
 
   int _getSelectedIndex(String loc) {
     if (loc == '/') return 0;
-    if (loc.startsWith('/youtube') || loc.startsWith('/yt-library')) return 1;
+    // Check dynamic streaming provider routes
+    var providerIndex = 1;
+    for (final src in settingsSignal.enabledStreamingProviders.value) {
+      if (loc == '/${src.name}' || loc.startsWith('/${src.name}/')) {
+        return providerIndex;
+      }
+      providerIndex++;
+    }
+    // Library items
     if (loc.startsWith('/library') ||
         loc.startsWith('/explorer') ||
-        loc.startsWith('/playlist'))
-      return 2;
+        loc.startsWith('/playlist')) {
+      return providerIndex;
+    }
     return -1;
+  }
+
+  FaIconData _providerIcon(String iconName) {
+    switch (iconName) {
+      case 'youtube':
+        return FontAwesomeIcons.youtube;
+      case 'soundcloud':
+        return FontAwesomeIcons.soundcloud;
+      default:
+        return FontAwesomeIcons.music;
+    }
   }
 
   Widget _buildNavItem(

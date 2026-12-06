@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
@@ -37,7 +37,7 @@ class PlaylistPickerDialog extends StatelessWidget {
       useRootNavigator: true,
       builder: (dialogContext) =>
           PlaylistPickerDialog(song: song, folderPath: folderPath),
-    );
+    ).whenComplete(() => overlaySignal.pop(ActiveOverlay.playlistPicker));
   }
 
   @override
@@ -105,7 +105,6 @@ class PlaylistPickerDialog extends StatelessWidget {
                   );
                 }
                 if (context.mounted) {
-                  overlaySignal.pop(ActiveOverlay.playlistPicker);
                   Navigator.pop(context);
                   ToastService.show(
                     'Added to ${playlist.name}',
@@ -155,7 +154,7 @@ class CreatePlaylistDialog extends StatefulWidget {
       useRootNavigator: true,
       builder: (dialogContext) =>
           CreatePlaylistDialog(song: song, folderPath: folderPath),
-    );
+    ).whenComplete(() => overlaySignal.pop(ActiveOverlay.createPlaylist));
   }
 
   @override
@@ -227,38 +226,32 @@ class _CreatePlaylistDialogState extends State<CreatePlaylistDialog> {
         FilledButton(
           onPressed: () async {
             final name = _controller.text.trim();
-            if (name.isNotEmpty) {
-              try {
-                final newPlaylist = await audioSignal.createPlaylist(name);
-                if (widget.song != null) {
-                  await audioSignal.addSongToPlaylist(
-                    newPlaylist.id,
-                    widget.song!.path,
-                  );
-                } else if (widget.folderPath != null) {
-                  await audioSignal.addFolderToPlaylist(
-                    newPlaylist.id,
-                    widget.folderPath!,
-                  );
-                }
-                if (context.mounted) {
-                  overlaySignal.pop(ActiveOverlay.createPlaylist);
-                  Navigator.of(context).pop(); // Close create dialog
-                  if (widget.song != null || widget.folderPath != null) {
-                    // If we came from the picker, close it too.
-                    // We use Navigator.of(context) again which is safe
-                    // as long as the state is still mounted.
-                    overlaySignal.pop(ActiveOverlay.playlistPicker);
-                    Navigator.of(context).pop(); // Close add dialog
-                  }
-                  ToastService.show(
-                    'Created and added to $name',
-                    variant: AppToastVariant.success,
-                  );
-                }
-              } catch (e) {
-                print('Error creating playlist: $e');
+            if (name.isEmpty) return;
+            try {
+              final newPlaylist = await audioSignal.createPlaylist(name);
+              if (widget.song != null) {
+                await audioSignal.addSongToPlaylist(
+                  newPlaylist.id,
+                  widget.song!.path,
+                );
+              } else if (widget.folderPath != null) {
+                await audioSignal.addFolderToPlaylist(
+                  newPlaylist.id,
+                  widget.folderPath!,
+                );
               }
+              if (!context.mounted) return;
+              final navigator = Navigator.of(context);
+              navigator.pop(); // Close create dialog.
+              if (widget.song != null || widget.folderPath != null) {
+                navigator.pop(); // Close the picker underneath.
+              }
+              ToastService.show(
+                'Created and added to $name',
+                variant: AppToastVariant.success,
+              );
+            } catch (e) {
+              debugPrint('Error creating playlist: $e');
             }
           },
           style: FilledButton.styleFrom(

@@ -14,12 +14,13 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../signals/audio_signal.dart';
 import '../../../signals/search_signal.dart';
-import '../../../services/YoutubeDatasource.dart';
+import '../../../models/song.dart';
+import '../../../services/youtube_datasource.dart';
 import '../../../utils/navigation.dart';
 import '../../../widgets/components/standard_sliver_list.dart';
 
@@ -28,7 +29,7 @@ class RawResultsList {
     BuildContext context, {
     required List<Map<String, dynamic>> results,
     required bool isSearching,
-    required SearchFilter filterType,
+    required SearchFilterType filterType,
   }) {
     final resultsWidget = SignalBuilder(builder: (context) {
       final isSearchingYoutube = searchSignal.isSearchingYoutube.value;
@@ -58,7 +59,7 @@ class RawResultsList {
                   thumbnails.last['url'] ?? '',
                 )
               : '';
-          final isCircular = filterType == SearchFilter.artists;
+          final isCircular = filterType == SearchFilterType.artists;
 
           return ListTile(
             contentPadding: const EdgeInsets.symmetric(
@@ -75,7 +76,10 @@ class RawResultsList {
                     : BorderRadius.circular(4),
                 image: thumbnailUrl.isNotEmpty
                     ? DecorationImage(
-                        image: NetworkImage(thumbnailUrl),
+                        image: ResizeImage(
+                          NetworkImage(thumbnailUrl),
+                          width: 200,
+                        ),
                         fit: BoxFit.cover,
                       )
                     : null,
@@ -116,31 +120,35 @@ class RawResultsList {
                   )
                 : null,
             onTap: () {
-              if (filterType == SearchFilter.videos &&
+              if (filterType == SearchFilterType.videos &&
                   item['videoId'] != null) {
                 final song = youtubeDatasource.mapToSong(item);
                 searchSignal.ytBrowseResults.value = [
                   ...searchSignal.ytBrowseResults.value,
                   song,
                 ];
+                searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+                  ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
+                  song,
+                ];
                 audioSignal.playSong(song);
-              } else if (filterType == SearchFilter.albums &&
+              } else if (filterType == SearchFilterType.albums &&
                   item['browseId'] != null) {
                 navigatePush(
                   context,
                   '/youtube/album/${Uri.encodeComponent(item['browseId'])}',
                   extra: {'title': title, 'thumbnailUrl': thumbnailUrl},
                 );
-              } else if (filterType == SearchFilter.artists &&
+              } else if (filterType == SearchFilterType.artists &&
                   (item['browseId'] != null)) {
                 navigatePush(
                   context,
                   '/youtube/artist/${Uri.encodeComponent(item['browseId'])}',
                   extra: {'name': title, 'thumbnailUrl': thumbnailUrl},
                 );
-              } else if ((filterType == SearchFilter.community_playlists ||
-                      filterType == SearchFilter.featured_playlists ||
-                      filterType == SearchFilter.playlists) &&
+              } else if ((filterType == SearchFilterType.community_playlists ||
+                      filterType == SearchFilterType.featured_playlists ||
+                      filterType == SearchFilterType.playlists) &&
                   item['browseId'] != null) {
                 String playlistId = item['browseId'];
                 if (playlistId.startsWith('VL')) {
@@ -157,6 +165,10 @@ class RawResultsList {
                   ...searchSignal.ytBrowseResults.value,
                   song,
                 ];
+                searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value = [
+                  ...searchSignal.streamingBrowseResults[SongSource.youtubeMusic]!.value,
+                  song,
+                ];
                 audioSignal.playSong(song);
               }
             },
@@ -168,21 +180,21 @@ class RawResultsList {
     return [resultsWidget];
   }
 
-  static FaIconData _getPlaceholderIcon(SearchFilter filterType) {
+  static FaIconData _getPlaceholderIcon(SearchFilterType filterType) {
     switch (filterType) {
-      case SearchFilter.videos:
+      case SearchFilterType.videos:
         return FontAwesomeIcons.video;
-      case SearchFilter.albums:
+      case SearchFilterType.albums:
         return FontAwesomeIcons.recordVinyl;
-      case SearchFilter.artists:
+      case SearchFilterType.artists:
         return FontAwesomeIcons.userGroup;
-      case SearchFilter.community_playlists:
-      case SearchFilter.featured_playlists:
-      case SearchFilter.playlists:
+      case SearchFilterType.community_playlists:
+      case SearchFilterType.featured_playlists:
+      case SearchFilterType.playlists:
         return FontAwesomeIcons.list;
-      case SearchFilter.podcasts:
+      case SearchFilterType.podcasts:
         return FontAwesomeIcons.podcast;
-      case SearchFilter.episodes:
+      case SearchFilterType.episodes:
         return FontAwesomeIcons.circlePlay;
       default:
         return FontAwesomeIcons.music;

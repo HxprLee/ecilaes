@@ -42,6 +42,9 @@ class QueueService {
   final _controller = StreamController<QueueModel>.broadcast();
   Stream<QueueModel> get stream => _controller.stream;
 
+  Future<void> _saveTail = Future.value();
+  Future<void> _saveYtCacheTail = Future.value();
+
   Future<File> get _file async {
     final dir = await getApplicationDocumentsDirectory();
     final path = '${dir.path}/ecilaes_cache';
@@ -107,7 +110,7 @@ class QueueService {
   void replace(QueueModel model) {
     _model = model;
     _emit();
-    unawaited(_save());
+    _saveTail = _saveTail.then((_) => _save());
   }
 
   /// Returns the cached JSON for a YouTube song, or null if not cached.
@@ -117,7 +120,7 @@ class QueueService {
   void cacheYtSong(String path, String songJson) {
     if (_ytSongsCache[path] != songJson) {
       _ytSongsCache[path] = songJson;
-      unawaited(_saveYtCache());
+      _saveYtCacheTail = _saveYtCacheTail.then((_) => _saveYtCache());
     }
   }
 

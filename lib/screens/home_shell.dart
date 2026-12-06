@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../utils/platform_utils.dart';
 import 'home/home_shell_mobile.dart';
 import 'home/home_shell_desktop.dart';

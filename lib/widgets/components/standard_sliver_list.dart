@@ -14,15 +14,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 import '../../signals/audio_signal.dart';
+import 'empty_sliver.dart';
 
 class StandardSliverList<T> extends StatelessWidget {
   final List<T> items;
   final Widget Function(BuildContext context, T item, int index) itemBuilder;
   final String emptyMessage;
+  final Widget? emptySliver;
   final bool addBottomPadding;
   final bool isLoading;
   final Widget? loadingWidget;
@@ -35,6 +37,7 @@ class StandardSliverList<T> extends StatelessWidget {
     required this.items,
     required this.itemBuilder,
     this.emptyMessage = 'No items found',
+    this.emptySliver,
     this.addBottomPadding = true,
     this.isLoading = false,
     this.loadingWidget,
@@ -57,16 +60,7 @@ class StandardSliverList<T> extends StatelessWidget {
     }
 
     if (items.isEmpty && (leadingItems == null || leadingItems!.isEmpty)) {
-      return SliverFillRemaining(
-        child: Center(
-          child: Text(
-            emptyMessage,
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.54),
-            ),
-          ),
-        ),
-      );
+      return emptySliver ?? EmptySliver(message: emptyMessage);
     }
 
     return SliverMainAxisGroup(

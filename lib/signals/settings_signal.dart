@@ -15,15 +15,26 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:signals/signals_flutter.dart';
+import '../models/song.dart';
 import '../theme/app_theme_style.dart';
 
 class SettingsSignal {
   static final SettingsSignal _instance = SettingsSignal._internal();
   factory SettingsSignal() => _instance;
   SettingsSignal._internal();
+
+  /// Cached `SharedPreferences` instance. `SharedPreferences.getInstance()`
+  /// caches internally, but retrieving it still requires an `await` and
+  /// ties each setter to a microtask. Caching once here lets writes
+  /// proceed synchronously and avoids the per-setter `prefs = await`
+  /// overhead.
+  SharedPreferences? _cachedPrefs;
+  Future<SharedPreferences> _getPrefs() async {
+    return _cachedPrefs ??= await SharedPreferences.getInstance();
+  }
 
   void Function()? onDiscordRpcChanged;
 
@@ -102,6 +113,28 @@ class SettingsSignal {
   final playbackPitch = signal<double>(1.0);
   final syncPitchWithSpeed = signal<bool>(true);
 
+  // Playback engine selection.
+  //
+  // `justAudio` is the default. `fouca` is the Rust engine; when the native
+  // library is unavailable the handler falls back to just_audio at runtime.
+  final playbackEngine = signal<String>('justAudio');
+
+  // Engine capabilities (fouca only; the MPV engine ignores them).
+  //
+  // The crossfade is 0 = gapless by default, which is what the engine does
+  // when nothing is configured.
+  final crossfadeSeconds = signal<double>(0.0);
+  final eqEnabled = signal<bool>(false);
+  /// The 10 band gains in dB, ISO octave bands from 31 Hz to 16 kHz.
+  final eqGainsDb = listSignal<double>(List.filled(10, 0.0));
+  final eqPreampDb = signal<double>(0.0);
+  final reverbEnabled = signal<bool>(false);
+  final reverbMix = signal<double>(0.3);
+  final reverbRoomSize = signal<double>(0.5);
+  final reverbDamping = signal<double>(0.5);
+  /// Whether the native resolver should ask for the highest bitrate.
+  final preferHighQualityStream = signal<bool>(false);
+
   // Last.fm integration
   final lastFmSessionKey = signal<String?>(null);
   final lastFmUsername = signal<String?>(null);
@@ -110,6 +143,24 @@ class SettingsSignal {
   final ytAuthCookie = signal<String?>(null);
   final ytUsername = signal<String?>(null);
 
+  // Streaming provider settings
+  /// Which streaming providers are enabled. YouTube Music starts enabled;
+  /// SoundCloud starts disabled.
+  final enabledStreamingProviders = signal<Set<SongSource>>({
+    SongSource.youtubeMusic,
+  });
+
+  /// The default provider used when adding from the generic "add song" flow.
+  final defaultStreamingProvider = signal<SongSource?>(SongSource.youtubeMusic);
+
+  // SoundCloud OAuth credentials
+  final scEnabled = signal<bool>(false);
+  final scAccessToken = signal<String?>(null);
+  final scRefreshToken = signal<String?>(null);
+  final scTokenExpiry = signal<int?>(null); // Unix timestamp (seconds)
+  final scUsername = signal<String?>(null);
+  final scUserId = signal<String?>(null);
+
   // Discord Rich Presence
   final enableDiscordRpc = signal<bool>(true);
   // Discord Rich Presence buttons
@@ -117,7 +168,7 @@ class SettingsSignal {
   final enableDiscordProjectLink = signal<bool>(true);
 
   Future<void> loadSettings() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     textScaleFactor.value = prefs.getDouble('textScaleFactor') ?? 1.0;
     useCustomWindowControls.value =
         prefs.getBool('useCustomWindowControls') ?? true;
@@ -230,8 +281,52 @@ class SettingsSignal {
     ytAuthCookie.value = prefs.getString('ytAuthCookie');
     ytUsername.value = prefs.getString('ytUsername');
 
+    // Load streaming provider settings
+    final enabledProvidersList = prefs.getStringList('enabledStreamingProviders');
+    if (enabledProvidersList != null) {
+      enabledStreamingProviders.value = enabledProvidersList
+          .map((s) => SongSource.values.firstWhere(
+                (e) => e.name == s,
+                orElse: () => SongSource.youtubeMusic,
+              ))
+          .toSet();
+    }
+    final defaultProvider = prefs.getString('defaultStreamingProvider');
+    if (defaultProvider != null) {
+      defaultStreamingProvider.value = SongSource.values.firstWhere(
+        (e) => e.name == defaultProvider,
+        orElse: () => SongSource.youtubeMusic,
+      );
+    }
+    scEnabled.value = prefs.getBool('scEnabled') ?? false;
+    scAccessToken.value = prefs.getString('scAccessToken');
+    scRefreshToken.value = prefs.getString('scRefreshToken');
+    final expiry = prefs.getInt('scTokenExpiry');
+    if (expiry != null) scTokenExpiry.value = expiry;
+    scUsername.value = prefs.getString('scUsername');
+    scUserId.value = prefs.getString('scUserId');
+
     enableStreamCaching.value = prefs.getBool('enableStreamCaching') ?? true;
     enablePreCaching.value = prefs.getBool('enablePreCaching') ?? true;
+    playbackEngine.value = prefs.getString('playbackEngine') ?? 'justAudio';
+
+    crossfadeSeconds.value = prefs.getDouble('crossfadeSeconds') ?? 0.0;
+    eqEnabled.value = prefs.getBool('eqEnabled') ?? false;
+    eqPreampDb.value = prefs.getDouble('eqPreampDb') ?? 0.0;
+    reverbEnabled.value = prefs.getBool('reverbEnabled') ?? false;
+    reverbMix.value = prefs.getDouble('reverbMix') ?? 0.3;
+    reverbRoomSize.value = prefs.getDouble('reverbRoomSize') ?? 0.5;
+    reverbDamping.value = prefs.getDouble('reverbDamping') ?? 0.5;
+    preferHighQualityStream.value =
+        prefs.getBool('preferHighQualityStream') ?? false;
+
+    final eqGains = prefs.getStringList('eqGainsDb');
+    if (eqGains != null) {
+      eqGainsDb.value = List<double>.generate(
+        10,
+        (i) => i < eqGains.length ? (double.tryParse(eqGains[i]) ?? 0.0) : 0.0,
+      );
+    }
     enableDiscordListenButton.value =
         prefs.getBool('enableDiscordListenButton') ?? true;
     enableDiscordProjectLink.value =
@@ -241,7 +336,7 @@ class SettingsSignal {
 
   Future<void> updateMusicDirectory(String? value) async {
     musicDirectory.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     if (value == null) {
       await prefs.remove('musicDirectory');
     } else {
@@ -250,62 +345,63 @@ class SettingsSignal {
   }
 
   Future<void> updateTextScale(double value) async {
+    if (!value.isFinite) return;
     textScaleFactor.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('textScaleFactor', value);
   }
 
   Future<void> updateCustomWindowControls(bool value) async {
     useCustomWindowControls.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('useCustomWindowControls', value);
   }
 
   Future<void> updateSingleInstance(bool value) async {
     useSingleInstance.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('useSingleInstance', value);
   }
 
   Future<void> updateCustomFont(bool value) async {
     useCustomFont.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('useCustomFont', value);
   }
 
   Future<void> updateBackgroundPlayback(bool value) async {
     backgroundPlayback.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('backgroundPlayback', value);
   }
 
   Future<void> updateSwipeDownToStop(bool value) async {
     swipeDownToStop.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('swipeDownToStop', value);
   }
 
   Future<void> updateThemeMode(ThemeMode mode) async {
     themeMode.value = mode;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setInt('themeMode', mode.index);
   }
 
   Future<void> updateWindowTransparency(bool value) async {
     enableWindowTransparency.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableWindowTransparency', value);
   }
 
   Future<void> updateGlobalBlur(bool value) async {
     enableGlobalBlur.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableGlobalBlur', value);
   }
 
   Future<void> updateThemeStyle(AppThemeStyle style) async {
     themeStyle.value = style;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setInt('themeStyle', style.index);
   }
 
@@ -317,7 +413,7 @@ class SettingsSignal {
       current.add(itemId);
     }
     pinnedSidebarItems.value = current;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('pinnedSidebarItems', current);
   }
 
@@ -329,7 +425,7 @@ class SettingsSignal {
     final item = current.removeAt(oldIndex);
     current.insert(newIndex, item);
     pinnedSidebarItems.value = current;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('pinnedSidebarItems', current);
   }
 
@@ -341,7 +437,7 @@ class SettingsSignal {
       current.add(playlistId);
     }
     pinnedPlaylistIds.value = current;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('pinnedPlaylistIds', current);
   }
 
@@ -353,13 +449,13 @@ class SettingsSignal {
     final item = current.removeAt(oldIndex);
     current.insert(newIndex, item);
     pinnedPlaylistIds.value = current;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('pinnedPlaylistIds', current);
   }
 
   Future<void> setPinnedPlaylists(List<String> ids) async {
     pinnedPlaylistIds.value = ids;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('pinnedPlaylistIds', ids);
   }
 
@@ -368,74 +464,77 @@ class SettingsSignal {
     if (current.contains(playlistId)) {
       current.remove(playlistId);
       pinnedPlaylistIds.value = current;
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await _getPrefs();
       await prefs.setStringList('pinnedPlaylistIds', current);
     }
   }
 
   Future<void> updateActionsSheetQuickActions(List<String> actions) async {
     actionsSheetQuickActions.value = actions;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('actionsSheetQuickActions', actions);
   }
 
   Future<void> updateActionsSheetListActions(List<String> actions) async {
     actionsSheetListActions.value = actions;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('actionsSheetListActions', actions);
   }
 
   Future<void> updateActionsSheetShowLabels(bool value) async {
     actionsSheetShowLabels.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('actionsSheetShowLabels', value);
   }
 
   Future<void> updatePlayerBarActions(List<String> actions) async {
     playerBarActions.value = actions;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('playerBarActions', actions);
   }
 
   Future<void> updateLyricsAlignment(TextAlign align) async {
     lyricsAlignment.value = align;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setInt('lyricsAlignment', align.index);
   }
 
   Future<void> updateLyricsActiveFontSize(double size) async {
+    if (!size.isFinite) return;
     lyricsActiveFontSize.value = size;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('lyricsActiveFontSize', size);
   }
 
   Future<void> updateLyricsInactiveFontSize(double size) async {
+    if (!size.isFinite) return;
     lyricsInactiveFontSize.value = size;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('lyricsInactiveFontSize', size);
   }
 
   Future<void> updatePlainLyricsFontSize(double size) async {
+    if (!size.isFinite) return;
     plainLyricsFontSize.value = size;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('plainLyricsFontSize', size);
   }
 
   Future<void> updateShowRomanizedLyrics(bool value) async {
     showRomanizedLyrics.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('showRomanizedLyrics', value);
   }
 
   Future<void> updateLyricsProviders(List<String> providers) async {
     lyricsProviders.value = providers;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('lyricsProviders', providers);
   }
 
   Future<void> updateEnabledLyricsProviders(List<String> enabled) async {
     enabledLyricsProviders.value = enabled;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('enabledLyricsProviders', enabled);
   }
 
@@ -451,7 +550,7 @@ class SettingsSignal {
 
   Future<void> updateExcludedPaths(List<String> paths) async {
     excludedPaths.value = paths;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setStringList('excludedPaths', paths);
   }
 
@@ -479,48 +578,49 @@ class SettingsSignal {
 
   Future<void> updateAudioNormalization(bool value) async {
     audioNormalization.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('audioNormalization', value);
   }
 
   Future<void> updateNormalizationTargetLufs(double value) async {
+    if (!value.isFinite) return;
     normalizationTargetLufs.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('normalizationTargetLufs', value);
   }
 
   Future<void> updatePlaybackSpeed(double value) async {
+    if (!value.isFinite) return;
     playbackSpeed.value = value;
+    final prefs = await _getPrefs();
     if (syncPitchWithSpeed.value) {
       playbackPitch.value = value;
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setDouble('playbackPitch', value);
     }
-    final prefs2 = await SharedPreferences.getInstance();
-    await prefs2.setDouble('playbackSpeed', value);
+    await prefs.setDouble('playbackSpeed', value);
   }
 
   Future<void> updatePlaybackPitch(double value) async {
+    if (!value.isFinite) return;
     playbackPitch.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setDouble('playbackPitch', value);
   }
 
   Future<void> updateSyncPitchWithSpeed(bool value) async {
     syncPitchWithSpeed.value = value;
+    final prefs = await _getPrefs();
     if (value) {
       playbackPitch.value = playbackSpeed.value;
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setDouble('playbackPitch', playbackPitch.value);
     }
-    final prefs2 = await SharedPreferences.getInstance();
-    await prefs2.setBool('syncPitchWithSpeed', value);
+    await prefs.setBool('syncPitchWithSpeed', value);
   }
 
   Future<void> updateLastFmSession(String? username, String? sessionKey) async {
     lastFmUsername.value = username;
     lastFmSessionKey.value = sessionKey;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     if (username != null) {
       await prefs.setString('lastFmUsername', username);
     } else {
@@ -540,7 +640,7 @@ class SettingsSignal {
     } else {
       ytUsername.value = null;
     }
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     if (cookie != null) {
       await prefs.setString('ytAuthCookie', cookie);
     } else {
@@ -553,35 +653,162 @@ class SettingsSignal {
     }
   }
 
+  Future<void> updateEnabledStreamingProviders(Set<SongSource> providers) async {
+    enabledStreamingProviders.value = providers;
+    final prefs = await _getPrefs();
+    await prefs.setStringList(
+      'enabledStreamingProviders',
+      providers.map((s) => s.name).toList(),
+    );
+  }
+
+  Future<void> updateDefaultStreamingProvider(SongSource? provider) async {
+    defaultStreamingProvider.value = provider;
+    final prefs = await _getPrefs();
+    if (provider != null) {
+      await prefs.setString('defaultStreamingProvider', provider.name);
+    } else {
+      await prefs.remove('defaultStreamingProvider');
+    }
+  }
+
+  Future<void> updateScCredentials({
+    bool? enabled,
+    String? accessToken,
+    String? refreshToken,
+    int? tokenExpiry,
+    String? username,
+    String? userId,
+  }) async {
+    final prefs = await _getPrefs();
+    if (enabled != null) {
+      scEnabled.value = enabled;
+      await prefs.setBool('scEnabled', enabled);
+    }
+    if (accessToken != null) {
+      scAccessToken.value = accessToken;
+      await prefs.setString('scAccessToken', accessToken);
+    }
+    if (refreshToken != null) {
+      scRefreshToken.value = refreshToken;
+      await prefs.setString('scRefreshToken', refreshToken);
+    }
+    if (tokenExpiry != null) {
+      scTokenExpiry.value = tokenExpiry;
+      await prefs.setInt('scTokenExpiry', tokenExpiry);
+    }
+    if (username != null) {
+      scUsername.value = username;
+      await prefs.setString('scUsername', username);
+    }
+    if (userId != null) {
+      scUserId.value = userId;
+      await prefs.setString('scUserId', userId);
+    }
+  }
+
   Future<void> updateStreamCaching(bool value) async {
     enableStreamCaching.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableStreamCaching', value);
   }
 
   Future<void> updatePreCaching(bool value) async {
     enablePreCaching.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enablePreCaching', value);
+  }
+
+  /// Sets the playback engine.
+  ///
+  /// Accepts the `PlaybackEngine` storage value.
+  Future<void> updatePlaybackEngine(String value) async {
+    playbackEngine.value = value;
+    final prefs = await _getPrefs();
+    await prefs.setString('playbackEngine', value);
+  }
+
+  /// Sets the crossfade length, in seconds. Zero means gapless.
+  Future<void> updateCrossfadeSeconds(double value) async {
+    crossfadeSeconds.value = value.clamp(0.0, 12.0);
+    final prefs = await _getPrefs();
+    await prefs.setDouble('crossfadeSeconds', crossfadeSeconds.value);
+  }
+
+  Future<void> updateEqEnabled(bool value) async {
+    eqEnabled.value = value;
+    final prefs = await _getPrefs();
+    await prefs.setBool('eqEnabled', value);
+  }
+
+  /// Sets one of the 10 EQ band gains, in dB.
+  Future<void> updateEqGain(int band, double value) async {
+    if (band < 0 || band >= eqGainsDb.value.length) return;
+    // The whole list is replaced, so the signal notifies the listeners.
+    final next = eqGainsDb.value.toList();
+    next[band] = value.clamp(-12.0, 12.0);
+    eqGainsDb.value = next;
+    final prefs = await _getPrefs();
+    await prefs.setStringList(
+      'eqGainsDb',
+      next.map((g) => g.toString()).toList(),
+    );
+  }
+
+  Future<void> updateEqPreampDb(double value) async {
+    eqPreampDb.value = value.clamp(-12.0, 12.0);
+    final prefs = await _getPrefs();
+    await prefs.setDouble('eqPreampDb', eqPreampDb.value);
+  }
+
+  Future<void> updateReverbEnabled(bool value) async {
+    reverbEnabled.value = value;
+    final prefs = await _getPrefs();
+    await prefs.setBool('reverbEnabled', value);
+  }
+
+  Future<void> updateReverbMix(double value) async {
+    reverbMix.value = value.clamp(0.0, 1.0);
+    final prefs = await _getPrefs();
+    await prefs.setDouble('reverbMix', reverbMix.value);
+  }
+
+  Future<void> updateReverbRoomSize(double value) async {
+    reverbRoomSize.value = value.clamp(0.0, 1.0);
+    final prefs = await _getPrefs();
+    await prefs.setDouble('reverbRoomSize', reverbRoomSize.value);
+  }
+
+  Future<void> updateReverbDamping(double value) async {
+    reverbDamping.value = value.clamp(0.0, 1.0);
+    final prefs = await _getPrefs();
+    await prefs.setDouble('reverbDamping', reverbDamping.value);
+  }
+
+  /// Sets whether the native resolver asks for the highest bitrate.
+  Future<void> updatePreferHighQualityStream(bool value) async {
+    preferHighQualityStream.value = value;
+    final prefs = await _getPrefs();
+    await prefs.setBool('preferHighQualityStream', value);
   }
 
   Future<void> updateDiscordListenButton(bool value) async {
     enableDiscordListenButton.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableDiscordListenButton', value);
     onDiscordRpcChanged?.call();
   }
 
   Future<void> updateDiscordProjectLink(bool value) async {
     enableDiscordProjectLink.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableDiscordProjectLink', value);
     onDiscordRpcChanged?.call();
   }
 
   Future<void> updateDiscordRpc(bool value) async {
     enableDiscordRpc.value = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setBool('enableDiscordRpc', value);
     onDiscordRpcChanged?.call();
   }

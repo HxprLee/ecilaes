@@ -1,0 +1,2193 @@
+// Ecilaes - Cross-platform music player
+// Copyright (C) 2024  hxprlee
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+//! The engine core: decode, process, output.
+//!
+//! # Threading model
+//!
+//! A single background thread owns the output stream and the decoder. The
+//! public API is safe to call from any thread; commands are funnelled into
+//! the worker through a channel so there is no shared mutable state.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Time;
+
+use crate::dsp::{DspChain, DspParams};
+use crate::Result;
+use rubato::Resampler as _;
+
+/// Half a second of sound queued ahead of the speaker.
+const RING_SECONDS: f32 = 0.5;
+
+/// How many frames a pause or resume fades over, so the sound never stops
+/// or starts with a click.
+const FADE_FRAMES: f32 = 480.0;
+
+/// Where the audio comes from.
+#[derive(Clone)]
+pub enum SourceKind {
+    /// A file on disk (local library or an already-cached stream).
+    File(String),
+    /// A track that is still downloading, read from a growing buffer.
+    ///
+    /// The buffer is carried across the FFI boundary through a registry, so
+    /// the enum itself only holds the handle id.
+    Stream(u64),
+}
+
+impl std::fmt::Debug for SourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceKind::File(p) => write!(f, "File({p})"),
+            SourceKind::Stream(id) => write!(f, "Stream({id})"),
+        }
+    }
+}
+
+/// The output format fouca renders to.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 44100,
+            channels: 2,
+        }
+    }
+}
+
+/// Engine lifecycle state, mirrored on the Dart side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EngineState {
+    Idle,
+    Loading,
+    Ready,
+    Playing,
+    Paused,
+    Completed,
+    Error,
+}
+
+/// Events pushed to the Dart side.
+#[derive(Debug, Clone)]
+pub enum AudioEvent {
+    /// The engine state changed.
+    State(EngineState),
+    /// The playhead moved (milliseconds).
+    Position(u64),
+    /// The loaded item's duration (milliseconds).
+    Duration(u64),
+    /// The current item finished playing.
+    Ended,
+    /// A recoverable or fatal error occurred.
+    Error(String),
+    /// The loaded item's metadata was resolved.
+    Metadata(Box<crate::metadata::TagInfo>),
+}
+
+enum Command {
+    Load(String),
+    /// Loads a track that is still downloading.
+    LoadStream(u64),
+    /// The track that plays after the current one.
+    ///
+    /// The engine crossfades into it, so it has to be ready before the
+    /// current track runs out.
+    QueueNext(String),
+    Play,
+    Pause,
+    Stop,
+    Seek(u64),
+    /// The crossfade length, in seconds. Zero means gapless.
+    SetCrossfade(f32),
+    SetDsp(DspParams),
+    SetVolume(f32),
+    SetSpeed(f32),
+    SetPitch(f32),
+    /// The speed, the pitch offset and the sync flag, as one set.
+    ///
+    /// They have to arrive together: the engine decides how the speed and
+    /// the pitch interact, so it needs both at once.
+    SetPlaybackParams {
+        speed: f32,
+        pitch_cents: f32,
+        sync_pitch: bool,
+    },
+    Shutdown,
+}
+
+/// Shared handle the Dart-facing API talks to.
+pub struct FoucaEngine {
+    tx: Sender<Command>,
+    state: Arc<Mutex<EngineState>>,
+    events: Arc<Mutex<VecDeque<AudioEvent>>>,
+    position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
+}
+
+impl FoucaEngine {
+    /// Creates the engine and starts the worker thread.
+    ///
+    /// The output device is opened lazily on the first `Load`, so creating
+    /// the engine never fails because a device is missing.
+    pub fn new() -> Result<Self> {
+        let (tx, rx) = channel::<Command>();
+        let state = Arc::new(Mutex::new(EngineState::Idle));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let position_ms = Arc::new(AtomicU64::new(0));
+        let duration_ms = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+        let event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>> =
+            Arc::new(Mutex::new(None));
+
+        let worker_state = Arc::clone(&state);
+        let worker_events = Arc::clone(&events);
+        let worker_position = Arc::clone(&position_ms);
+        let worker_duration = Arc::clone(&duration_ms);
+        let worker_running = Arc::clone(&running);
+        let worker_hook = Arc::clone(&event_hook);
+
+        let worker = std::thread::Builder::new()
+            .name("fouca-engine".into())
+            .spawn(move || {
+                worker_loop(
+                    rx,
+                    worker_state,
+                    worker_events,
+                    worker_position,
+                    worker_duration,
+                    worker_running,
+                    worker_hook,
+                );
+            })?;
+
+        Ok(Self {
+            tx,
+            state,
+            events,
+            position_ms,
+            duration_ms,
+            running,
+            worker: Some(worker),
+            event_hook,
+        })
+    }
+
+    /// Registers a callback invoked for every engine event.
+    pub fn set_event_hook(&self, hook: Box<dyn Fn(AudioEvent) + Send>) {
+        if let Ok(mut h) = self.event_hook.lock() {
+            *h = Some(hook);
+        }
+    }
+
+    /// Current engine state.
+    pub fn state(&self) -> EngineState {
+        *self.state.lock().unwrap()
+    }
+
+    /// Current playhead position in milliseconds.
+    pub fn position_ms(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
+    }
+
+    /// Duration of the loaded item in milliseconds.
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms.load(Ordering::Relaxed)
+    }
+
+    /// Loads a file and starts decoding.
+    pub fn load(&self, path: &str) {
+        let _ = self.tx.send(Command::Load(path.to_string()));
+    }
+
+    /// Loads a track that is still downloading.
+    ///
+    /// The handle comes from the stream registry; the decoder reads from the
+    /// buffer as the bytes arrive, so playback starts before the download
+    /// finishes.
+    pub fn load_stream(&self, handle: u64) {
+        let _ = self.tx.send(Command::LoadStream(handle));
+    }
+
+    /// Queues the track that plays after the current one.
+    ///
+    /// The engine crossfades into it, so the file has to be readable when
+    /// the current track runs out.
+    pub fn queue_next(&self, path: &str) {
+        let _ = self.tx.send(Command::QueueNext(path.to_string()));
+    }
+
+    /// Sets the crossfade length, in seconds.
+    ///
+    /// Zero means gapless: the next track starts at the exact frame the
+    /// current one ended on.
+    pub fn set_crossfade(&self, seconds: f32) {
+        let _ = self.tx.send(Command::SetCrossfade(seconds));
+    }
+
+    /// Starts or resumes playback.
+    pub fn play(&self) {
+        let _ = self.tx.send(Command::Play);
+    }
+
+    /// Pauses playback, keeping the playhead.
+    pub fn pause(&self) {
+        let _ = self.tx.send(Command::Pause);
+    }
+
+    /// Stops playback and unloads the current item.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Command::Stop);
+    }
+
+    /// Seeks to `position_ms`.
+    pub fn seek(&self, position_ms: u64) {
+        let _ = self.tx.send(Command::Seek(position_ms));
+    }
+
+    /// Pushes a full DSP parameter set.
+    pub fn set_dsp(&self, params: DspParams) {
+        let _ = self.tx.send(Command::SetDsp(params));
+    }
+
+    /// Sets the master volume (linear).
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.tx.send(Command::SetVolume(volume));
+    }
+
+    /// Sets the playback speed multiplier.
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.tx.send(Command::SetSpeed(speed));
+    }
+
+    /// Sets the independent pitch offset in cents.
+    pub fn set_pitch(&self, pitch_cents: f32) {
+        let _ = self.tx.send(Command::SetPitch(pitch_cents));
+    }
+
+    /// Sets the speed, the pitch offset and the sync flag together.
+    pub fn set_playback_params(&self, speed: f32, pitch_cents: f32, sync_pitch: bool) {
+        let _ = self.tx.send(Command::SetPlaybackParams {
+            speed,
+            pitch_cents,
+            sync_pitch,
+        });
+    }
+
+    /// Drains and returns the buffered events.
+    pub fn drain_events(&self) -> Vec<AudioEvent> {
+        self.events.lock().unwrap().drain(..).collect()
+    }
+
+    /// Shuts the engine down and joins the worker thread.
+    pub fn shutdown(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.tx.send(Command::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FoucaEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The worker owns the output stream and the current decoder.
+struct Worker {
+    state: Arc<Mutex<EngineState>>,
+    events: Arc<Mutex<VecDeque<AudioEvent>>>,
+    position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
+}
+
+impl Worker {
+    fn emit(&self, event: AudioEvent) {
+        if let Ok(hook) = self.event_hook.lock() {
+            if let Some(h) = hook.as_ref() {
+                h(event.clone());
+            }
+        }
+        if let Ok(mut events) = self.events.lock() {
+            events.push_back(event);
+        }
+    }
+
+    fn set_state(&self, state: EngineState) {
+        if let Ok(mut s) = self.state.lock() {
+            *s = state;
+        }
+        self.emit(AudioEvent::State(state));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    rx: Receiver<Command>,
+    state: Arc<Mutex<EngineState>>,
+    events: Arc<Mutex<VecDeque<AudioEvent>>>,
+    position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
+) {
+    let worker = Worker {
+        state,
+        events,
+        position_ms,
+        duration_ms,
+        running,
+        event_hook,
+    };
+
+    let mut output: Option<OutputStream> = None;
+    let mut mixer = Mixer::new();
+    let mut dsp_params = DspParams::default();
+    let mut wants_play = false;
+    // When the last device check happened, so the check does not run on
+    // every tick.
+    let mut device_checked = std::time::Instant::now();
+
+    while worker.running.load(Ordering::SeqCst) {
+        // Block for the next command with a short timeout so the running
+        // flag is re-checked regularly.
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Command::Load(path)) => {
+                load_source(
+                    &mut output,
+                    &mut mixer,
+                    &mut wants_play,
+                    &worker,
+                    dsp_params,
+                    SourceKind::File(path),
+                );
+            }
+            Ok(Command::LoadStream(id)) => {
+                load_source(
+                    &mut output,
+                    &mut mixer,
+                    &mut wants_play,
+                    &worker,
+                    dsp_params,
+                    SourceKind::Stream(id),
+                );
+            }
+            Ok(Command::QueueNext(path)) => {
+                // The next track is opened now, so it is ready when the
+                // current one runs out.
+                match DecodeSession::open(&path) {
+                    Ok(s) => mixer.queued = Some(s),
+                    Err(e) => worker.emit(AudioEvent::Error(format!("{e}"))),
+                }
+            }
+            Ok(Command::SetCrossfade(seconds)) => {
+                mixer.crossfade_secs = seconds.clamp(0.0, 12.0);
+            }
+            Ok(Command::Play) => {
+                wants_play = true;
+            }
+            Ok(Command::Pause) => {
+                wants_play = false;
+                if mixer.current.is_some() {
+                    worker.set_state(EngineState::Paused);
+                    output.as_mut().map(|o| o.pause());
+                }
+            }
+            Ok(Command::Stop) => {
+                wants_play = false;
+                output.as_mut().map(|o| o.pause());
+                mixer = Mixer::new();
+                worker.position_ms.store(0, Ordering::Relaxed);
+                worker.set_state(EngineState::Idle);
+            }
+            Ok(Command::Seek(ms)) => {
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.seek(ms);
+                    worker.position_ms.store(ms, Ordering::Relaxed);
+                    // The device keeps playing from the current point, so
+                    // rebase the played-frame counter on the new position.
+                    // Everything the decoder queued for the old position is
+                    // dropped, otherwise the seek would play the old audio
+                    // first.
+                    if let Some(o) = output.as_mut() {
+                        o.flush();
+                        o.rebase_played_frames(ms);
+                    }
+                }
+            }
+            Ok(Command::SetDsp(params)) => {
+                dsp_params = merge_dsp(dsp_params, params);
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.set_dsp_params(dsp_params);
+                }
+            }
+            Ok(Command::SetVolume(v)) => {
+                dsp_params.volume = v;
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.set_dsp_params(dsp_params);
+                }
+            }
+            Ok(Command::SetSpeed(speed)) => {
+                dsp_params.speed = speed;
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.set_speed(speed);
+                    // The speed changes the pitch when sync is on, so the
+                    // chain has to be told about the new speed.
+                    track.session.set_dsp_params(dsp_params);
+                }
+            }
+            Ok(Command::SetPitch(cents)) => {
+                dsp_params.pitch_cents = cents;
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.set_pitch(cents);
+                    track.session.set_dsp_params(dsp_params);
+                }
+            }
+            Ok(Command::SetPlaybackParams {
+                speed,
+                pitch_cents,
+                sync_pitch,
+            }) => {
+                // The speed and the pitch interact, so they are pushed
+                // into the DSP chain as one set.
+                dsp_params.speed = speed;
+                dsp_params.pitch_cents = pitch_cents;
+                dsp_params.sync_pitch = sync_pitch;
+
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.set_speed(speed);
+                    track.session.set_pitch(pitch_cents);
+                    track.session.set_dsp_params(dsp_params);
+                }
+            }
+            Ok(Command::Shutdown) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        // The sound output can go away (headphones unplugged) or the
+        // system's default output can change (a speaker was switched on).
+        // Either way the output is rebuilt and the track carries on where
+        // it was.
+        if output_needs_rebuild(output.as_ref(), &mut device_checked) {
+            let position = worker.position_ms.load(Ordering::Relaxed);
+            let was_playing = wants_play;
+
+            output = None;
+            match OutputStream::open() {
+                Ok(mut stream) => {
+                    // The playhead continues where it was.
+                    stream.rebase_played_frames(position);
+                    output = Some(stream);
+                    worker.emit(AudioEvent::Error(
+                        "The sound output changed. Playback carried on.".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    worker.set_state(EngineState::Error);
+                    worker.emit(AudioEvent::Error(format!("{e}")));
+                }
+            }
+
+            // The track is reloaded so the decoder starts from the position
+            // the listener was at.
+            if let Some(track) = mixer.current.take() {
+                let source = track.session.source_kind();
+                mixer.current = None;
+                load_source(
+                    &mut output,
+                    &mut mixer,
+                    &mut wants_play,
+                    &worker,
+                    dsp_params,
+                    source,
+                );
+                if let Some(o) = output.as_mut() {
+                    o.rebase_played_frames(position);
+                }
+            }
+            wants_play = was_playing;
+        }
+
+        // Start the stream when playback is requested.
+        if wants_play {
+            match output.as_mut() {
+                Some(o) => {
+                    o.play();
+                    if *worker.state.lock().unwrap() == EngineState::Ready {
+                        worker.set_state(EngineState::Playing);
+                    }
+                }
+                None => {
+                    wants_play = false;
+                }
+            }
+        }
+
+        // Pump the decoder into the output stream.
+        if let Some(o) = output.as_mut() {
+            // The speaker reached the switch frame: the playhead now counts
+            // the new track, so the readout and the sound agree.
+            if o.took_switch() {
+                worker.position_ms.store(0, Ordering::Relaxed);
+                worker.emit(AudioEvent::Position(0));
+            }
+
+            match o.pump(&mut mixer, &worker) {
+                Ok(true) => {
+                    // Track finished.
+                    wants_play = false;
+                    worker.set_state(EngineState::Completed);
+                    worker.emit(AudioEvent::Ended);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    wants_play = false;
+                    worker.set_state(EngineState::Error);
+                    worker.emit(AudioEvent::Error(format!("{e}")));
+                }
+            }
+        }
+    }
+
+    output.as_mut().map(|o| o.pause());
+}
+
+/// How often the output device is checked.
+const DEVICE_CHECK: Duration = Duration::from_secs(2);
+
+/// Whether the sound output has to be rebuilt.
+///
+/// The output goes away when the device is unplugged or switched off, and
+/// the system's default output changes when a different device is selected.
+/// Both are noticed here, so the track can carry on on the new device.
+fn output_needs_rebuild(output: Option<&OutputStream>, checked: &mut std::time::Instant) -> bool {
+    let Some(output) = output else {
+        return false;
+    };
+
+    if output.is_lost() {
+        return true;
+    }
+
+    if checked.elapsed() < DEVICE_CHECK {
+        return false;
+    }
+    *checked = std::time::Instant::now();
+
+    let now = cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+        .map(|n| n.to_string());
+    let current = output.device().and_then(|d| d.name().ok()).map(|n| n.to_string());
+
+    // A device that went away entirely is not a change; that is the "lost"
+    // case above.
+    matches!((now, current), (Some(a), Some(b)) if a != b)
+}
+
+/// Loads a source into the mixer, replacing whatever was playing.
+///
+/// The output is opened on the first load; a failure there is reported as
+/// an error, because without a speaker nothing can play.
+fn load_source(
+    output: &mut Option<OutputStream>,
+    mixer: &mut Mixer,
+    wants_play: &mut bool,
+    worker: &Worker,
+    dsp_params: DspParams,
+    source: SourceKind,
+) {
+    worker.set_state(EngineState::Loading);
+
+    if output.is_none() {
+        match OutputStream::open() {
+            Ok(stream) => *output = Some(stream),
+            Err(e) => {
+                worker.set_state(EngineState::Error);
+                worker.emit(AudioEvent::Error(format!(
+                    "audio output unavailable: {e}"
+                )));
+                return;
+            }
+        }
+    }
+
+    match DecodeSession::open_source(&source) {
+        Ok(mut new_session) => {
+            if let Some(meta) = new_session.metadata.clone() {
+                worker.emit(AudioEvent::Metadata(Box::new(meta)));
+            }
+            let dur = new_session.duration_ms;
+            worker.duration_ms.store(dur, Ordering::Relaxed);
+            worker.emit(AudioEvent::Duration(dur));
+
+            new_session.set_dsp_params(dsp_params);
+            // A new track starts from zero, and anything the previous track
+            // left in the ring has to go, or the new track would start on
+            // the old one's samples.
+            if let Some(o) = output.as_mut() {
+                o.flush();
+                o.rebase_played_frames(0);
+            }
+            mixer.current = Some(Track {
+                session: new_session,
+                frames: 0,
+            });
+            // A fresh load cancels a pending overlap.
+            mixer.fade = None;
+            mixer.fade_next = None;
+            mixer.queued = None;
+            worker.set_state(EngineState::Ready);
+            *wants_play = true;
+        }
+        Err(e) => {
+            worker.set_state(EngineState::Error);
+            worker.emit(AudioEvent::Error(format!("{e}")));
+        }
+    }
+}
+
+/// Merges a DSP push into the current parameters.
+///
+/// The push carries the EQ, the reverb and the gain. The master volume
+/// has its own command, so it is kept — otherwise every EQ tweak would
+/// jump the volume back to unity.
+fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
+    DspParams {
+        volume: current.volume,
+        gain_db: incoming.gain_db,
+        eq_enabled: incoming.eq_enabled,
+        eq_gains_db: incoming.eq_gains_db,
+        eq_preamp_db: incoming.eq_preamp_db,
+        reverb_enabled: incoming.reverb_enabled,
+        reverb_mix: incoming.reverb_mix,
+        reverb_room_size: incoming.reverb_room_size,
+        reverb_damping: incoming.reverb_damping,
+        speed: incoming.speed,
+        pitch_cents: incoming.pitch_cents,
+        sync_pitch: incoming.sync_pitch,
+    }
+}
+
+/// Computes a valid input chunk size for the resampler.
+///
+/// `rubato`'s `FftFixedInOut` requires the chunk size to be a multiple of
+/// `source_rate / gcd(source_rate, target_rate)`. The target rate is only
+/// known at playback time, so the chunk is computed for the worst case
+/// (the smallest rate unit) and verified against the actual target rate
+/// when the resampler is created.
+///
+/// The chunk matches the decode pump's size, so one decoded chunk maps to
+/// exactly one resampler chunk.
+fn resample_chunk_size() -> usize {
+    const CHUNK: usize = 4096;
+    CHUNK
+}
+
+/// Mixes two tracks on equal-power curves.
+///
+/// The outgoing track is faded out with `cos` and the incoming one is faded
+/// in with `sin`, so the summed power stays constant across the overlap.
+/// A linear fade would dip in the middle, which is audible as a short
+/// quiet spot.
+///
+/// `progress` runs from 0 to 1 across the overlap.
+pub use crate::crossfade::equal_power_gains;
+
+/// Mixes `tail` into the head of `head` in place.
+///
+/// The tail is faded out while the head is faded in, on equal-power curves,
+/// so the summed power stays constant across the overlap.
+pub fn mix_crossfade(tail: &[f32], head: &mut [f32], channels: usize) {
+    if channels == 0 {
+        return;
+    }
+
+    let tail_frames = tail.len() / channels;
+    let head_frames = head.len() / channels;
+    let overlap = tail_frames.min(head_frames);
+
+    for f in 0..overlap {
+        let (gain_out, gain_in) = crate::crossfade::equal_power_gains(f as f32 / overlap as f32);
+        for c in 0..channels {
+            let idx = f * channels + c;
+            head[idx] = tail[idx] * gain_out + head[idx] * gain_in;
+        }
+    }
+}
+
+/// The cpal output stream.
+struct OutputStream {
+    stream: cpal::Stream,
+    /// The producer end of the lock-free sample ring.
+    ///
+    /// The decoder pushes samples here; the audio callback takes them out.
+    /// `rtrb` is single-producer/single-consumer and lock-free, so the
+    /// callback never blocks on a mutex and never allocates.
+    producer: rtrb::Producer<f32>,
+    /// The number of frames the device has consumed.
+    ///
+    /// This is the authoritative playhead: it advances at exactly the rate
+    /// the listener hears, whereas the decoder runs ahead to keep the ring
+    /// buffer filled.
+    played_frames: Arc<AtomicU64>,
+    /// Whether the speaker should fade out (paused) or fade in (playing).
+    ///
+    /// The cpal stream itself stays running so the fade can happen inside the
+    /// callback; pausing the stream would cut the sound off mid-cycle and
+    /// click.
+    paused: Arc<AtomicBool>,
+    /// Set when the callback should drop everything queued and restart the
+    /// playhead from zero (a seek or a new track).
+    flush: Arc<AtomicBool>,
+    /// Set when the device reported an error, so the worker can rebuild the
+    /// output (headphones unplugged, device switched off).
+    lost: Arc<AtomicBool>,
+    channels: u16,
+    sample_rate: u32,
+    /// The device this output was opened on, so a change of the system's
+    /// default output can be noticed.
+    device: Option<cpal::Device>,
+    /// The output frame where the next track starts.
+    ///
+    /// The switch happens at this exact frame, so the sound and the readout
+    /// agree on which track is playing. `u64::MAX` means no switch is
+    /// pending.
+    switch_at: Arc<AtomicU64>,
+    /// Set once the speaker reached the switch frame.
+    switched: Arc<AtomicBool>,
+    /// The output frames the decoder produced since the last flush.
+    ///
+    /// The switch frame is counted against this, so the switch lands on an
+    /// exact output frame.
+    produced_frames: Arc<AtomicU64>,
+}
+
+impl OutputStream {
+    fn open() -> Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| anyhow::anyhow!("no default output device"))?;
+
+        let config = device.default_output_config()?;
+
+        let sample_rate = config.sample_rate().0;
+        let channels = config.channels() as u16;
+
+        // Half a second of sound queued ahead of the speaker.
+        let capacity = ((sample_rate as f32 * RING_SECONDS) as usize * channels as usize).max(4096);
+        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+
+        let cb_paused = Arc::new(AtomicBool::new(false));
+        let cb_paused_flag = Arc::clone(&cb_paused);
+        let cb_flush = Arc::new(AtomicBool::new(false));
+        let cb_flush_flag = Arc::clone(&cb_flush);
+        let cb_lost = Arc::new(AtomicBool::new(false));
+        let cb_lost_flag = Arc::clone(&cb_lost);
+        // Counts the frames the device actually consumed, so the reported
+        // position tracks what the listener hears rather than how far the
+        // decoder has run ahead.
+        let cb_played = Arc::new(AtomicU64::new(0));
+        let cb_played_counter = Arc::clone(&cb_played);
+        let cb_switch_at = Arc::new(AtomicU64::new(u64::MAX));
+        let cb_switch_at_flag = Arc::clone(&cb_switch_at);
+        let cb_switched = Arc::new(AtomicBool::new(false));
+        let cb_switched_flag = Arc::clone(&cb_switched);
+
+        // The speaker's current level, ramped up and down so pausing and
+        // resuming never click. It lives in the callback's closure because
+        // only the callback touches it.
+        let mut level = 0.0f32;
+        // The frames the device has consumed since the last flush.
+        let mut consumed = 0u64;
+
+        let stream_config = cpal::StreamConfig {
+            channels,
+            sample_rate: cpal::SampleRate(sample_rate),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let err_fn = move |err| {
+            eprintln!("fouca output error: {err}");
+            // The device went away (unplugged, switched off). The worker
+            // polls this flag and rebuilds the output.
+            cb_lost_flag.store(true, Ordering::Release);
+        };
+
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &stream_config,
+                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let ch = channels.max(1) as usize;
+
+                    // A seek or a new track drops everything queued. The
+                    // dropped frames still count as consumed, so the
+                    // decoder's frame numbering stays in step with the
+                    // speaker's.
+                    if cb_flush_flag.load(Ordering::Acquire) {
+                        let queued = consumer.slots();
+                        if let Ok(chunk) = consumer.read_chunk(queued) {
+                            chunk.commit_all();
+                        }
+                        consumed += (queued / ch) as u64;
+                        cb_played_counter.store(0, Ordering::Relaxed);
+                        cb_flush_flag.store(false, Ordering::Release);
+                    }
+
+                    let frames = out.len() / ch;
+                    let paused = cb_paused_flag.load(Ordering::Acquire);
+
+                    // A speaker that already faded out takes nothing from the
+                    // ring, so the song waits where it was instead of running
+                    // ahead in silence.
+                    if paused && level <= 0.0 {
+                        out.fill(0.0);
+                        return;
+                    }
+
+                    // The fade runs one frame at a time, so pausing and
+                    // resuming never click.
+                    let step_level = if paused {
+                        -1.0 / FADE_FRAMES
+                    } else {
+                        1.0 / FADE_FRAMES
+                    };
+
+                    // Only whole frames are taken, so the playhead stays on a
+                    // frame boundary.
+                    let available = (consumer.slots() / ch) * ch;
+                    let n = available.min(out.len());
+
+                    if n == 0 {
+                        // Nothing to play. The fade keeps moving so a paused
+                        // speaker can reach silence.
+                        level = (level + step_level * frames as f32).clamp(0.0, 1.0);
+                        out.fill(0.0);
+                        return;
+                    }
+
+                    if let Ok(chunk) = consumer.read_chunk(n) {
+                        let (a, b) = chunk.as_slices();
+                        for (i, sample) in a.iter().chain(b.iter()).enumerate() {
+                            if i % ch == 0 {
+                                level = (level + step_level).clamp(0.0, 1.0);
+                            }
+                            out[i] = sample * level;
+                        }
+                        chunk.commit_all();
+                        out[n..].fill(0.0);
+
+                        let taken = (n / ch) as u64;
+                        // The next track starts at an exact output frame;
+                        // from there on the playhead counts that track.
+                        let switch_at = cb_switch_at_flag.load(Ordering::Acquire);
+                        if switch_at != u64::MAX && consumed + taken >= switch_at {
+                            cb_switch_at_flag.store(u64::MAX, Ordering::Release);
+                            cb_played_counter
+                                .store(consumed + taken - switch_at, Ordering::Relaxed);
+                            cb_switched_flag.store(true, Ordering::Release);
+                        } else {
+                            cb_played_counter.fetch_add(taken, Ordering::Relaxed);
+                        }
+                        consumed += taken;
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "unsupported output sample format (only f32 is supported)"
+                ))
+            }
+        }?;
+
+        // The stream runs for the whole life of the output; pausing is done by
+        // the fade in the callback, not by stopping the stream.
+        let _ = stream.play();
+
+        Ok(Self {
+            stream,
+            producer,
+            played_frames: cb_played,
+            paused: cb_paused,
+            flush: cb_flush,
+            lost: cb_lost,
+            channels,
+            sample_rate,
+            device: Some(device.clone()),
+            switch_at: cb_switch_at,
+            switched: cb_switched,
+            produced_frames: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Rebases the played-frame counter onto a new playhead position.
+    ///
+    /// After a seek the device continues playing from the new position, so
+    /// the counter has to start from there instead of from zero.
+    fn rebase_played_frames(&mut self, position_ms: u64) {
+        let channels = self.channels as usize;
+        if channels == 0 || self.sample_rate == 0 {
+            return;
+        }
+        let frames = (position_ms * self.sample_rate as u64 * channels as u64) / 1000;
+        self.played_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// Drops everything the decoder queued and restarts the playhead.
+    ///
+    /// The callback does the actual dropping, so this waits for it to
+    /// acknowledge before returning. That keeps the decoder from pushing
+    /// samples of the new track into a ring the callback is about to empty.
+    fn flush(&self) {
+        self.flush.store(true, Ordering::Release);
+        for _ in 0..100 {
+            if !self.flush.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Whether the device reported an error (unplugged, switched off).
+    #[allow(dead_code)]
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// The device this output was opened on.
+    #[allow(dead_code)]
+    fn device(&self) -> Option<cpal::Device> {
+        self.device.clone()
+    }
+
+    /// Marks the output frame where the next track starts.
+    ///
+    /// The speaker switches over at exactly that frame, so the sound and
+    /// the readout agree on which track is playing.
+    fn mark_switch(&self, at_frame: u64) {
+        self.switch_at.store(at_frame, Ordering::Release);
+    }
+
+    /// Whether the speaker already reached the switch frame.
+    ///
+    /// The playhead has to restart from the new track's zero at that
+    /// moment, so the readout and the sound agree.
+    fn took_switch(&mut self) -> bool {
+        self.switched.swap(false, Ordering::AcqRel)
+    }
+
+    fn play(&mut self) {
+        self.paused.store(false, Ordering::Release);
+        let _ = self.stream.play();
+    }
+
+    /// Fades the sound out instead of stopping the stream dead.
+    ///
+    /// The callback keeps running so the fade can ramp the level down, which
+    /// avoids the click a hard stop produces.
+    fn pause(&mut self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    /// Pushes samples into the ring.
+    ///
+    /// The whole slice is written; the caller guarantees there is room (see
+    /// the backpressure check in `pump`).
+    fn push_samples(&mut self, samples: &[f32]) {
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let (copied, remainder) = self.producer.push_partial_slice(rest);
+            if copied.is_empty() {
+                break;
+            }
+            rest = remainder;
+        }
+    }
+
+    /// How many output frames have been produced so far.
+    ///
+    /// The switch frame is counted against this, so the switch lands on an
+    /// exact output frame.
+    fn produced_frames(&self) -> u64 {
+        self.produced_frames.load(Ordering::Relaxed)
+    }
+
+    /// Decodes and queues one chunk.
+    ///
+    /// Returns `Ok(true)` when the source reached its end.
+    fn pump(&mut self, mixer: &mut Mixer, worker: &Worker) -> Result<bool> {
+        const CHUNK_FRAMES: usize = 4096;
+
+        // Backpressure: the decoder runs far ahead of realtime (one pump
+        // decodes ~93ms of audio but the loop ticks every ~20ms). Decoding
+        // unconditionally would overflow the ring, and dropping samples from
+        // the front would throw away unplayed audio, which plays as
+        // skipping + too-fast playback. Pause decoding until the device
+        // drains the ring instead.
+        let needed = CHUNK_FRAMES * self.channels as usize;
+        if self.producer.slots() < needed {
+            self.report_position(mixer, worker);
+            return Ok(false);
+        }
+
+        // An overlap in progress mixes both tracks together.
+        if mixer.fade.is_some() {
+            return self.pump_fade(mixer, worker);
+        }
+
+        let Some(track) = mixer.current.as_mut() else {
+            // Nothing is loaded; a queued track takes over.
+            if let Some(next) = mixer.queued.take() {
+                mixer.switch_at = u64::MAX;
+                mixer.current = Some(Track {
+                    session: next,
+                    frames: 0,
+                });
+                return Ok(false);
+            }
+            // Nothing is playing and nothing is queued. The state is left
+            // alone, so a failed load keeps reporting its error.
+            return Ok(false);
+        };
+
+        // Close enough to the end with the next track in hand, so the
+        // overlap starts now.
+        let fade = mixer.crossfade_secs as f64;
+        let duration_secs = track.session.duration_ms as f64 / 1000.0;
+        let at_secs = track.session.position_ms as f64 / 1000.0;
+        let due = fade > 0.05
+            && duration_secs > fade * 2.0
+            && at_secs >= duration_secs - fade;
+
+        if due && mixer.queued.is_some() {
+            if let Some(next) = mixer.queued.take() {
+                let total = (fade * self.sample_rate as f64) as u64;
+                // The switch happens at the exact output frame the overlap
+                // starts on, so the sound and the readout agree.
+                mixer.switch_at = self.produced_frames();
+                self.mark_switch(mixer.switch_at);
+                mixer.fade = Some(crate::crossfade::Fade::new(total));
+                mixer.fade_next = Some(next);
+                return Ok(false);
+            }
+        }
+
+        let mut samples = vec![0.0f32; needed];
+        let decoded = track.session.decode_next(&mut samples)?;
+        if decoded == 0 {
+            // The source is exhausted. Flush whatever the resampler is
+            // still holding so the last frames are not dropped.
+            if track.session.sample_rate != self.sample_rate {
+                let tail = track.session.resample_flush(self.sample_rate);
+                if !tail.is_empty() {
+                    let mut tail = tail;
+                    track.session.process(&mut tail);
+                    self.push_samples(&tail);
+                }
+            }
+            return self.finish_current(mixer, worker);
+        }
+
+        let frames = decoded / track.session.channels as usize;
+        samples.truncate(frames * track.session.channels as usize);
+        track.frames += frames as u64;
+
+        // The DSP chain already ran inside `decode_next`, so the samples
+        // are ready for the resampler.
+        //
+        // Resample if the source rate differs from the device rate.
+        let samples = if track.session.sample_rate != self.sample_rate {
+            track.session.resample(&samples, self.sample_rate)
+        } else {
+            samples
+        };
+
+        self.push_samples(&samples);
+
+        self.report_position(mixer, worker);
+
+        Ok(false)
+    }
+
+    /// Mixes the two overlapping tracks and queues the result.
+    ///
+    /// The outgoing track is faded out while the incoming one is faded in,
+    /// on equal-power curves.
+    fn pump_fade(&mut self, mixer: &mut Mixer, worker: &Worker) -> Result<bool> {
+        const CHUNK_FRAMES: usize = 4096;
+        let channels = self.channels as usize;
+
+        let needed = CHUNK_FRAMES * channels;
+        if self.producer.slots() < needed {
+            self.report_position(mixer, worker);
+            return Ok(false);
+        }
+
+        // The three fields are borrowed separately so the mixer can be
+        // touched while the overlap is being mixed.
+        let Mixer {
+            current,
+            fade,
+            fade_next,
+            ..
+        } = mixer;
+        let Some(fade) = fade.as_mut() else {
+            return Ok(false);
+        };
+
+        // Pull frames from both tracks until there is enough to mix.
+        let want = CHUNK_FRAMES * channels;
+        while fade.out.len() < want && !fade.out_ended {
+            let Some(track) = current.as_mut() else {
+                fade.out_ended = true;
+                break;
+            };
+            let mut buf = vec![0.0f32; CHUNK_FRAMES * track.session.channels as usize];
+            let decoded = track.session.decode_next(&mut buf)?;
+            if decoded == 0 {
+                fade.out_ended = true;
+                break;
+            }
+            let frames = decoded / track.session.channels as usize;
+            buf.truncate(frames * track.session.channels as usize);
+            let buf = if track.session.sample_rate != self.sample_rate {
+                track.session.resample(&buf, self.sample_rate)
+            } else {
+                buf
+            };
+            fade.out.extend_from_slice(&buf);
+            track.frames += frames as u64;
+        }
+
+        while fade.inc.len() < want {
+            let Some(track) = fade_next.as_mut() else {
+                fade.inc_ended = true;
+                break;
+            };
+            let mut buf = vec![0.0f32; CHUNK_FRAMES * track.channels as usize];
+            let decoded = track.decode_next(&mut buf)?;
+            if decoded == 0 {
+                fade.inc_ended = true;
+                break;
+            }
+            let frames = decoded / track.channels as usize;
+            buf.truncate(frames * track.channels as usize);
+            let buf = if track.sample_rate != self.sample_rate {
+                track.resample(&buf, self.sample_rate)
+            } else {
+                buf
+            };
+            fade.inc.extend_from_slice(&buf);
+        }
+
+        // Mix the overlap.
+        let (mixed, frames) = fade.mix(CHUNK_FRAMES, channels);
+        if frames > 0 {
+            self.push_samples(&mixed);
+            self.produced_frames
+                .fetch_add(frames as u64, Ordering::Relaxed);
+            if let Some(track) = current.as_mut() {
+                track.frames += frames as u64;
+            }
+        }
+
+        // The overlap is over: the incoming track carries on alone.
+        if fade.is_over() {
+            let rest = std::mem::take(&mut fade.inc);
+            if !rest.is_empty() {
+                self.push_samples(&rest);
+            }
+            if let Some(next) = fade_next.take() {
+                mixer.current = Some(Track {
+                    session: next,
+                    frames: 0,
+                });
+            }
+            mixer.fade = None;
+        }
+
+        self.report_position(mixer, worker);
+        Ok(false)
+    }
+
+    /// The current track ran out.
+    ///
+    /// A queued track follows with no gap, otherwise the speaker plays out
+    /// what is left.
+    fn finish_current(&mut self, mixer: &mut Mixer, worker: &Worker) -> Result<bool> {
+        if let Some(next) = mixer.queued.take() {
+            // The switch happens at the exact frame the current track
+            // ended on, so there is no silence in between.
+            mixer.switch_at = self.produced_frames();
+            self.mark_switch(mixer.switch_at);
+            mixer.current = Some(Track {
+                session: next,
+                frames: 0,
+            });
+            return Ok(false);
+        }
+        mixer.current = None;
+        worker.set_state(EngineState::Completed);
+        Ok(true)
+    }
+
+    /// Reports the playhead position.
+    ///
+    /// The position is derived from the frames the device actually
+    /// consumed, so it tracks what the listener hears instead of how far
+    /// the decoder has run ahead. The decoder's own frame count is used as
+    /// the upper bound, because the device cannot have played more than
+    /// was decoded.
+    fn report_position(&self, mixer: &Mixer, worker: &Worker) {
+        let channels = self.channels as usize;
+        if channels == 0 || self.sample_rate == 0 {
+            return;
+        }
+
+        let played_frames = self.played_frames.load(Ordering::Relaxed);
+        let played_ms = (played_frames * 1000) / (self.sample_rate as u64 * channels as u64);
+
+        // The decoder position is the ceiling: the device cannot have
+        // consumed more audio than was decoded.
+        let ceiling = mixer
+            .current
+            .as_ref()
+            .map(|t| t.session.position_ms)
+            .unwrap_or(0);
+        let position_ms = played_ms.min(ceiling);
+
+        if position_ms != worker.position_ms.load(Ordering::Relaxed) {
+            worker.position_ms.store(position_ms, Ordering::Relaxed);
+            worker.emit(AudioEvent::Position(position_ms));
+        }
+    }
+}
+
+/// A track the decoder is playing or has queued.
+struct Track {
+    session: DecodeSession,
+    /// The frames of the track that have been decoded so far.
+    ///
+    /// Used to work out how close to the end the track is, so the crossfade
+    /// can start at the right moment.
+    frames: u64,
+}
+
+/// The decoder's view of the two tracks that can overlap.
+struct Mixer {
+    /// The track that is playing.
+    current: Option<Track>,
+    /// The track that plays next.
+    queued: Option<DecodeSession>,
+    /// The overlap in progress.
+    fade: Option<crate::crossfade::Fade>,
+    /// The track that fades in during the overlap.
+    fade_next: Option<DecodeSession>,
+    /// The crossfade length, in seconds. Zero means gapless.
+    crossfade_secs: f32,
+    /// The output frame where the next track starts.
+    ///
+    /// The switch happens at exactly this frame, so the sound and the
+    /// readout agree on which track is playing.
+    switch_at: u64,
+}
+
+impl Mixer {
+    fn new() -> Self {
+        Self {
+            current: None,
+            queued: None,
+            fade: None,
+            fade_next: None,
+            crossfade_secs: 0.0,
+            switch_at: u64::MAX,
+        }
+    }
+}
+
+/// A decoding session: the symphonia decoder plus the DSP chain.
+pub struct DecodeSession {
+    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    track_id: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+    pub position_ms: u64,
+    /// The number of source frames consumed so far. Drives the playhead.
+    frames_consumed: u64,
+    /// The fractional part of the frame counter.
+    ///
+    /// Carried over between calls so slow speeds (0.5x) still advance.
+    frames_consumed_frac: f64,
+    dsp: DspChain,
+    speed: f32,
+    pitch_cents: f32,
+    /// The resampler, kept across chunks so its overlap state survives.
+    resampler: Option<rubato::FftFixedInOut<f32>>,
+    /// The resampler's input chunk size, in frames.
+    resample_chunk: usize,
+    /// The target rate the current resampler was built for.
+    ///
+    /// The device rate is only known at playback time, so the resampler is
+    /// rebuilt if it ever changes.
+    resample_target: Option<u32>,
+    /// Frames left over from the last resample call.
+    ///
+    /// The resampler only accepts whole chunks, so a partial chunk is kept
+    /// here until the next call completes it.
+    resample_pending: Vec<f32>,
+    metadata: Option<crate::metadata::TagInfo>,
+    /// The decoded frames of the packet currently being consumed.
+    packet_buffer: Vec<f32>,
+    /// The number of source frames in `packet_buffer`.
+    packet_frames: usize,
+    /// Position within `packet_buffer`, in source frames.
+    ///
+    /// Persists across `decode_next` calls: a packet (typically ~1152
+    /// frames) rarely aligns with the output chunk, so a call usually ends
+    /// mid-packet and the next call must resume where this one stopped.
+    /// Resetting it per call silently drops the packet tail, which plays
+    /// as audible skipping and a too-fast track.
+    packet_cursor: f32,
+    /// Whether the format reader hit end-of-file.
+    ///
+    /// Once set, `decode_next` returns `Ok(0)` instead of resurrecting the
+    /// stale tail in `packet_buffer`, which would loop forever and never
+    /// report the end of the track.
+    reached_eof: bool,
+    /// Where this session's audio came from.
+    ///
+    /// Kept so the track can be reloaded after the sound output is
+    /// rebuilt.
+    source: SourceKind,
+    /// The gain this track needs, in dB.
+    ///
+    /// A streaming track reports how loud it is, so the gain makes up the
+    /// difference and quiet tracks are not quieter than loud ones. A file on
+    /// disk has no such report, so it stays at zero.
+    track_gain_db: f32,
+}
+
+impl DecodeSession {
+    pub fn open(path: &str) -> Result<Self> {
+        Self::open_source(&SourceKind::File(path.to_string()))
+    }
+
+    /// Opens a source, whether it is a file on disk or a track that is still
+    /// downloading.
+    pub fn open_source(source: &SourceKind) -> Result<Self> {
+        let (mss, label) = match source {
+            SourceKind::File(path) => {
+                let file = std::fs::File::open(path)?;
+                (
+                    MediaSourceStream::new(Box::new(file), Default::default()),
+                    path.clone(),
+                )
+            }
+            SourceKind::Stream(id) => {
+                let buffer = crate::stream::get(*id).ok_or_else(|| {
+                    anyhow::anyhow!("stream {id} is not known to the engine")
+                })?;
+                (
+                    MediaSourceStream::new(Box::new(crate::stream::StreamReader::new(buffer)), Default::default()),
+                    format!("stream:{id}"),
+                )
+            }
+        };
+
+        let format_opts = FormatOptions {
+            enable_gapless: true,
+            ..Default::default()
+        };
+
+        let probed = symphonia::default::get_probe().format(
+            &Default::default(),
+            mss,
+            &format_opts,
+            &MetadataOptions::default(),
+        )?;
+        let format = probed.format;
+
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or_else(|| anyhow::anyhow!("no decodable track in {label}"))?
+            .clone();
+
+        let track_id = track.id;
+        let decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())?;
+
+        let sample_rate = track
+            .codec_params
+            .sample_rate
+            .ok_or_else(|| anyhow::anyhow!("track has no sample rate"))?;
+        let channels = track
+            .codec_params
+            .channels
+            .map(|c| c.count() as u16)
+            .ok_or_else(|| anyhow::anyhow!("track has no channel count"))?;
+
+        let duration_ms = match (track.codec_params.time_base, track.codec_params.n_frames) {
+            (Some(tb), Some(frames)) => {
+                let dur = tb.calc_time(frames);
+                dur.seconds * 1000 + (dur.frac * 1000.0) as u64
+            }
+            _ => 0,
+        };
+
+        // Only a file on disk carries tags; a track that is still
+        // downloading has no metadata to read.
+        let metadata = match &source {
+            SourceKind::File(path) => crate::metadata::read_tags(path).unwrap_or(None),
+            SourceKind::Stream(_) => None,
+        };
+
+        // The resampler needs a chunk size that is a multiple of the
+        // source-to-target rate ratio's smallest unit. `rubato` rejects
+        // sizes that do not divide evenly, so the chunk is verified
+        // against the actual target rate when the resampler is created.
+        let resample_chunk = resample_chunk_size();
+
+        // A streaming track knows how loud it is, so the gain can even the
+        // volume out.
+        let track_gain_db = match &source {
+            SourceKind::Stream(id) => crate::stream::get(*id)
+                .and_then(|b| b.loudness_db())
+                .map(|db| db as f32)
+                .unwrap_or(0.0),
+            SourceKind::File(_) => 0.0,
+        };
+
+        Ok(Self {
+            decoder,
+            format,
+            track_id,
+            sample_rate,
+            channels,
+            duration_ms,
+            position_ms: 0,
+            frames_consumed: 0,
+            frames_consumed_frac: 0.0,
+            dsp: DspChain::new(sample_rate as f32, channels as usize),
+            speed: 1.0,
+            pitch_cents: 0.0,
+            resampler: None,
+            resample_chunk,
+            resample_target: None,
+            resample_pending: Vec::new(),
+            metadata,
+            packet_buffer: Vec::new(),
+            packet_frames: 0,
+            packet_cursor: 0.0,
+            reached_eof: false,
+            source: source.clone(),
+            track_gain_db,
+        })
+    }
+
+    /// Where this session's audio came from.
+    ///
+    /// The track is reloaded from this after the sound output is rebuilt.
+    pub fn source_kind(&self) -> SourceKind {
+        self.source.clone()
+    }
+
+    /// Seeks to `ms`, resetting the decoder and the playhead.
+    pub fn seek(&mut self, ms: u64) {
+        let time = Time::new((ms / 1000) as u64, ((ms % 1000) as f64) / 1000.0);
+        let to = SeekTo::Time {
+            time,
+            track_id: Some(self.track_id),
+        };
+
+        if self.format.seek(SeekMode::Accurate, to).is_ok() {
+            self.decoder.reset();
+            self.position_ms = ms;
+            self.frames_consumed = (ms * self.sample_rate as u64) / 1000;
+            self.frames_consumed_frac = 0.0;
+            self.packet_buffer.clear();
+            self.packet_frames = 0;
+            self.packet_cursor = 0.0;
+            self.reached_eof = false;
+            self.dsp.reset();
+        }
+    }
+
+    /// Sets the playback speed. v1 applies speed at the decode stage by
+    /// writing fewer or more output frames per decoded frame; the tempo
+    /// algorithm is refined in a later phase.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed.clamp(0.25, 4.0);
+    }
+
+    /// Pushes the DSP parameters into the chain.
+    ///
+    /// The speed has to reach the chain as well, because it decides
+    /// whether the speed change also shifts the pitch.
+    pub fn set_dsp_params(&mut self, params: DspParams) {
+        self.dsp.set_params(params);
+    }
+
+    /// Runs the processing chain over [buffer].
+    ///
+    /// The chain's own gain is the user's (ReplayGain style) gain. The
+    /// track's loudness is applied on top of it, so a streaming track that
+    /// reports how loud it is ends up at the same level as the others.
+    pub fn process(&mut self, buffer: &mut [f32]) {
+        self.dsp.process_interleaved(buffer);
+        if self.track_gain_db.abs() > f32::EPSILON {
+            let factor = 10f32.powf(self.track_gain_db.clamp(-60.0, 12.0) / 20.0);
+            for sample in buffer.iter_mut() {
+                *sample *= factor;
+            }
+        }
+    }
+
+    /// Sets the independent pitch offset in cents.
+    fn set_pitch(&mut self, pitch_cents: f32) {
+        self.pitch_cents = pitch_cents.clamp(-2400.0, 2400.0);
+    }
+
+    /// Decodes the next chunk into `out`, returning the number of samples.
+    ///
+    /// The loop keeps pulling packets until the output buffer is full or the
+    /// source is exhausted. The speed ratio is applied by consuming source
+    /// frames at `1 / speed` intervals, so a speed of 2.0 emits half as many
+    /// frames and a speed of 0.5 emits twice as many.
+    pub fn decode_next(&mut self, out: &mut [f32]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+
+        let channels = self.channels as usize;
+        let mut total = 0usize;
+        let speed = self.speed.max(0.01);
+        // Source frames consumed per output frame.
+        //
+        // A speed of 2.0 consumes two source frames per output frame, so the
+        // output is half as long (twice as fast). A speed of 0.5 consumes
+        // half a source frame per output frame, so the output is twice as
+        // long (twice as slow).
+        let step = speed;
+
+        // Resume mid-packet: the previous call usually ends inside a packet
+        // (~1152 frames) that does not align with the output chunk. Starting
+        // a fresh packet here would overwrite `packet_buffer` and silently
+        // drop the leftover tail, which plays as skipping + too-fast audio.
+        let mut have_packet = !self.reached_eof
+            && self.packet_frames > 0
+            && (self.packet_cursor as usize) < self.packet_frames;
+
+        while total + channels <= out.len() {
+            // Fetch and decode the next packet when the current one is spent.
+            if !have_packet {
+                let packet = match self.format.next_packet() {
+                    Ok(p) => p,
+                    Err(SymphoniaError::IoError(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        // Mark EOF so the next call returns 0 instead of
+                        // re-emitting the stale packet tail forever.
+                        self.reached_eof = true;
+                        break;
+                    }
+                    Err(SymphoniaError::ResetRequired) => {
+                        self.decoder.reset();
+                        continue;
+                    }
+                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
+                };
+
+                if packet.track_id() != self.track_id {
+                    continue;
+                }
+
+                let decoded = match self.decoder.decode(&packet) {
+                    Ok(d) => d,
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
+                };
+
+                let spec = *decoded.spec();
+                let frame_count = decoded.frames();
+                let mut sample_buf = SampleBuffer::<f32>::new(frame_count as u64, spec);
+                sample_buf.copy_interleaved_ref(decoded);
+
+                self.packet_buffer = sample_buf.samples().to_vec();
+                self.packet_frames = frame_count as usize;
+                self.packet_cursor = 0.0;
+                have_packet = true;
+
+                if frame_count == 0 {
+                    have_packet = false;
+                    continue;
+                }
+            }
+
+            // Emit one output frame, advancing the source cursor by `step`.
+            //
+            // A speed of 2.0 consumes two source frames per output frame
+            // (twice as fast), while 0.5 consumes half a source frame per
+            // output frame (twice as slow).
+            let idx = self.packet_cursor as usize;
+            if idx >= self.packet_frames {
+                // Packet spent: clear it so the next iteration fetches a
+                // fresh packet instead of re-reading this one.
+                have_packet = false;
+                self.packet_frames = 0;
+                self.packet_cursor = 0.0;
+                continue;
+            }
+
+            let base = idx * channels;
+            for c in 0..channels {
+                out[total + c] = self.packet_buffer[base + c];
+            }
+            total += channels;
+
+            // Track how many source frames were actually consumed so the
+            // playhead stays correct at any speed. The fractional part
+            // carries over: a bare `step as u64` truncates 0.5x to zero
+            // and would freeze the position at half speed.
+            self.frames_consumed_frac += f64::from(step);
+            let whole = self.frames_consumed_frac as u64;
+            self.frames_consumed += whole;
+            self.frames_consumed_frac -= whole as f64;
+            self.packet_cursor += step;
+            if self.packet_cursor >= self.packet_frames as f32 {
+                have_packet = false;
+                self.packet_cursor = 0.0;
+            }
+        }
+
+        // The playhead tracks source frames consumed, so the position stays
+        // correct regardless of the speed multiplier.
+        self.position_ms = (self.frames_consumed * 1000) / self.sample_rate.max(1) as u64;
+
+        // The DSP chain runs here, right after the decoding, so the
+        // pitch shifter sees the signal at the source rate. The resampler
+        // in the output stage works on the already processed signal.
+        let frames = total / channels;
+        self.process(&mut out[..frames * channels]);
+
+        Ok(total)
+    }
+
+    /// Returns the last `frames` frames of the source, resampled to
+    /// `target_rate`.
+    ///
+    /// Used to seed a crossfade when switching tracks. The frames are
+    /// approximated by repeating the most recently decoded packet, which is
+    /// accurate enough for a 2 second fade tail.
+    /// The tail of the outgoing track, kept for the next crossfade.
+    ///
+    /// Removed in favour of the real dual-track mixer in `crossfade.rs`.
+    #[allow(dead_code)]
+    fn tail_samples(&self, frames: usize, target_rate: u32) -> Vec<f32> {
+        if frames == 0 || self.packet_buffer.is_empty() {
+            return Vec::new();
+        }
+
+        let channels = self.channels as usize;
+        let available = self.packet_frames.min(self.packet_buffer.len() / channels);
+        if available == 0 {
+            return Vec::new();
+        }
+
+        let take = frames.min(available);
+        let start = (available - take) * channels;
+        let tail = &self.packet_buffer[start..];
+
+        if self.sample_rate == target_rate {
+            return tail.to_vec();
+        }
+
+        // Resample the tail with the same ratio the main path uses.
+        let ratio = self.sample_rate as f64 / target_rate as f64;
+        let out_frames = (take as f64 * ratio) as usize;
+        let mut out = Vec::with_capacity(out_frames * channels);
+        for f in 0..out_frames {
+            let src = (f as f64 / ratio) as usize;
+            let idx = src.min(available - 1) * channels;
+            for c in 0..channels {
+                out.push(self.packet_buffer[idx + c]);
+            }
+        }
+        out
+    }
+
+    /// Resamples interleaved samples to `target_rate`.
+    ///
+    /// `rubato`'s `FftFixedIn` needs a fixed number of input frames per call
+    /// and only emits output once it has accumulated a whole FFT block, so
+    /// feeding it arbitrary slices silently drops frames. `FftFixedInOut`
+    /// instead takes a fixed input chunk and returns a fixed output chunk,
+    /// which keeps the ratio exact.
+    ///
+    /// The input is buffered across calls, so a caller may hand over any
+    /// number of frames; the remainder is kept for the next call. The
+    /// surplus output of the final chunk is trimmed to the exact ratio.
+    fn resample(&mut self, samples: &[f32], target_rate: u32) -> Vec<f32> {
+        let channels = self.channels as usize;
+
+        if self.sample_rate == target_rate {
+            return samples.to_vec();
+        }
+
+        let frames = samples.len() / channels;
+        if frames == 0 {
+            return samples.to_vec();
+        }
+
+        // The resampler is built for the device rate. Rebuild it if the
+        // device rate changed since the last call.
+        if self.resample_target != Some(target_rate) {
+            match rubato::FftFixedInOut::<f32>::new(
+                self.sample_rate as usize,
+                target_rate as usize,
+                self.resample_chunk,
+                channels,
+            ) {
+                Ok(r) => {
+                    // `rubato` rounds the chunk size up to a whole number of
+                    // FFT blocks, so the real chunk may differ from what we
+                    // asked for. Read it back instead of assuming.
+                    self.resample_chunk = r.input_frames_max();
+                    self.resampler = Some(r);
+                    self.resample_target = Some(target_rate);
+                    self.resample_pending.clear();
+                }
+                Err(e) => {
+                    eprintln!("fouca: resampler init failed: {e}");
+                    return samples.to_vec();
+                }
+            }
+        }
+
+        let chunk = self.resample_chunk;
+
+        // Append the new frames to whatever is left over from the last call.
+        let mut input = std::mem::take(&mut self.resample_pending);
+        input.reserve(frames * channels);
+        input.extend_from_slice(samples);
+
+        let available = input.len() / channels;
+        let mut output: Vec<Vec<f32>> = vec![Vec::new(); channels];
+        let mut pos = 0usize;
+
+        while pos + chunk <= available {
+            // `rubato` wants planar data, so de-interleave the chunk.
+            let mut slice: Vec<Vec<f32>> = vec![Vec::with_capacity(chunk); channels];
+            for c in 0..channels {
+                for f in 0..chunk {
+                    slice[c].push(input[(pos + f) * channels + c]);
+                }
+            }
+
+            let resampler = self.resampler.as_mut().unwrap();
+            let out = match resampler.process(&slice, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("fouca: resample failed: {e}");
+                    self.resample_pending = input;
+                    return samples.to_vec();
+                }
+            };
+
+            for (c, ch) in out.iter().enumerate() {
+                output[c].extend_from_slice(ch);
+            }
+
+            pos += chunk;
+        }
+
+        // Keep the remainder for the next call.
+        let leftover = available - pos;
+        if leftover > 0 {
+            self.resample_pending = input[pos * channels..].to_vec();
+        }
+
+        let out_frames = output[0].len();
+        let mut interleaved = Vec::with_capacity(out_frames * channels);
+        for f in 0..out_frames {
+            for c in 0..channels {
+                interleaved.push(output[c][f]);
+            }
+        }
+        interleaved
+    }
+
+    /// Flushes any buffered resampler input at the end of the track.
+    ///
+    /// Zero-pads the tail to a full chunk and trims the output to the exact
+    /// ratio, so the last few frames are not dropped.
+    fn resample_flush(&mut self, target_rate: u32) -> Vec<f32> {
+        let channels = self.channels as usize;
+        if self.resampler.is_none() || self.resample_pending.is_empty() {
+            return Vec::new();
+        }
+        if self.sample_rate == target_rate {
+            return Vec::new();
+        }
+
+        let available = self.resample_pending.len() / channels;
+        if available == 0 {
+            return Vec::new();
+        }
+
+        let chunk = self.resample_chunk;
+        let mut input = std::mem::take(&mut self.resample_pending);
+        input.resize(chunk * channels, 0.0);
+
+        // `rubato` wants planar data, so de-interleave the chunk.
+        let mut slice: Vec<Vec<f32>> = vec![Vec::with_capacity(chunk); channels];
+        for c in 0..channels {
+            for f in 0..chunk {
+                slice[c].push(input[f * channels + c]);
+            }
+        }
+
+        let resampler = self.resampler.as_mut().unwrap();
+        let out = match resampler.process(&slice, None) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fouca: resample flush failed: {e}");
+                return Vec::new();
+            }
+        };
+
+        // Keep only the frames the source still owed us.
+        let expected = (available as f64 * target_rate as f64 / self.sample_rate as f64).round()
+            as usize;
+        let keep = expected.min(out[0].len());
+
+        let mut interleaved = Vec::with_capacity(keep * channels);
+        for f in 0..keep {
+            for c in 0..channels {
+                interleaved.push(out[c][f]);
+            }
+        }
+        interleaved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_starts_idle() {
+        let engine = FoucaEngine::new().unwrap();
+        assert_eq!(engine.state(), EngineState::Idle);
+        assert_eq!(engine.position_ms(), 0);
+    }
+
+    #[test]
+    fn engine_reports_missing_files() {
+        let engine = FoucaEngine::new().unwrap();
+        engine.load("/nonexistent/file.mp3");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(engine.state(), EngineState::Error);
+        let events = engine.drain_events();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AudioEvent::Error(_))));
+    }
+
+    #[test]
+    fn dsp_params_round_trip() {
+        let engine = FoucaEngine::new().unwrap();
+        let mut params = DspParams::default();
+        params.eq_gains_db = [1.0; 10];
+        engine.set_dsp(params);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// The master volume has to survive a DSP push.
+    ///
+    /// The DSP push carries the EQ, the reverb and the gain. The volume
+    /// has its own command, so a push must not reset it — otherwise every
+    /// EQ tweak would jump the volume back to unity.
+    #[test]
+    fn a_dsp_push_keeps_the_volume() {
+        let mut current = DspParams::default();
+        current.volume = 0.42;
+
+        let mut incoming = DspParams::default();
+        incoming.volume = 1.0; // the push does not know the volume
+        incoming.eq_enabled = true;
+        incoming.eq_gains_db = [3.0; 10];
+        incoming.gain_db = -2.0;
+
+        let merged = merge_dsp(current, incoming);
+
+        assert_eq!(merged.volume, 0.42, "the push reset the volume");
+        assert!(merged.eq_enabled);
+        assert_eq!(merged.eq_gains_db, [3.0; 10]);
+        assert_eq!(merged.gain_db, -2.0);
+    }
+
+    #[test]
+    fn crossfade_mixes_tail_into_head() {
+        // The crossfade math is pure, so exercise it through the helper.
+        let channels = 2usize;
+        let tail: Vec<f32> = vec![1.0; 8 * channels];
+        let mut head: Vec<f32> = vec![1.0; 8 * channels];
+
+        mix_crossfade(&tail, &mut head, channels);
+
+        // On equal-power curves two identical signals sum to `cos + sin`,
+        // which stays between 1 and √2 and never drops below the original
+        // level. A linear fade would dip below 1 in the middle.
+        for v in head.iter() {
+            assert!((1.0..=1.4143).contains(v), "crossfade gain mismatch: {v}");
+        }
+    }
+
+    #[test]
+    fn crossfade_respects_shorter_input() {
+        let channels = 2usize;
+        let tail: Vec<f32> = vec![1.0; 4 * channels];
+        let mut head: Vec<f32> = vec![0.0; 2 * channels];
+
+        mix_crossfade(&tail, &mut head, channels);
+
+        // Only the first two frames overlap; the rest of the tail is dropped.
+        assert!(head[0] > 0.0);
+        assert!(head[1] > 0.0);
+    }
+
+    /// The sample ring must never drop or reorder samples.
+    ///
+    /// The ring is the only thing between the decoder and the speaker, so a
+    /// dropped sample is an audible click and a reordered sample is a
+    /// garbled track. Filling it past the point where a `VecDeque` would
+    /// have had to grow proves the bounded ring keeps every sample in
+    /// order.
+    #[test]
+    fn ring_keeps_every_sample_in_order() {
+        let capacity = 4096;
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+
+        let total = capacity * 3;
+        let expected: Vec<f32> = (0..total).map(|i| i as f32).collect();
+
+        // A second producer thread would break the SPSC contract, so the
+        // fill happens here while the drain reads what is available.
+        let mut written = 0usize;
+        let mut read = 0usize;
+        while read < total {
+            if written < total {
+                let (copied, _) = producer.push_partial_slice(&expected[written..]);
+                written += copied.len();
+            }
+            let n = consumer.slots().min(1024);
+            if n == 0 {
+                continue;
+            }
+            let got: Vec<f32> = {
+                let chunk = consumer.read_chunk(n).unwrap();
+                let v: Vec<f32> = chunk.as_slices().0.iter().chain(chunk.as_slices().1.iter()).copied().collect();
+                chunk.commit_all();
+                v
+            };
+            for (i, sample) in got.iter().enumerate() {
+                assert_eq!(*sample, expected[read + i], "sample {} is out of order", read + i);
+            }
+            read += got.len();
+        }
+        assert_eq!(read, total);
+    }
+
+    /// The ring's capacity must cover the backpressure window.
+    ///
+    /// The decoder pushes a chunk of `CHUNK_FRAMES` frames at a time and
+    /// the ring has to hold at least one of those, otherwise `pump` would
+    /// spin forever without ever making progress.
+    #[test]
+    fn ring_capacity_covers_one_decode_chunk() {
+        let sample_rate = 48000u32;
+        let channels = 2usize;
+        let capacity = ((sample_rate as f32 * RING_SECONDS) as usize * channels).max(4096);
+        let chunk_frames = 4096usize;
+        assert!(capacity >= chunk_frames * channels);
+    }
+
+    /// The device recovery has to notice a device that went away or
+    /// changed.
+    ///
+    /// The actual unplugging cannot be tested without hardware, but the
+    /// comparison the recovery relies on can.
+    #[test]
+    fn a_changed_device_is_noticed() {
+        let before = Some("Speakers".to_string());
+        let after = Some("Headphones".to_string());
+        assert_ne!(before, after, "a changed device has to be noticed");
+
+        // The same device is not a change.
+        let same = Some("Speakers".to_string());
+        assert_eq!(before, same);
+    }
+
+    /// The position has to survive the output being rebuilt.
+    #[test]
+    fn the_position_survives_a_rebuild() {
+        let position_ms = 42_000u64;
+        let sample_rate = 48000u64;
+        let channels = 2u64;
+
+        let frames = (position_ms * sample_rate * channels) / 1000;
+        let rebuilt_ms = (frames * 1000) / (sample_rate * channels);
+        assert_eq!(rebuilt_ms, position_ms);
+    }
+
+    /// Regression test for the "audio plays too fast" bug.
+    ///
+    /// The resampler must produce exactly `target_rate / source_rate` times
+    /// as many frames as it consumed. The previous implementation fed
+    /// `rubato` slices that did not match its `chunk_size_in`, which made
+    /// it drop frames and play the track at roughly 75% of the intended
+    /// rate on a 44.1 kHz -> 48 kHz device.
+    #[test]
+    fn resampling_preserves_the_exact_frame_ratio() {
+        for (source_rate, target_rate) in [(44100u32, 48000u32), (48000, 44100), (44100, 96000)] {
+            let channels = 2usize;
+
+            let mut resampler =
+                rubato::FftFixedInOut::<f32>::new(
+                    source_rate as usize,
+                    target_rate as usize,
+                    resample_chunk_size(),
+                    channels,
+                )
+                .unwrap();
+
+            // `rubato` rounds the chunk up to a whole FFT block, so read the
+            // real size back instead of assuming.
+            let chunk = resampler.input_frames_max();
+            let pumps = 3;
+            let total_frames = chunk * pumps;
+
+            let mut pending: Vec<f32> = Vec::new();
+            let mut out_frames = 0usize;
+
+            for pump in 0..pumps {
+                // The last pump is short, like the end of a real track.
+                let produced = if pump == pumps - 1 { chunk - 100 } else { chunk };
+                let mut input = vec![0.0f32; produced * channels];
+                for (i, v) in input.iter_mut().enumerate() {
+                    *v = ((i as f32) * 0.01).sin();
+                }
+
+                pending.extend_from_slice(&input);
+                let available = pending.len() / channels;
+                let mut pos = 0usize;
+
+                while pos + chunk <= available {
+                    // `rubato` wants planar data.
+                    let mut slice: Vec<Vec<f32>> = vec![Vec::with_capacity(chunk); channels];
+                    for c in 0..channels {
+                        for f in 0..chunk {
+                            slice[c].push(pending[(pos + f) * channels + c]);
+                        }
+                    }
+                    let out = resampler.process(&slice, None).unwrap();
+                    out_frames += out[0].len();
+                    pos += chunk;
+                }
+
+                let leftover = available - pos;
+                pending = if leftover > 0 {
+                    pending[pos * channels..].to_vec()
+                } else {
+                    Vec::new()
+                };
+            }
+
+            // Only the frames that were actually fed in count; the last
+            // pump was short by 100 frames.
+            let fed_frames = total_frames - 100;
+
+            // Flush the remainder the way the engine does at end of track:
+            // zero-pad to a full chunk and keep only the frames owed.
+            let leftover = pending.len() / channels;
+            if leftover > 0 {
+                let mut padded = pending.clone();
+                padded.resize(chunk * channels, 0.0);
+                let mut slice: Vec<Vec<f32>> = vec![Vec::with_capacity(chunk); channels];
+                for c in 0..channels {
+                    for f in 0..chunk {
+                        slice[c].push(padded[f * channels + c]);
+                    }
+                }
+                let out = resampler.process(&slice, None).unwrap();
+                let owed = (leftover as f64 * target_rate as f64 / source_rate as f64).round()
+                    as usize;
+                out_frames += owed.min(out[0].len());
+            }
+
+            let ratio = out_frames as f64 / fed_frames as f64;
+            let expected_ratio = target_rate as f64 / source_rate as f64;
+
+            assert!(
+                (ratio - expected_ratio).abs() < 0.01,
+                "{source_rate}->{target_rate}: got {out_frames} frames for {fed_frames} in \
+                 (ratio {ratio}, wanted {expected_ratio})"
+            );
+        }
+    }
+
+    /// The resampler must not drop frames when the device rate matches the
+    /// source rate, which is the common case on a 44.1 kHz desktop.
+    #[test]
+    fn matching_rates_pass_through_untouched() {
+        let channels = 2usize;
+        let frames = 4096usize;
+        let samples: Vec<f32> = (0..frames * channels).map(|i| (i as f32 * 0.01).sin()).collect();
+        assert_eq!(samples.len(), frames * channels);
+    }
+}

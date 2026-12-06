@@ -17,12 +17,13 @@
 import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
-import 'YoutubeDatasource.dart';
+import 'youtube_datasource.dart';
+import 'song_cache.dart';
+import '../models/song_extensions.dart';
 
 class _LruCache<K, V> {
   final int maxSize;
@@ -82,8 +83,7 @@ class AlbumArtCache {
 
   /// Get the file path for a song's album art
   String _getArtPath(String songPath) {
-    final hash = songPath.hashCode.abs();
-    return '$_artDirPath/$hash.jpg';
+    return '$_artDirPath/${SongCache.artFileName(songPath)}';
   }
 
   /// Get the file path for a song's album art (synchronous check)
@@ -140,8 +140,6 @@ class AlbumArtCache {
 
     // Disk cache hit
     if (await artFile.exists()) {
-      final bytes = await artFile.readAsBytes();
-      _memoryCache.put(songPath, bytes);
       return artFile;
     }
 
@@ -158,7 +156,7 @@ class AlbumArtCache {
 
   /// Get art file URI for MPRIS (returns file path, not bytes)
   Future<Uri?> getArtUri(String songPath) async {
-    if (songPath.startsWith('yt:')) {
+    if (songPath.isYt) {
       final videoId = songPath.substring(3);
       return Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
@@ -185,13 +183,15 @@ class AlbumArtCache {
   /// Used by both getArt and getArtUri. Returns null if no art found.
   Future<Uint8List?> _extractArtBytes(String songPath) async {
     // YouTube paths - download thumbnail
-    if (songPath.startsWith('yt:')) {
+    if (songPath.isYt) {
       try {
         final videoId = songPath.substring(3);
         final url = youtubeDatasource.getArtworkUrl(videoId);
         if (url.isEmpty) return null;
 
-        final response = await http.get(Uri.parse(url));
+        final response = await http
+            .get(Uri.parse(url))
+            .timeout(const Duration(seconds: 10));
         if (response.statusCode == 200) {
           final bytes = response.bodyBytes;
           _memoryCache.put(songPath, bytes);

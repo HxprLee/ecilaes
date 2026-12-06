@@ -14,13 +14,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
-import '../../services/YoutubeDatasource.dart';
+import '../../services/youtube_datasource.dart';
 import '../../utils/navigation.dart';
 import '../../widgets/components/sliver_page_header.dart';
 import '../../models/song.dart';
+import '../../widgets/components/empty_sliver.dart';
+import '../../widgets/components/loading_sliver.dart';
 
 class SeeMoreScreen extends StatefulWidget {
   final String sectionKey;
@@ -90,17 +92,11 @@ class _SeeMoreScreenState extends State<SeeMoreScreen> {
             title: widget.title,
           ),
           if (_isLoading)
-            const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            )
+            const LoadingSliver()
           else if (_error != null)
-            SliverFillRemaining(
-              child: Center(child: Text(_error!)),
-            )
+            const EmptySliver(message: 'Section not found')
           else if (_items != null && _items!.isEmpty)
-            const SliverFillRemaining(
-              child: Center(child: Text('No items found.')),
-            )
+            const EmptySliver(message: 'No items found')
           else
             SliverPadding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),

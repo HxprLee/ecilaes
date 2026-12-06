@@ -19,12 +19,14 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/song.dart';
-import 'youtube_service.dart';
+import '../models/song_extensions.dart';
+import 'streaming/provider_registry.dart';
 
-/// Manages persistent disk caching of YouTube audio streams.
+/// Manages persistent disk caching of streaming audio.
 ///
-/// Cached files are stored as `<videoId>.m4a` in the
-/// `ecilaes_cache/songs/` directory.
+/// Each provider gets its own subdirectory under `ecilaes_cache/songs/<source>/`.
+/// Files are stored as `<providerId>.audio` (the actual container extension is
+/// resolved at runtime from the on-disk file).
 class AudioCacheService {
   static final AudioCacheService _instance = AudioCacheService._internal();
   factory AudioCacheService() => _instance;
@@ -32,10 +34,13 @@ class AudioCacheService {
 
   String? _cacheDirPath;
 
-  /// Video IDs currently being downloaded.
+  /// Active downloads keyed by `<source.name>:<providerId>`.
   final Map<String, Future<File?>> _activeDownloads = {};
 
-  /// Initialize the cache directory.
+  /// In-memory set of known-cached keys (`source.name:providerId`).
+  final Set<String> _cachedKeys = {};
+
+  /// Initialize the cache root directory.
   Future<void> init() async {
     if (_cacheDirPath != null) return;
     final dir = await getApplicationDocumentsDirectory();
@@ -46,134 +51,163 @@ class AudioCacheService {
     }
   }
 
-  /// Returns the cache directory path (after init).
+  /// Returns the cache root path (after init).
   Future<String> get cacheDirPath async {
     await init();
     return _cacheDirPath!;
   }
 
-  /// Returns the expected file path for a cached song.
-  String _filePath(String videoId) => '$_cacheDirPath/$videoId.m4a';
+  /// The cache subdirectory for [source] (e.g. `.../songs/youtubeMusic`).
+  Future<String> _sourceDir(SongSource source) async {
+    final root = await cacheDirPath;
+    return '$root/${source.name}';
+  }
 
-  /// Check if a song is already fully cached on disk.
-  /// Returns the file path if cached, null otherwise.
-  String? getCachedPath(String videoId) {
+  /// The expected file path for a cached stream.
+  /// Extension is `.audio` (not `.m4a`) because yt-dlp picks between `.webm`
+  /// (Opus) and `.mp4` (AAC) per video. The reader finds the actual extension
+  /// by globbing the directory.
+  Future<String> _filePath(SongSource source, String providerId) async {
+    final dir = await _sourceDir(source);
+    return '$dir/$providerId.audio';
+  }
+
+  /// Returns the expected base path for a provider download.
+  /// Call this to pass the template path to the stream service, which appends
+  /// the actual extension (`.webm`, `.mp4`, etc.) before returning.
+  Future<String> filePathFor(SongSource source, String providerId) =>
+      _filePath(source, providerId);
+
+  /// Minimum file size for a cached stream to be considered valid.
+  /// Anything smaller is treated as a poison file and re-downloaded.
+  static const int _minValidCacheBytes = 4096;
+
+  String _makeKey(SongSource source, String providerId) =>
+      '${source.name}:$providerId';
+
+  /// Check if a song is cached. Returns the file path if cached and valid,
+  /// null otherwise. Poison files (< 4 KB) are deleted and treated as missing.
+  String? getCachedPath(SongSource source, String providerId) {
     if (_cacheDirPath == null) return null;
-    final path = _filePath(videoId);
-    if (File(path).existsSync()) return path;
-    return null;
+    final path = _filePathSync(source, providerId);
+    if (path == null) return null;
+    final file = File(path);
+    if (!file.existsSync()) return null;
+    final size = file.lengthSync();
+    if (size < _minValidCacheBytes) {
+      debugPrint(
+        'AudioCache: dropping poison cache for $providerId (${size}B)',
+      );
+      try {
+        file.deleteSync();
+      } catch (_) {}
+      _cachedKeys.remove(_makeKey(source, providerId));
+      return null;
+    }
+    _cachedKeys.add(_makeKey(source, providerId));
+    return path;
   }
 
-  /// Async version of getCachedPath.
-  Future<String?> getCachedPathAsync(String videoId) async {
+  /// Synchronous file path lookup (called from hot paths like prefetch).
+  String? _filePathSync(SongSource source, String providerId) {
+    if (_cacheDirPath == null) return null;
+    return '$_cacheDirPath/${source.name}/$providerId.audio';
+  }
+
+  /// Async version.
+  Future<String?> getCachedPathAsync(SongSource source, String providerId) async {
     await init();
-    return getCachedPath(videoId);
+    return getCachedPath(source, providerId);
   }
 
-  /// Whether a download for [videoId] is currently in progress.
-  bool isCaching(String videoId) => _activeDownloads.containsKey(videoId);
+  /// Whether a download is currently in progress for the given key.
+  bool isCaching(SongSource source, String providerId) =>
+      _activeDownloads.containsKey(_makeKey(source, providerId));
 
-  /// Start caching an audio stream for [videoId].
+  /// Cache an audio stream for [source] + [providerId].
   ///
-  /// If no [streamUrl] is provided, it will be resolved via [YoutubeService].
+  /// Delegates to `providerRegistry.streamService(source)` to download the file.
+  /// Deduplicates concurrent requests for the same key.
   /// Returns the cached [File] on success, or null on failure.
-  /// Deduplicates concurrent requests for the same videoId.
-  Future<File?> cacheStream(String videoId, {String? streamUrl}) async {
+  Future<File?> cacheStream(SongSource source, String providerId) async {
     await init();
+
+    final key = _makeKey(source, providerId);
 
     // Already cached
-    final existing = getCachedPath(videoId);
+    final existing = getCachedPath(source, providerId);
     if (existing != null) return File(existing);
 
     // Already downloading
-    if (_activeDownloads.containsKey(videoId)) {
-      return _activeDownloads[videoId];
+    if (_activeDownloads.containsKey(key)) {
+      return _activeDownloads[key];
     }
 
-    final future = _downloadStream(videoId, streamUrl: streamUrl);
-    _activeDownloads[videoId] = future;
+    final future = _downloadStream(source, providerId);
+    _activeDownloads[key] = future;
 
     try {
       return await future;
     } finally {
-      _activeDownloads.remove(videoId);
+      _activeDownloads.remove(key);
     }
   }
 
-  Future<File?> _downloadStream(String videoId, {String? streamUrl}) async {
+  Future<File?> _downloadStream(SongSource source, String providerId) async {
     try {
-      // Resolve URL if not provided
-      final url = streamUrl ?? await youtubeService.getAudioStreamUrl(videoId);
-      if (url == null) {
-        debugPrint('AudioCache: Failed to resolve stream URL for $videoId');
+      debugPrint('AudioCache: Downloading $providerId via ${source.name}...');
+
+      // Ensure source subdirectory exists.
+      final sourceDir = Directory(await _sourceDir(source));
+      if (!await sourceDir.exists()) {
+        await sourceDir.create(recursive: true);
+      }
+
+      // Delegate to the registered stream service for this provider.
+      final streamService = providerRegistry.streamService(source);
+      final outputBase = await _filePath(source, providerId);
+      final file = await streamService.downloadAudioToFile(providerId, outputBase);
+
+      if (file == null) {
+        debugPrint('AudioCache: download failed for $providerId');
         return null;
       }
 
-      debugPrint('AudioCache: Downloading $videoId...');
-      final tempPath = '${_cacheDirPath!}/$videoId.temp';
-      final finalPath = _filePath(videoId);
-
-      final client = HttpClient();
-      try {
-        final request = await client.getUrl(Uri.parse(url));
-        request.headers.set('User-Agent',
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-        final response = await request.close();
-
-        if (response.statusCode != 200) {
-          debugPrint('AudioCache: HTTP ${response.statusCode} for $videoId');
-          await response.drain();
-          return null;
-        }
-
-        final file = File(tempPath);
-        final sink = file.openWrite();
-        int bytesWritten = 0;
-
-        await for (final chunk in response) {
-          sink.add(chunk);
-          bytesWritten += chunk.length;
-        }
-
-        await sink.flush();
-        await sink.close();
-
-        // Atomic rename from temp to final
-        await File(tempPath).rename(finalPath);
-        final sizeMb = (bytesWritten / (1024 * 1024)).toStringAsFixed(2);
-        debugPrint('AudioCache: ✓ Cached $videoId ($sizeMb MB)');
-        return File(finalPath);
-      } finally {
-        client.close();
-        // Clean up temp file if it still exists
-        final tempFile = File(tempPath);
-        if (await tempFile.exists()) {
-          try {
-            await tempFile.delete();
-          } catch (_) {}
-        }
+      final bytes = await file.length();
+      if (bytes < _minValidCacheBytes) {
+        debugPrint(
+          'AudioCache: wrote $bytes bytes for $providerId, treating as poison',
+        );
+        try {
+          await file.delete();
+        } catch (_) {}
+        return null;
       }
+
+      debugPrint(
+        'AudioCache: ✓ Cached $providerId (${(bytes / 1024 / 1024).toStringAsFixed(2)} MB, '
+        '${streamService.lastStreamMimeType ?? "?"})',
+      );
+      return file;
     } catch (e) {
-      debugPrint('AudioCache: Error caching $videoId: $e');
+      debugPrint('AudioCache: Error caching $providerId: $e');
       return null;
     }
   }
 
   /// Cancel all active downloads (e.g. on dispose).
-  void cancelAll() {
-    _activeDownloads.clear();
-  }
+  void cancelAll() => _activeDownloads.clear();
 
-  /// Get all downloaded video IDs
-  Future<List<String>> getDownloadedVideoIds() async {
+  /// Get all cached provider IDs for [source].
+  Future<List<String>> getDownloadedIds(SongSource source) async {
     await init();
-    final dir = Directory(_cacheDirPath!);
+    final dir = Directory(await _sourceDir(source));
     if (!await dir.exists()) return [];
 
     final List<String> ids = [];
     try {
       await for (final entity in dir.list()) {
-        if (entity is File && entity.path.endsWith('.m4a')) {
+        if (entity is File && entity.path.endsWith('.audio')) {
           final filename = entity.path.split('/').last;
           ids.add(filename.substring(0, filename.length - 4));
         }
@@ -184,21 +218,19 @@ class AudioCacheService {
     return ids;
   }
 
-  /// Pre-fetch audio streams for a batch of songs. Only processes YouTube songs
-  /// and skips songs that are already cached or in-flight. Uses [unawaited]
+  /// Pre-fetch audio streams for a batch of YTM songs. Only processes [SongSource.youtubeMusic]
+  /// songs and skips songs that are already cached or in-flight. Uses [unawaited]
   /// internally so it never blocks the caller.
-  ///
-  /// Set [limit] to control how many songs to prefetch (default 5 to avoid
-  /// wasting bandwidth on a large radio batch).
   void prefetchRadioSongs(List<Song> songs, {int limit = 5}) {
     int fetched = 0;
     for (final song in songs) {
-      if (!song.path.startsWith('yt:')) continue;
+      if (!song.isYt) continue;
       if (fetched >= limit) break;
-      final videoId = song.path.substring(3);
-      if (getCachedPath(videoId) != null) continue;
-      if (isCaching(videoId)) continue;
-      unawaited(cacheStream(videoId));
+      final videoId = song.streamingId;
+      if (videoId == null) continue;
+      if (getCachedPath(SongSource.youtubeMusic, videoId) != null) continue;
+      if (isCaching(SongSource.youtubeMusic, videoId)) continue;
+      unawaited(cacheStream(SongSource.youtubeMusic, videoId));
       fetched++;
     }
   }

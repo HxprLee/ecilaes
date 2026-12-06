@@ -14,43 +14,22 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import '../signals/audio_signal.dart';
-import '../services/song_cache.dart';
-import '../models/song.dart';
 import '../models/history_entry.dart';
+import '../models/song.dart';
+import '../signals/audio_signal.dart';
+import '../widgets/components/empty_sliver.dart';
 import '../widgets/components/sliver_page_header.dart';
+import '../widgets/components/song_grid_card.dart';
 import '../widgets/components/song_list_view.dart';
 import '../widgets/components/song_tile.dart';
-import '../widgets/components/song_grid_card.dart';
 import '../widgets/components/standard_sliver_grid.dart';
+import '../widgets/components/view_toggle_button.dart';
+import '../theme/app_theme_tokens.dart';
 
-class RecentlyPlayedScreen extends StatefulWidget {
+class RecentlyPlayedScreen extends StatelessWidget {
   const RecentlyPlayedScreen({super.key});
-
-  @override
-  State<RecentlyPlayedScreen> createState() => _RecentlyPlayedScreenState();
-}
-
-class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
-  String? _artDirPath;
-
-  @override
-  void initState() {
-    super.initState();
-    _initArtDir();
-  }
-
-  Future<void> _initArtDir() async {
-    final path = await SongCache.artDir;
-    if (mounted) {
-      setState(() {
-        _artDirPath = path;
-      });
-    }
-  }
 
   String _formatRelativeTime(DateTime dateTime) {
     final diff = DateTime.now().difference(dateTime);
@@ -72,11 +51,9 @@ class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: SignalBuilder(builder: (context) {
-        // Use audioSignal.historySongs — the same source as Home screen's
-        // "Recently played" section. History is ordered most-recent-first.
         final historyEntries = audioSignal.historySongs.value;
-        final songs = audioSignal.allSongs.value;
-        final songMap = {for (final s in songs) s.path: s};
+        final songMap = audioSignal.songMap.value;
+        final artDir = audioSignal.albumArtDir.value;
         final isGrid = audioSignal.isHistoryGridView.value;
 
         return CustomScrollView(
@@ -84,44 +61,22 @@ class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
             SliverPageHeader(
               title: 'Recently Played',
               actions: [
-                IconButton(
-                  onPressed: () =>
-                      audioSignal.isHistoryGridView.value = !isGrid,
-                  icon: FaIcon(
-                    isGrid
-                        ? FontAwesomeIcons.list
-                        : FontAwesomeIcons.borderAll,
-                    color: Theme.of(context).colorScheme.secondary,
-                    size: 18,
-                  ),
-                ),
+                ViewToggleButton(isGrid: audioSignal.isHistoryGridView),
               ],
             ),
             if (historyEntries.isEmpty)
-              SliverFillRemaining(
-                child: Center(
-                  child: Text(
-                    'No songs played yet',
-                    style: TextStyle(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.54),
-                    ),
-                  ),
-                ),
-              )
+              const EmptySliver(message: 'No songs played yet')
             else if (isGrid)
               StandardSliverGrid<HistoryEntry>(
                 items: historyEntries,
                 childAspectRatio: 0.75,
                 itemBuilder: (context, entry, index) {
-                  final song = songMap[entry.songPath] ??
-                      Song.fromPath(entry.songPath);
-
+                  final song =
+                      songMap[entry.songPath] ?? Song.fromPath(entry.songPath);
                   return SongGridCard(
                     song: song,
                     subtitle: '${entry.playCount} plays',
-                    artPath: SongTile.getArtPath(song.path, _artDirPath),
+                    artPath: SongTile.getArtPath(song.path, artDir),
                     onTap: () => audioSignal.playSong(song),
                   );
                 },
@@ -129,7 +84,9 @@ class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
             else
               SongListView(
                 songs: historyEntries
-                    .map((e) => songMap[e.songPath] ?? Song.fromPath(e.songPath))
+                    .map(
+                      (e) => songMap[e.songPath] ?? Song.fromPath(e.songPath),
+                    )
                     .toList(),
                 emptyMessage: 'No songs played yet',
                 trailingBuilder: (context, song, index) {
@@ -137,9 +94,7 @@ class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
                   return Text(
                     _formatRelativeTime(entry.lastPlayed),
                     style: TextStyle(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.38),
+                      color: context.mutedText(),
                       fontSize: 12,
                     ),
                   );
@@ -151,5 +106,3 @@ class _RecentlyPlayedScreenState extends State<RecentlyPlayedScreen> {
     );
   }
 }
-
-// Deleted _GridSongCard

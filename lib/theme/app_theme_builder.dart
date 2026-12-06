@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'app_theme_extension.dart';
 import 'app_theme_palette.dart';
 import 'app_theme_style.dart';
@@ -244,6 +244,7 @@ class AppThemeBuilder {
       headerBarBackground: p.surfaceOverlay,
       placeholderIcon: Colors.white54,
       circleIconBackground: Colors.black.withValues(alpha: 0.3),
+      placeholderBg: p.surface.withValues(alpha: 0.7),
     );
   }
 
@@ -256,6 +257,7 @@ class AppThemeBuilder {
       headerBarBackground: scheme.surface,
       placeholderIcon: scheme.onSurface.withValues(alpha: 0.3),
       circleIconBackground: scheme.surfaceContainerHighest,
+      placeholderBg: scheme.surfaceContainerHighest.withValues(alpha: 0.7),
     );
   }
 }

@@ -17,7 +17,12 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
-  gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+    gtk_widget_show(GTK_WIDGET(view));
+    GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(view));
+    gtk_widget_show(toplevel);
+    // Focus can only be granted once the toplevel is mapped, otherwise the
+    // request is dropped and the window never takes keyboard input.
+    gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
 static void my_application_activate(GApplication* application) {
@@ -63,7 +68,12 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
-  gtk_widget_grab_focus(GTK_WIDGET(view));
+  // Some plugins show the toplevel while registering (flutter_acrylic calls
+  // gtk_widget_show on the window and the view). That maps the window before
+  // Flutter has painted a frame, so the user stares at an empty GTK shell for
+  // the whole startup. Hide it again and let first_frame_cb reveal it once
+  // there is actually something to show.
+  gtk_widget_hide(GTK_WIDGET(window));
 }
 
 // Implements GApplication::local_command_line.

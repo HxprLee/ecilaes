@@ -14,46 +14,75 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:async';
 import 'dart:isolate';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:palette_generator_master/palette_generator_master.dart';
 import 'package:http/http.dart' as http;
-import 'settings_signal.dart';
-import 'search_signal.dart';
-import '../services/scrobble_service.dart';
-import '../theme/app_theme_style.dart';
-import '../utils/platform_utils.dart';
 import 'package:uuid/uuid.dart';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 
 import '../models/song.dart';
+import '../models/song_extensions.dart';
 import '../models/playlist.dart';
+import '../models/history_entry.dart';
+import '../models/library_models.dart';
 import '../services/audio_handler.dart';
 import '../services/song_cache.dart';
 import '../services/platform_service.dart';
 import '../services/album_art_service.dart';
+import '../services/fouca/fouca_metadata_service.dart';
 import '../services/playlist_service.dart';
 import '../services/palette_cache_service.dart';
 import '../services/playback_history_service.dart';
-import '../services/YoutubeDatasource.dart';
-import '../models/history_entry.dart';
+import '../services/youtube_datasource.dart';
 import '../services/metadata_service.dart';
 import '../services/album_art_cache.dart';
+import '../services/artist_art_cache.dart';
 import '../services/audio_cache_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/share_intent_service.dart';
+import '../services/scrobble_service.dart';
+import '../theme/app_theme_style.dart';
+import '../utils/platform_utils.dart';
 import '../signals/share_signal.dart';
 import '../signals/queue_signal.dart' as q;
-import '../models/library_models.dart';
-import '../services/artist_art_cache.dart';
 import '../widgets/components/app_toast.dart';
+import 'settings_signal.dart';
+import 'search_signal.dart';
+
+/// Bounded LRU cache used inside [AudioSignal] so the in-memory caches do
+/// not grow without bound across a long-running session.
+class _LruCache<K, V> {
+  final int maxSize;
+  final LinkedHashMap<K, V> _map = LinkedHashMap();
+
+  _LruCache({required this.maxSize});
+
+  V? get(K key) {
+    final value = _map.remove(key);
+    if (value != null) _map[key] = value;
+    return value;
+  }
+
+  void put(K key, V value) {
+    _map.remove(key);
+    _map[key] = value;
+    while (_map.length > maxSize) {
+      _map.remove(_map.keys.first);
+    }
+  }
+
+  void clear() => _map.clear();
+  Iterable<K> get keys => _map.keys;
+}
 
 class AudioSignal {
   static final AudioSignal _instance = AudioSignal._internal();
@@ -71,9 +100,24 @@ class AudioSignal {
   final position = signal<Duration>(Duration.zero);
   final duration = signal<Duration>(Duration.zero);
   final isBuffering = signal<bool>(false);
+
+  /// Short, user-displayable reason for the most recent playback failure.
+  /// Cleared on the next successful load. Surfaced by the morphing player
+  /// and [ToastService] when non-null so the user knows *why* a YT track
+  /// silently skipped instead of playing.
+  final lastPlaybackError = signal<String?>(null);
+
   final allSongs = listSignal<Song>([]);
   final playlists = listSignal<Playlist>([]);
   final historySongs = listSignal<HistoryEntry>([]);
+
+  /// History entries sorted by `playCount` desc. Computed so callers don't
+  /// re-sort on every unrelated rebuild.
+  late final mostPlayedHistory = computed(() {
+    final sorted = List<HistoryEntry>.from(historySongs.value)
+      ..sort((a, b) => b.playCount.compareTo(a.playCount));
+    return sorted;
+  });
   final isHistoryGridView = signal<bool>(false);
   final isArtistsGridView = signal<bool>(false);
   final isAlbumsGridView = signal<bool>(true); // Default albums to grid
@@ -91,7 +135,6 @@ class AudioSignal {
     AudioServiceRepeatMode.none,
   );
   final playerExpansion = signal<double>(0.0);
-  final headerShowBlur = signal<bool>(false);
   final headerTitleProgress = signal<double>(0.0);
   final headerArtCover = signal<String?>(null);
   final headerArtCoverIsNetwork = signal<bool>(false);
@@ -99,12 +142,25 @@ class AudioSignal {
   late final showPlayer = computed(
     () => currentSong.value != null || isDesktop,
   );
+  late final _favoritePaths = computed(() {
+    final fav = playlists.value.firstWhere(
+      (p) => p.id == 'favorites',
+      orElse: () => Playlist(
+        id: 'favorites',
+        name: 'Favorites',
+        songPaths: [],
+        createdAt: DateTime.now(),
+      ),
+    );
+    return fav.songPaths.toSet();
+  });
   final dynamicThemeSeed = signal<Color?>(null);
   final dominantColor = signal<Color?>(null);
   final mutedColor = signal<Color?>(null);
   final sleepTimerRemaining = signal<Duration?>(null);
   Timer? _sleepInternalTimer;
-  final Map<String, bool> _hasMusicCache = {};
+  final _LruCache<String, bool> _hasMusicCache = _LruCache(maxSize: 2000);
+  bool _disposed = false;
   final bottomPadding = signal<double>(0.0);
   final minimizePlayerTrigger = signal<int>(0);
   final albumArtDir = signal<String?>(null);
@@ -146,15 +202,39 @@ class AudioSignal {
     return {for (var s in allSongs.value) s.path: s};
   });
 
+  /// Set of all streaming song paths currently cached in-memory
+  /// (radio + browse results from all enabled providers).
+  /// Used by [resolveSong] for O(1) membership tests instead of linear scans.
+  late final streamingSongPaths = computed(() {
+    final set = <String>{};
+    for (final s in ytRadioSongs.value) {
+      set.add(s.path);
+    }
+    for (final src in settingsSignal.enabledStreamingProviders.value) {
+      for (final s in searchSignal.streamingBrowseResults[src]!.value) {
+        set.add(s.path);
+      }
+      for (final s in searchSignal.streamingSearchResults[src]!.value) {
+        set.add(s.path);
+      }
+    }
+    return set;
+  });
+
   /// Resolve a song path to a Song object.
   /// Checks: local library (songMap) → YouTube radio cache → YouTube browse/search results (yt: paths) → Song.fromPath fallback.
   Song resolveSong(String path) {
     return songMap.value[path] ??
-        (path.startsWith('yt:')
+        (path.isStreaming && streamingSongPaths.value.contains(path)
             ? [
                 ...ytRadioSongs.value,
                 ...searchSignal.ytBrowseResults.value,
                 ...searchSignal.youtubeSearchResults.value,
+                // Include all provider browse results
+                for (final src in settingsSignal.enabledStreamingProviders.value)
+                  ...searchSignal.streamingBrowseResults[src]!.value,
+                for (final src in settingsSignal.enabledStreamingProviders.value)
+                  ...searchSignal.streamingSearchResults[src]!.value,
               ].firstWhere(
                 (s) => s.path == path,
                 orElse: () {
@@ -196,7 +276,7 @@ class AudioSignal {
   });
 
   // Caches
-  final Map<String, Song> _explorerSongCache = {};
+  final _LruCache<String, Song> _explorerSongCache = _LruCache(maxSize: 1000);
 
   /// Cache of all songs fetched from YouTube radio/playlists — indexed by path.
   /// Used by [resolveSong] so queue items show proper title/artist/artwork.
@@ -245,7 +325,7 @@ class AudioSignal {
     final songs = allSongs.value;
 
     for (final song in songs) {
-      if (song.path.startsWith('yt:')) continue;
+      if (song.isYt) continue;
 
       final parts = song.artist.split(RegExp(r'[,&]'));
       for (final part in parts) {
@@ -256,7 +336,7 @@ class AudioSignal {
       }
     }
 
-    final pics = artistPictures.value;
+    final pics = artistPictures.peek();
     final result =
         map.entries.map((e) {
           final name = e.key;
@@ -280,7 +360,7 @@ class AudioSignal {
     final songs = allSongs.value;
 
     for (final song in songs) {
-      if (song.path.startsWith('yt:')) continue;
+      if (song.isYt) continue;
       final key = "${song.artist}__${song.album ?? 'Unknown Album'}";
       map.putIfAbsent(key, () => []).add(song);
     }
@@ -309,6 +389,10 @@ class AudioSignal {
   Future<void> init(AudioHandler handler) async {
     // Cleanup any existing state if called again
     dispose();
+    // dispose() sets _disposed = true to short-circuit delayed work on
+    // genuine disposal paths. init() must clear it back so the delayed
+    // load callbacks below can run on the next cold/hot start.
+    _disposed = false;
 
     _audioHandler = handler;
 
@@ -394,7 +478,7 @@ class AudioSignal {
                 if (isDesktop) unawaited(_updateDiscordPresence(force: true));
 
                 // Lazy metadata fix for untagged local songs
-                if (!song.path.startsWith('yt:') &&
+                if (!song.isYt &&
                     (song.artist == 'Unknown Artist' || song.album == null)) {
                   unawaited(_refreshMetadata(song));
                 }
@@ -424,7 +508,10 @@ class AudioSignal {
     if (_audioHandler is MyAudioHandler) {
       final myHandler = _audioHandler;
       _subscriptions.add(
-        myHandler.player.positionStream.listen((pos) {
+        // Use the handler's engine-agnostic stream: the backend object is
+        // replaced on an engine switch, so subscribing to the backend
+        // directly would leave this listening to a disposed one.
+        myHandler.positionStream.listen((pos) {
           position.value = pos;
 
           final sessionKey = settingsSignal.lastFmSessionKey.value;
@@ -497,9 +584,42 @@ class AudioSignal {
         audioHandler.setPlaybackPitch(p);
       }),
     );
+    // Toggling the sync flag changes how the speed and the pitch
+    // interact, so the engine has to be told about it too.
+    _effectDisposals.add(
+      effect(() {
+        settingsSignal.syncPitchWithSpeed.value;
+        audioHandler.setPlaybackSpeed(settingsSignal.playbackSpeed.value);
+      }),
+    );
+    // The crossfade length goes straight to the engine.
+    _effectDisposals.add(
+      effect(() {
+        final seconds = settingsSignal.crossfadeSeconds.value;
+        audioHandler.setCrossfade(
+          Duration(milliseconds: (seconds * 1000).round()),
+        );
+      }),
+    );
+    // The DSP settings (EQ, reverb) go straight to the engine.
+    _effectDisposals.add(
+      effect(() {
+        // Every parameter is read, so the effect re-runs when any of them
+        // changes.
+        settingsSignal.eqEnabled.value;
+        settingsSignal.eqGainsDb.value;
+        settingsSignal.eqPreampDb.value;
+        settingsSignal.reverbEnabled.value;
+        settingsSignal.reverbMix.value;
+        settingsSignal.reverbRoomSize.value;
+        settingsSignal.reverbDamping.value;
+        audioHandler.pushDspSettings();
+      }),
+    );
 
     // 1. Initial Load (Delayed to allow UI and Debugger to settle)
     Future.delayed(const Duration(seconds: 1), () async {
+      if (_disposed) return;
       final start = DateTime.now();
 
       // Batch initialization tasks
@@ -509,12 +629,13 @@ class AudioSignal {
         _loadHistory(),
       ]);
 
+      if (_disposed) return;
       final elapsed = DateTime.now().difference(start).inMilliseconds;
       debugPrint('PERF: Initial state loaded in ${elapsed}ms');
 
       // 2. Trigger background scan after 2 more seconds
       Future.delayed(const Duration(seconds: 2), () {
-        unawaited(scanMusicDirectory());
+        if (!_disposed) unawaited(scanMusicDirectory());
       });
 
       // 3. Trigger artist art fetching (deferred even further)
@@ -527,7 +648,7 @@ class AudioSignal {
     // Increased delay to avoid competing with launch frames
     await Future.delayed(const Duration(seconds: 5));
 
-    if (allSongs.value.isEmpty) return;
+    if (_disposed || allSongs.value.isEmpty) return;
 
     final uniqueArtists = artists.peek().map((a) => a.name).toSet();
     final Map<String, String> results = {};
@@ -539,6 +660,8 @@ class AudioSignal {
     });
     await Future.wait(cacheChecks);
 
+    if (_disposed) return;
+
     // Update with what we found locally first
     batch(() {
       for (final entry in results.entries) {
@@ -548,9 +671,11 @@ class AudioSignal {
 
     // 2. Fetch missing from Deezer sequentially (to be nice to API)
     for (final name in uniqueArtists) {
+      if (_disposed) return;
       if (results.containsKey(name)) continue;
 
       final newPath = await artistArtCache.fetchAndCache(name);
+      if (_disposed) return;
       if (newPath != null) {
         artistPictures[name] = newPath;
       }
@@ -598,10 +723,10 @@ class AudioSignal {
       // If we found a new artwork URL and the song didn't have art, we could fetch it too
       if (!song.hasAlbumArt && online['artworkUrl'] != null) {
         try {
-          final artResponse = await http.get(Uri.parse(online['artworkUrl']));
+          final artResponse = await http.get(Uri.parse(online['artworkUrl'])).timeout(const Duration(seconds: 10));
           if (artResponse.statusCode == 200) {
             final artDir = await SongCache.artDir;
-            final artPath = '$artDir/${song.path.hashCode.abs()}.jpg';
+            final artPath = '$artDir/${SongCache.artFileName(song.path)}';
             await File(artPath).writeAsBytes(artResponse.bodyBytes);
 
             // Mark as having art and update again
@@ -644,7 +769,13 @@ class AudioSignal {
   String? _lastDiscordSongPath;
   bool? _lastDiscordIsPlaying;
   String? _lastDiscordArtworkUrl;
-  final Map<String, String> _discordArtworkCache = {};
+  final _LruCache<String, String> _discordArtworkCache = _LruCache(maxSize: 200);
+  int _discordGeneration = 0;
+
+  /// Bumped on every song change so in-flight palette / theme work from a
+  /// prior song can detect it has been superseded and bail before applying
+  /// stale colors to the UI.
+  int _themeGeneration = 0;
 
   Future<void> _updateDiscordPresence({bool force = false}) async {
     if (!isDesktop) return;
@@ -654,6 +785,7 @@ class AudioSignal {
       return;
     }
 
+    final generation = ++_discordGeneration;
     final song = currentSong.value;
     final playing = isPlaying.value;
 
@@ -675,14 +807,14 @@ class AudioSignal {
       // Read the live player position rather than the playbackState snapshot,
       // which lags by a frame and would otherwise anchor the Discord elapsed
       // timer to a stale position after seek/pause transitions.
-      final posMs = audioHandler.player.position.inMilliseconds;
+      final posMs = audioHandler.position.inMilliseconds;
       start = DateTime.now().millisecondsSinceEpoch - posMs;
 
       // Prefer the player's live duration, then the MediaItem, then the Song.
       // The player duration is set as soon as the source is probed, which is
       // usually earlier than the MediaItem reflecting it; without it, Discord
       // renders no progress bar (it needs both start and end to draw one).
-      final playerDuration = audioHandler.player.duration;
+      final playerDuration = audioHandler.duration;
       final currentMediaItem = audioHandler.mediaItem.value;
       final durationMs =
           playerDuration?.inMilliseconds ??
@@ -692,6 +824,9 @@ class AudioSignal {
     }
 
     final artworkUrl = await _resolveArtworkUrl(song);
+
+    // A newer update superseded this one while we were awaiting.
+    if (generation != _discordGeneration) return;
 
     if (!force &&
         _lastDiscordSongPath == song.path &&
@@ -716,11 +851,11 @@ class AudioSignal {
   Future<String?> _resolveArtworkUrl(Song song) async {
     final cacheKey =
         '${song.path}|${song.title}|${song.artist}|${song.album ?? ''}';
-    final cached = _discordArtworkCache[cacheKey];
+    final cached = _discordArtworkCache.get(cacheKey);
     if (cached != null) return cached.isEmpty ? null : cached;
 
     final String? url;
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       final videoId = song.path.substring(3);
       url = YoutubeDatasource().getArtworkUrl(videoId);
     } else {
@@ -731,7 +866,7 @@ class AudioSignal {
       );
     }
 
-    _discordArtworkCache[cacheKey] = url ?? '';
+    _discordArtworkCache.put(cacheKey, url ?? '');
     return url;
   }
 
@@ -762,17 +897,17 @@ class AudioSignal {
 
     try {
       final musicPath = await getMusicPath();
-      print('SCAN_DEBUG: Music path: "$musicPath"');
+      debugPrint('SCAN_DEBUG: Music path: "$musicPath"');
 
       if (musicPath.isEmpty) {
-        print('SCAN_DEBUG: Music path is empty. Aborting.');
+        debugPrint('SCAN_DEBUG: Music path is empty. Aborting.');
         isScanning.value = false;
         return;
       }
 
       final musicDir = Directory(musicPath);
       if (!await musicDir.exists()) {
-        print('SCAN_DEBUG: Music directory does not exist: $musicPath');
+        debugPrint('SCAN_DEBUG: Music directory does not exist: $musicPath');
         isScanning.value = false;
         return;
       }
@@ -781,12 +916,12 @@ class AudioSignal {
       if (Platform.isAndroid) {
         final storageStatus = await Permission.storage.status;
         final audioStatus = await Permission.audio.status;
-        print(
+        debugPrint(
           'SCAN_DEBUG: Permissions - Storage: $storageStatus, Audio: $audioStatus',
         );
 
         if (!storageStatus.isGranted && !audioStatus.isGranted) {
-          print(
+          debugPrint(
             'Scan aborted: Neither Storage nor Audio permission is granted.',
           );
           isScanning.value = false;
@@ -800,10 +935,10 @@ class AudioSignal {
       final cachedPaths = allSongs.value.map((s) => s.path).toSet();
       final artDir = await SongCache.artDir;
       final excludedPaths = settingsSignal.excludedPaths.value
-          .map((e) => e.substring(2)) // strip 'f:' or 'd:' prefix
+          .map((e) => e.length > 2 ? e.substring(2) : e) // strip 'f:' or 'd:' prefix
           .toSet();
 
-      print(
+      debugPrint(
         'SCAN_DEBUG: Starting background scan. cachedCount=${cachedPaths.length}, artDir=$artDir, excludedCount=${excludedPaths.length}',
       );
 
@@ -826,7 +961,7 @@ class AudioSignal {
       // Listen for exit in the background
       exitSub = exitPort.listen((_) {
         if (!isolateDone) {
-          print('Isolate exited unexpectedly');
+          debugPrint('Isolate exited unexpectedly');
           isScanning.value = false;
           receivePort.close();
         }
@@ -842,7 +977,7 @@ class AudioSignal {
             stopwatch.reset();
           }
         } else if (message == 'done') {
-          print('Background scan complete.');
+          debugPrint('Background scan complete.');
           isolateDone = true;
           break;
         } else if (message is Map && message['type'] == 'progress') {
@@ -852,9 +987,9 @@ class AudioSignal {
               1.0,
             );
           }
-          print('Scan progress: ${message['count']} / ${message['total']}');
+          debugPrint('Scan progress: ${message['count']} / ${message['total']}');
         } else if (message is Map && message['type'] == 'error') {
-          print('Isolate error: ${message['message']}');
+          debugPrint('Isolate error: ${message['message']}');
         }
       }
 
@@ -868,7 +1003,7 @@ class AudioSignal {
         // Don't auto-load playlist - wait for user to play a song
       }
     } catch (e) {
-      print('Error during scan: $e');
+      debugPrint('Error during scan: $e');
     } finally {
       exitSub?.cancel();
       receivePort.close();
@@ -892,7 +1027,7 @@ class AudioSignal {
     bool changed = false;
 
     for (final song in currentSongs) {
-      if (song.path.startsWith('yt:') || File(song.path).existsSync()) {
+      if (song.isYt || File(song.path).existsSync()) {
         existingSongs.add(song);
       } else {
         changed = true;
@@ -944,7 +1079,7 @@ class AudioSignal {
 
   Future<void> disposePlayer() async {
     if (_audioHandler is MyAudioHandler) {
-      await _audioHandler.player.dispose();
+      await _audioHandler.dispose();
     }
   }
 
@@ -957,12 +1092,12 @@ class AudioSignal {
     }
 
     // Auto-stop radio when a non-YouTube song starts playing.
-    if (!song.path.startsWith('yt:') && isRadioMode.value) {
+    if (!song.isYt && isRadioMode.value) {
       stopRadio();
     }
 
     // Auto-start radio when a YouTube song is played (if not already in radio mode)
-    if (song.path.startsWith('yt:') && !isRadioMode.value) {
+    if (song.isYt && !isRadioMode.value) {
       await startRadio(song);
     }
 
@@ -986,16 +1121,13 @@ class AudioSignal {
     final songs = paths.map(resolveSong).toList();
 
     if (fromListSupplied) {
-      // An explicit list was supplied. If shuffle is on, shuffle that list
-      // and put the tapped song at shuffle-position 0; otherwise play
-      // the list sequentially from the tapped song.
+      // An explicit list was supplied. If shuffle is on, let queueSignal
+      // own the shuffle permutation entirely (shuffleFrom places the
+      // tapped song at shuffle-position 0); otherwise play the list
+      // sequentially from the tapped song.
       if (q.queueSignal.isShuffleEnabled.value) {
         q.queueSignal.shuffleFrom(paths, playPath: song.path);
-        final shuffledSongs = paths.map(resolveSong).toList()..shuffle();
-        // Re-order so the tapped song is first.
-        shuffledSongs.remove(song);
-        shuffledSongs.insert(0, song);
-        await handler.setPlaylist(shuffledSongs);
+        await handler.setPlaylist(songs);
         await handler.playSong(song);
       } else {
         q.queueSignal.setPlaylist(paths, playPath: song.path);
@@ -1026,20 +1158,16 @@ class AudioSignal {
 
     // Stop any active radio when playing local / non-yt sources via this
     // entry point.
-    if (!playPath.startsWith('yt:') && isRadioMode.value) {
+    if (!playPath.isStreaming && isRadioMode.value) {
       stopRadio();
     }
-    if (playPath.startsWith('yt:') && !isRadioMode.value) {
+    if (playPath.isStreaming && !isRadioMode.value) {
       await startRadio(resolveSong(playPath));
     }
 
     q.queueSignal.shuffleFrom(paths, playPath: playPath);
     // Build the actual play order for the handler.
-    final shuffled = List<String>.from(paths)..shuffle();
-    shuffled.remove(playPath);
-    shuffled.insert(0, playPath);
-    final resolvedSongs = shuffled.map(resolveSong).toList();
-    await handler.setPlaylist(resolvedSongs);
+    await handler.setPlaylist(songs);
     await handler.playSong(resolveSong(playPath));
     _updateDynamicTheme(resolveSong(playPath));
     if (isDesktop) unawaited(_updateDiscordPresence(force: true));
@@ -1060,7 +1188,7 @@ class AudioSignal {
     final cachedPath = artCache.getArtPathSync(song.path);
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
-    } else if (song.path.startsWith('yt:')) {
+    } else if (song.isYt) {
       final videoId = song.path.substring(3);
       initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
@@ -1090,7 +1218,7 @@ class AudioSignal {
     final cachedPath = albumArtCache.getArtPathSync(song.path);
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
-    } else if (song.path.startsWith('yt:')) {
+    } else if (song.isYt) {
       final videoId = song.path.substring(3);
       initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
@@ -1138,7 +1266,7 @@ class AudioSignal {
   /// Start radio mode for the given song, fetching a batch of similar songs
   /// from YouTube Music's radio endpoint and seeding the prefetch buffer.
   Future<void> startRadio(Song seedSong) async {
-    if (!seedSong.path.startsWith('yt:')) return;
+    if (!seedSong.path.isStreaming) return;
     final videoId = seedSong.path.substring(3);
 
     isRadioMode.value = true;
@@ -1166,7 +1294,7 @@ class AudioSignal {
       final cachedPath = albumArtCache.getArtPathSync(song.path);
       if (cachedPath != null) {
         artUri = Uri.file(cachedPath);
-      } else if (song.path.startsWith('yt:')) {
+      } else if (song.isYt) {
         artUri = Uri.parse(
           youtubeDatasource.getArtworkUrl(song.path.substring(3)),
         );
@@ -1230,7 +1358,7 @@ class AudioSignal {
   /// cached source. This prevents stale YouTube entries from blocking playback.
   void _clearOrphanedYtEntries() {
     bool isResolvable(String path) {
-      if (!path.startsWith('yt:')) return true;
+      if (!path.isStreaming) return true;
       if (songMap.value.containsKey(path)) return true;
       if (ytRadioSongs.value.any((s) => s.path == path)) return true;
       if (searchSignal.youtubeSearchResults.value.any((s) => s.path == path)) {
@@ -1242,18 +1370,20 @@ class AudioSignal {
 
     final order = List<String>.from(q.queueSignal.playbackOrder.value);
     final orphans = order
-        .where((p) => p.startsWith('yt:') && !isResolvable(p))
+        .where((p) => p.isStreaming && !isResolvable(p))
         .toList();
     if (orphans.isEmpty) return;
 
     final cleaned = order.where((p) => !orphans.contains(p)).toList();
     final cleanedHist = q.queueSignal.history.value
-        .where((p) => !p.startsWith('yt:') || isResolvable(p))
+        .where((p) => !p.isStreaming || isResolvable(p))
         .toList();
 
-    // Update signal state directly then persist.
-    q.queueSignal.playbackOrder.value = cleaned;
-    q.queueSignal.history.value = cleanedHist;
+    // Persist through the service. The stream listener in queue_signal
+    // already mirrors the model back into the signals via _syncFromModel,
+    // so we don't (and must not) mutate the signals directly here —
+    // doing both would fire _syncFromModel twice and discard the
+    // deduplication that listener applies.
     q.queueSignal.service.replace(
       q.queueSignal.service.model.copyWith(
         playbackOrder: cleaned,
@@ -1278,16 +1408,17 @@ class AudioSignal {
       bitrate: json['bitrate'] as int?,
       size: json['size'] as int?,
       modifiedAt: null,
-      gainDb: 0.0,
-      trackPeak: 1.0,
-      albumGainDb: 0.0,
-      albumPeak: 1.0,
+      gainDb: (json['gainDb'] as num?)?.toDouble() ?? 0.0,
+      trackPeak: (json['trackPeak'] as num?)?.toDouble() ?? 1.0,
+      albumGainDb: (json['albumGainDb'] as num?)?.toDouble() ?? 0.0,
+      albumPeak: (json['albumPeak'] as num?)?.toDouble() ?? 1.0,
       thumbnailUrl: json['thumbnailUrl'] as String?,
     );
   }
 
   void cacheRadioSongs(List<Song> songs) {
     for (final song in songs) {
+      if (song.path.isEmpty) continue;
       if (!ytRadioSongs.value.any((s) => s.path == song.path)) {
         ytRadioSongs.add(song);
         // Persist so YouTube queue entries survive restarts.
@@ -1310,11 +1441,17 @@ class AudioSignal {
       'hasAlbumArt': song.hasAlbumArt,
       'bitrate': song.bitrate,
       'size': song.size,
+      'gainDb': song.gainDb,
+      'trackPeak': song.trackPeak,
+      'albumGainDb': song.albumGainDb,
+      'albumPeak': song.albumPeak,
     };
   }
 
   Future<void> _updateDynamicTheme(Song song) async {
     if (settingsSignal.themeStyle.value == AppThemeStyle.signature) return;
+
+    final generation = ++_themeGeneration;
 
     if (!song.hasAlbumArt) {
       dynamicThemeSeed.value = null;
@@ -1323,6 +1460,7 @@ class AudioSignal {
 
     try {
       final cachedPalette = await PaletteCacheService.getPalette(song.path);
+      if (generation != _themeGeneration) return; // superseded while we waited
       if (cachedPalette != null) {
         batch(() {
           dominantColor.value = cachedPalette['dominant'];
@@ -1334,13 +1472,14 @@ class AudioSignal {
 
       ImageProvider? imageProvider;
 
-      if (song.path.startsWith('yt:')) {
+      if (song.isYt) {
         // Use YouTube Music thumbnail for palette generation (square, hi-res)
         final videoId = song.path.substring(3);
         imageProvider = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
       } else {
         // Use AlbumArtCache to get the file (handles extraction if needed)
         final file = await AlbumArtCache().getArt(song.path);
+        if (generation != _themeGeneration) return;
         if (file != null && await file.exists() && await file.length() > 0) {
           imageProvider = FileImage(file);
         }
@@ -1365,6 +1504,8 @@ class AudioSignal {
         maximumColorCount: 16,
       );
 
+      if (generation != _themeGeneration) return; // superseded; drop result
+
       final color = _selectBestSeedColor(palette);
 
       await PaletteCacheService.savePalette(
@@ -1373,6 +1514,8 @@ class AudioSignal {
         palette.mutedColor?.color ?? palette.darkMutedColor?.color,
         color,
       );
+
+      if (generation != _themeGeneration) return; // superseded; drop result
 
       batch(() {
         dominantColor.value = palette.dominantColor?.color;
@@ -1416,28 +1559,36 @@ class AudioSignal {
   /// Best-effort: if metadata lookup fails, falls back to a placeholder
   /// `yt:<id>` Song and still attempts playback. Clears [shareSignal.incomingUrl]
   /// on completion so hot-reload / configuration changes don't re-trigger.
+  bool _handlingShare = false;
+
   Future<void> _handleIncomingShare(String url) async {
-    ToastService.show('Opening shared link…');
-
-    final videoId = ShareIntentService.extractVideoId(url);
-    if (videoId == null || videoId.isEmpty) {
-      debugPrint('Share: could not extract videoId from $url');
-      shareSignal.incomingUrl.value = null;
-      return;
-    }
-
-    Song song;
+    if (_handlingShare) return;
+    _handlingShare = true;
     try {
-      song = await youtubeDatasource.getSongByVideoId(videoId);
-    } catch (e) {
-      debugPrint('Share: getSongByVideoId failed: $e');
-      song = Song.fromPath('yt:$videoId');
+      ToastService.show('Opening shared link…');
+
+      final videoId = ShareIntentService.extractVideoId(url);
+      if (videoId == null || videoId.isEmpty) {
+        debugPrint('Share: could not extract videoId from $url');
+        shareSignal.incomingUrl.value = null;
+        return;
+      }
+
+      Song song;
+      try {
+        song = await youtubeDatasource.getSongByVideoId(videoId);
+      } catch (e) {
+        debugPrint('Share: getSongByVideoId failed: $e');
+        song = Song.fromPath('yt:$videoId');
+      }
+
+      shareSignal.incomingUrl.value = null;
+
+      if (song.path.isEmpty) return;
+      await playSong(song);
+    } finally {
+      _handlingShare = false;
     }
-
-    shareSignal.incomingUrl.value = null;
-
-    if (song.path.isEmpty) return;
-    await playSong(song);
   }
 
   /// Picks the best accent color from a palette using population-weighted scoring.
@@ -1635,16 +1786,7 @@ class AudioSignal {
   }
 
   bool isFavorite(String songPath) {
-    final favorites = playlists.value.firstWhere(
-      (p) => p.id == 'favorites',
-      orElse: () => Playlist(
-        id: 'favorites',
-        name: 'Favorites',
-        songPaths: [],
-        createdAt: DateTime.now(),
-      ),
-    );
-    return favorites.songPaths.contains(songPath);
+    return _favoritePaths.value.contains(songPath);
   }
 
   void setCurrentPlaylist(Playlist? playlist) {
@@ -1678,7 +1820,7 @@ class AudioSignal {
         currentPlaylist.value = playlists[index];
       }
     } catch (e) {
-      print('Error setting playlist cover: $e');
+      debugPrint('Error setting playlist cover: $e');
     }
   }
 
@@ -1766,24 +1908,25 @@ class AudioSignal {
   // Removed _isSupportedAudio from class
 
   Future<bool> _hasMusic(Directory dir) async {
-    if (_hasMusicCache.containsKey(dir.path)) {
-      return _hasMusicCache[dir.path]!;
+    final cached = _hasMusicCache.get(dir.path);
+    if (cached != null) {
+      return cached;
     }
     try {
       await for (final entity in dir.list(recursive: true)) {
         if (entity is File && _isSupportedAudio(entity.path)) {
-          _hasMusicCache[dir.path] = true;
+          _hasMusicCache.put(dir.path, true);
           return true;
         }
       }
     } catch (_) {}
-    _hasMusicCache[dir.path] = false;
+    _hasMusicCache.put(dir.path, false);
     return false;
   }
 
   Future<void> addFolderToPlaylist(String playlistId, String folderPath) async {
     final dir = Directory(folderPath);
-    _hasMusicCache[dir.path] = true;
+    _hasMusicCache.put(dir.path, true);
     if (await dir.exists()) {
       final List<String> songsToAdd = [];
       try {
@@ -1812,14 +1955,14 @@ class AudioSignal {
   }
 
   Future<Song> getExplorerSong(File file) async {
-    // 1. Check library
-    try {
-      return allSongs.value.firstWhere((s) => s.path == file.path);
-    } catch (_) {}
+    // 1. Fast O(1) check in local library map
+    final cachedInLibrary = songMap.value[file.path];
+    if (cachedInLibrary != null) return cachedInLibrary;
 
     // 2. Check explorer cache
-    if (_explorerSongCache.containsKey(file.path)) {
-      return _explorerSongCache[file.path]!;
+    final cachedExplorer = _explorerSongCache.get(file.path);
+    if (cachedExplorer != null) {
+      return cachedExplorer;
     }
 
     // 3. Extract metadata
@@ -1837,34 +1980,46 @@ class AudioSignal {
         duration: metadata['duration'],
         modifiedAt: await file.lastModified(),
       );
-      _explorerSongCache[file.path] = song;
+      _explorerSongCache.put(file.path, song);
       return song;
     } catch (_) {
       return Song.fromPath(file.path);
     }
   }
 
+  DateTime? _sleepEndTime;
+
   void setSleepTimer(Duration? duration) {
     _sleepInternalTimer?.cancel();
     _sleepInternalTimer = null;
+    _sleepEndTime = null;
     sleepTimerRemaining.value = duration;
 
     if (duration != null && duration.inSeconds > 0) {
+      _sleepEndTime = DateTime.now().add(duration);
       _sleepInternalTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        final current = sleepTimerRemaining.value;
-        if (current == null || current.inSeconds <= 0) {
+        if (_disposed) {
+          timer.cancel();
+          return;
+        }
+        final remaining = _sleepEndTime?.difference(DateTime.now());
+        if (remaining == null || remaining.inSeconds <= 0) {
           timer.cancel();
           _sleepInternalTimer = null;
+          _sleepEndTime = null;
           sleepTimerRemaining.value = null;
           pause(); // Pause playback instead of stopping
         } else {
-          sleepTimerRemaining.value = current - const Duration(seconds: 1);
+          sleepTimerRemaining.value = remaining;
         }
       });
     }
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+
     _sleepInternalTimer?.cancel();
     _sleepInternalTimer = null;
 
@@ -1941,7 +2096,7 @@ class AudioSignal {
       // 3. Update cached album art if image changed
       if (imageBytes != null) {
         final artDir = await SongCache.artDir;
-        final artFile = File('$artDir/${path.hashCode.abs()}.jpg');
+        final artFile = File('$artDir/${SongCache.artFileName(path)}');
         await artFile.writeAsBytes(imageBytes);
         await evictImageProvider(FileImage(artFile));
       }
@@ -2049,13 +2204,13 @@ Future<void> _indexingIsolateEntry(Map<String, dynamic> params) async {
   final String artDir = params['artDir'];
 
   try {
-    print('ISOLATE_DEBUG: Indexing initialized');
+    debugPrint('ISOLATE_DEBUG: Indexing initialized');
 
     final dir = Directory(musicPath);
-    print('ISOLATE_DEBUG: Scanning directory: $musicPath');
+    debugPrint('ISOLATE_DEBUG: Scanning directory: $musicPath');
 
     if (!dir.existsSync()) {
-      print('ISOLATE_DEBUG: Directory does not exist. Done.');
+      debugPrint('ISOLATE_DEBUG: Directory does not exist. Done.');
       sendPort.send('done');
       return;
     }
@@ -2064,7 +2219,7 @@ Future<void> _indexingIsolateEntry(Map<String, dynamic> params) async {
     final List<String> filesToProcess = [];
     int foundCount = 0;
 
-    print('ISOLATE_DEBUG: Starting discovery...');
+    debugPrint('ISOLATE_DEBUG: Starting discovery...');
     try {
       await for (final entity
           in dir.list(recursive: true, followLinks: false).handleError((e) {
@@ -2089,22 +2244,22 @@ Future<void> _indexingIsolateEntry(Map<String, dynamic> params) async {
 
             // Periodic progress update during discovery
             if (foundCount % 50 == 0) {
-              print('ISOLATE_DEBUG: Discovered $foundCount files...');
+              debugPrint('ISOLATE_DEBUG: Discovered $foundCount files...');
               sendPort.send({'type': 'progress', 'count': foundCount});
             }
           }
         }
       }
     } catch (e) {
-      print('ISOLATE_DEBUG: Fatal error during discovery: $e');
+      debugPrint('ISOLATE_DEBUG: Fatal error during discovery: $e');
     }
 
-    print(
+    debugPrint(
       'ISOLATE_DEBUG: Discovery complete. Found $foundCount new files to process.',
     );
 
     if (filesToProcess.isEmpty) {
-      print('ISOLATE_DEBUG: No new files to process. Done.');
+      debugPrint('ISOLATE_DEBUG: No new files to process. Done.');
       sendPort.send('done');
       return;
     }
@@ -2384,7 +2539,7 @@ Future<void> _indexingIsolateEntry(Map<String, dynamic> params) async {
         bool hasArt = false;
         if (metadata.pictures.isNotEmpty) {
           try {
-            final artPath = '$artDir/${path.hashCode.abs()}.jpg';
+            final artPath = '$artDir/${SongCache.artFileName(path)}';
             final artFile = File(artPath);
             if (!await artFile.exists()) {
               Picture selectedPic;
@@ -2437,7 +2592,7 @@ Future<void> _indexingIsolateEntry(Map<String, dynamic> params) async {
           final sidecar = _findSidecarArt(path);
           if (sidecar != null) {
             try {
-              final artPath = '$artDir/${path.hashCode.abs()}.jpg';
+              final artPath = '$artDir/${SongCache.artFileName(path)}';
               await sidecar.copy(artPath);
               hasArt = true;
             } catch (_) {}
@@ -2498,12 +2653,32 @@ Future<Map<String, dynamic>> _extractMetadata(
   String path,
   String? artDir,
 ) async {
+  // fouca (lofty) handles every container the app supports with one code
+  // path, so it goes first. The Dart package stays as the fallback for files
+  // lofty cannot open.
+  final foucaMeta = await FoucaMetadataService.instance.read(path);
+  if (foucaMeta != null && !foucaMeta.isEmpty) {
+    if (artDir != null) {
+      await FoucaMetadataService.instance.saveCover(
+        path,
+        '$artDir/${SongCache.artFileName(path)}',
+      );
+    }
+
+    return {
+      'title': foucaMeta.title,
+      'artist': foucaMeta.artist,
+      'album': foucaMeta.album,
+      'duration': foucaMeta.duration,
+    };
+  }
+
   try {
     final metadata = readMetadata(File(path), getImage: true);
 
     if (metadata.pictures.isNotEmpty && artDir != null) {
       try {
-        final artPath = '$artDir/${path.hashCode.abs()}.jpg';
+        final artPath = '$artDir/${SongCache.artFileName(path)}';
         final artFile = File(artPath);
         if (!await artFile.exists()) {
           Picture selectedPic;

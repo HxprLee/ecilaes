@@ -14,6 +14,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+/// The origin of a song — local filesystem, YouTube Music, SoundCloud, etc.
+enum SongSource {
+  /// Local file on the device's music directories.
+  local,
+  /// YouTube Music stream (`yt:<videoId>`).
+  youtubeMusic,
+  /// SoundCloud stream (`sc:<trackId>`).
+  soundcloud,
+}
+
 class Song {
   final String path;
   final String title;
@@ -29,7 +39,8 @@ class Song {
   final double trackPeak; // ReplayGain track peak
   final double albumGainDb; // ReplayGain album gain in dB
   final double albumPeak; // ReplayGain album peak
-  /// Cached YouTube Music artwork URL — set when the song is fetched from YTM API.
+  /// Cached streaming-provider artwork URL — set when the song is fetched from
+  /// a streaming API (YouTube Music, SoundCloud, etc.).
   final String? thumbnailUrl;
 
   Song({
@@ -50,6 +61,24 @@ class Song {
     this.thumbnailUrl,
   });
 
+  /// Returns the streaming source for this song, derived from the path scheme.
+  /// Returns null for local files (use [source] extension method instead).
+  SongSource? get streamingSource {
+    if (path.startsWith('yt:')) return SongSource.youtubeMusic;
+    if (path.startsWith('sc:')) return SongSource.soundcloud;
+    return null;
+  }
+
+  /// Whether this song is streamed from a provider (not a local file).
+  bool get isStreaming => streamingSource != null;
+
+  /// For streaming songs, the raw provider-specific ID (videoId / trackId).
+  /// Null for local files.
+  String? get streamingId {
+    final idx = path.indexOf(':');
+    return idx != -1 ? path.substring(idx + 1) : null;
+  }
+
   // Extract title from filename
   factory Song.fromPath(String path) {
     final fileName = path.split('/').last;
@@ -58,7 +87,16 @@ class Song {
         ? fileName.substring(0, lastDotIndex)
         : fileName;
 
-    return Song(path: path, title: titleWithoutExt, artist: 'Unknown Artist', modifiedAt: DateTime.now(), gainDb: 0.0, trackPeak: 1.0, albumGainDb: 0.0, albumPeak: 1.0);
+    return Song(
+      path: path,
+      title: titleWithoutExt,
+      artist: 'Unknown Artist',
+      modifiedAt: DateTime.now(),
+      gainDb: 0.0,
+      trackPeak: 1.0,
+      albumGainDb: 0.0,
+      albumPeak: 1.0,
+    );
   }
 
   Song copyWith({
@@ -112,6 +150,7 @@ class Song {
       'trackPeak': trackPeak,
       'albumGainDb': albumGainDb,
       'albumPeak': albumPeak,
+      // thumbnailUrl intentionally omitted — set at runtime from the datasource
     };
   }
 

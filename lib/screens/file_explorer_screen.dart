@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../signals/audio_signal.dart';
@@ -274,6 +274,7 @@ class _FolderTile extends StatelessWidget {
             overlaySignal.pop(ActiveOverlay.folderMenu);
             // We need to show another menu to pick the playlist
             Future.delayed(const Duration(milliseconds: 100), () {
+              if (!context.mounted) return;
               PlaylistPickerDialog.show(context, folderPath: directory.path);
             });
           },
@@ -434,6 +435,7 @@ class _FileTileState extends State<_FileTile> {
           ),
           onTap: () {
             Future.delayed(const Duration(milliseconds: 100), () {
+              if (!context.mounted) return;
               PlaylistPickerDialog.show(context, song: _song);
             });
           },

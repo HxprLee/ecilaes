@@ -15,9 +15,10 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import '../../models/song.dart';
+import '../../models/song_extensions.dart';
 import '../../signals/overlay_signal.dart';
 import '../components/app_dialog.dart';
 import 'edit_metadata_dialog.dart';
@@ -48,7 +49,7 @@ void showSongInfoDialog(BuildContext context, Song song) {
               ),
               title: 'Song info',
               maxWidth: 440,
-              trailing: song.path.startsWith('yt:')
+              trailing: song.isYt
                   ? null
                   : IconButton(
                       icon: Icon(
@@ -112,7 +113,7 @@ class _SongInfoContent extends StatelessWidget {
     info['Artist'] = song.artist;
     if (song.album != null) info['Album'] = song.album!;
 
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       info['Source'] = 'YouTube';
       info['Video ID'] = song.path.substring(3);
     } else {
@@ -148,8 +149,9 @@ class _SongInfoContent extends StatelessWidget {
             final secs = (d.inSeconds % 60).toString().padLeft(2, '0');
             info['Duration'] = '$mins:$secs';
           }
-          if (metadata.bitrate != null)
+          if (metadata.bitrate != null) {
             info['Bitrate'] = '${(metadata.bitrate! / 1000).round()} kbps';
+          }
         } catch (e) {
           info['Error'] = 'Could not read detailed metadata';
         }

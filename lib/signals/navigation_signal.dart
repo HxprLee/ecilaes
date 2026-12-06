@@ -23,6 +23,15 @@ class NavigationSignal {
   final Signal<int> _backCount = signal(0);
   final Signal<int> _forwardCount = signal(0);
 
+  /// Captured GoRouter reference, set once at startup so back/forward
+  /// navigation doesn't need a live BuildContext.
+  GoRouter? _router;
+
+  /// Capture the GoRouter instance once at app startup.
+  void setRouter(GoRouter router) {
+    _router = router;
+  }
+
   /// True when there is a real "previous" entry to navigate to. The seeded
   /// home root `/` counts as position 0, not as a navigable target — the
   /// back button only lights up once the user has moved past home.
@@ -103,7 +112,7 @@ class NavigationSignal {
     if (_backStack.isEmpty) return false;
     if (_backStack.length == 1) return false;
 
-    final goRouter = GoRouter.of(context);
+    final goRouter = _router ?? GoRouter.of(context);
 
     final popped = _backStack.removeLast();
     _backCount.value = _backStack.length;
@@ -116,7 +125,7 @@ class NavigationSignal {
   /// Step forward. Returns `true` if a navigation actually happened.
   bool goForward(BuildContext context) {
     if (_forwardStack.isEmpty) return false;
-    final router = GoRouter.of(context);
+    final router = _router ?? GoRouter.of(context);
     final target = _forwardStack.removeLast();
     _forwardCount.value = _forwardStack.length;
     _backStack.add(target);

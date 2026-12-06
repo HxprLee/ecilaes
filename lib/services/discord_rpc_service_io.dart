@@ -19,6 +19,7 @@ import 'package:flutter/foundation.dart';
 import 'package:dart_discord_presence/dart_discord_presence.dart';
 import '../models/song.dart';
 import '../signals/settings_signal.dart';
+import 'streaming/provider_registry.dart';
 
 /// Snapshot of the desired Discord Rich Presence.
 ///
@@ -431,11 +432,17 @@ class DiscordRpcService {
     final projectEnabled = settingsSignal.enableDiscordProjectLink.value;
 
     if (listenEnabled) {
-      final url = song.path.startsWith('yt:')
-          ? 'https://www.youtube.com/watch?v=${song.path.substring(3)}'
-          : null;
-      if (url != null) {
-        enabledButtons.add(DiscordButton(label: 'Listen on YouTube', url: url));
+      if (song.isStreaming && song.streamingSource != null) {
+        try {
+          final ds = providerRegistry.datasource(song.streamingSource!);
+          final url = ds.getSongShareUrl(song);
+          if (url.isNotEmpty) {
+            enabledButtons.add(DiscordButton(
+              label: 'Listen on ${ds.displayName}',
+              url: url,
+            ));
+          }
+        } catch (_) {}
       }
     }
 

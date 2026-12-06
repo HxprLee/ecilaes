@@ -47,7 +47,9 @@ dependencies:
   file_selector: ^1.1.0
   palette_generator_master: ^1.0.1
   youtube_explode_dart: ^3.1.0
-  ytmusicapi_dart: ^2.3.0
+  ytmusicapi_dart: ^2.4.1
+  # Pinned to 0.9.0 in `dependency_overrides` — 0.9.4 pins AGP 8.7.0 on its
+  # own buildscript classpath, which collides with the project's AGP 9.2.1.
   flutter_curl: ^0.9.0
   scroll_to_index: ^3.0.1
   romanize: ^0.0.3
@@ -70,13 +72,18 @@ dev_dependencies:
 
 # `jni` 1.0.0 (pulled in transitively by `path_provider_android` 2.3.1) casts the
 # JNI env via `(void**)` on non-Android builds, which GCC 14+ rejects as
-# `-Wincompatible-pointer-types`. The fix landed in `jni` 1.0.3; pin to that
-# (and the matching `jni_flutter`) so the Linux build succeeds. Once
-# `path_provider_android` bumps its `jni` constraint to `^1.0.3`, this block
-# can be removed.
+# `-Wincompatible-pointer-types`. The fix landed in `jni` 1.0.3.
+#
+# `shared_preferences_android` 2.5.5 requires `jni ^1.1.1`, so the pin has to
+# be at 1.1.0 (which carries the same GCC 14 fix) rather than 1.0.3.
 dependency_overrides:
-  jni: 1.0.3
-  jni_flutter: 1.0.2
+  jni: 1.1.0
+  jni_flutter: 1.0.4+1
+  # `flutter_curl` 0.9.4 pins AGP 8.7.0 on its own buildscript classpath, which
+  # collides with the project's AGP 9.2.1 and fails the build with
+  # "Unsupported class file major version 71". Stay on 0.9.0 until upstream
+  # drops the hard AGP pin.
+  flutter_curl: 0.9.0
   # Vendored so the mpv demuxer cache directory can be configured. Upstream
   # exposes no hook for it, and without one mpv logs
   # `lavf: Failed to create file cache.` on every file load.
@@ -104,3 +111,7 @@ flutter:
           weight: 700
   assets:
     - assets/app_icon.svg
+    # Bundled so the desktop system tray has a real icon. nativeapi's
+    # `Image.fromAsset` was dropped in 0.6.3, so the tray resolves this
+    # file's path next to the executable instead.
+    - assets/icons/ic_launcher.png

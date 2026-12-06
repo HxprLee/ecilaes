@@ -1,0 +1,9 @@
+# flutter_rust_bridge codegen config for fouca.
+# Run: flutter_rust_bridge_codegen generate
+rust_input: crate::api
+rust_root: rust/fouca
+rust_output: rust/fouca/src/generated_io.rs
+dart_output: lib/services/fouca/frb_generated
+c_output: rust/fouca/frb.h
+dart_entrypoint_class_name: FoucaCore
+dart_format_line_length: 100

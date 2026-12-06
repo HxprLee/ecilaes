@@ -85,19 +85,25 @@ String pageTitleFor(String route) {
   if (route == AppRoutes.settingsPlayback) return 'Playback';
   if (route == AppRoutes.settingsLibrary) return 'Library';
   if (route == AppRoutes.settingsAbout) return 'About';
-  if (route == AppRoutes.settingsCustomizationPlayerLayout)
+  if (route == AppRoutes.settingsCustomizationPlayerLayout) {
     return 'Player Bar Layout';
-  if (route == AppRoutes.settingsCustomizationLyricsLayout)
+  }
+  if (route == AppRoutes.settingsCustomizationLyricsLayout) {
     return 'Lyrics Layout';
-  if (route == AppRoutes.settingsCustomizationActionsLayout)
+  }
+  if (route == AppRoutes.settingsCustomizationActionsLayout) {
     return 'Actions Sheet Layout';
-  if (route == AppRoutes.settingsCustomizationSidebarLayout)
+  }
+  if (route == AppRoutes.settingsCustomizationSidebarLayout) {
     return 'Sidebar Items';
-  if (route == AppRoutes.settingsIntegrationsDiscordPresence)
+  }
+  if (route == AppRoutes.settingsIntegrationsDiscordPresence) {
     return 'Discord Rich Presence';
+  }
   if (route == AppRoutes.settingsLibraryManageCache) return 'Cache Management';
-  if (route == AppRoutes.settingsIntegrationsYoutubeLogin)
+  if (route == AppRoutes.settingsIntegrationsYoutubeLogin) {
     return 'YouTube Music Login';
+  }
   if (route.startsWith('/explorer/')) return 'Folders';
   if (route.startsWith('/playlist/')) {
     final id = route.split('/').last;

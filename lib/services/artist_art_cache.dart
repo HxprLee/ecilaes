@@ -16,6 +16,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'song_cache.dart';
 
@@ -81,7 +82,7 @@ class ArtistArtCache {
         }
       }
     } catch (e) {
-      print('Error fetching artist art for $artistName: $e');
+      debugPrint('Error fetching artist art for $artistName: $e');
     }
     return null;
   }

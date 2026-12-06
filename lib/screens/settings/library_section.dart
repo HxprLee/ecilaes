@@ -15,14 +15,13 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/settings_signal.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
 import '../../router/routes.dart';
-import '../../services/YoutubeDatasource.dart';
 import '../../theme/app_theme_tokens.dart';
 import '../../utils/navigation.dart';
 import '../../widgets/components/app_dialog.dart';
@@ -165,9 +164,6 @@ class LibrarySection extends StatelessWidget {
                             title: 'Manage Caches',
                             subtitle: 'Clear cached metadata, art, and lyrics',
                             onTap: () {
-                              debugPrint(
-                                'MANAGE_CACHES: pushing /settings/library/manage_cache',
-                              );
                               navigatePush(
                                 context,
                                 AppRoutes.settingsLibraryManageCache,
@@ -501,101 +497,6 @@ class LibrarySection extends StatelessWidget {
     const suffixes = ['B', 'KB', 'MB', 'GB', 'TB'];
     var i = (math.log(bytes) / math.log(1024)).floor();
     return '${(bytes / math.pow(1024, i)).toStringAsFixed(1)} ${suffixes[i]}';
-  }
-}
-
-class _YtAuthDialog extends StatefulWidget {
-  const _YtAuthDialog();
-
-  @override
-  State<_YtAuthDialog> createState() => _YtAuthDialogState();
-}
-
-class _YtAuthDialogState extends State<_YtAuthDialog> {
-  final _cookieController = TextEditingController();
-  String? _error;
-
-  @override
-  void dispose() {
-    _cookieController.dispose();
-    super.dispose();
-  }
-
-  void _submit() async {
-    final cookie = _cookieController.text.trim();
-    if (cookie.isEmpty) return;
-
-    if (cookie.contains('…') || cookie.contains('...')) {
-      setState(() {
-        _error =
-            'Cookie is truncated. Please copy the entire string, not just the visible part.';
-      });
-      return;
-    }
-
-    // Strip out any non-ascii characters that might crash the HTTP client
-    final sanitizedCookie = cookie.replaceAll(RegExp(r'[^\x20-\x7E]'), '');
-
-    // Fetch account name in the background so we can store it
-    String? username;
-    try {
-      // Temporarily set the cookie so getAccountName can use it
-      await settingsSignal.updateYtAuthCookie(sanitizedCookie);
-      final datasource = YoutubeDatasource();
-      username = await datasource.getAccountName();
-    } catch (_) {}
-
-    await settingsSignal.updateYtAuthCookie(
-      sanitizedCookie,
-      username: username,
-    );
-    audioSignal.reindexLibrary();
-    if (mounted) {
-      Navigator.of(context).pop();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AppDialog(
-      title: 'YouTube Music Login',
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'To access your personalized YouTube Music library, you must provide your authentication cookie.',
-            style: TextStyle(fontSize: 12),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            '1. Go to music.youtube.com in your browser and log in.\n'
-            '2. Open Developer Tools (F12) -> Network tab.\n'
-            '3. Refresh the page, click on any request to music.youtube.com.\n'
-            '4. Scroll down to Request Headers, copy the entire value of "cookie".',
-            style: TextStyle(fontSize: 12, color: Colors.grey),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _cookieController,
-            decoration: InputDecoration(
-              labelText: 'Cookie String',
-              border: const OutlineInputBorder(),
-              isDense: true,
-              errorText: _error,
-            ),
-            maxLines: 3,
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(onPressed: _submit, child: const Text('Save')),
-      ],
-    );
   }
 }
 

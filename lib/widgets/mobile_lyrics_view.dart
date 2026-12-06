@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 import 'package:signals_flutter/signals_flutter.dart';
 import '../services/lyrics_service.dart';
@@ -24,13 +24,13 @@ import '../signals/settings_signal.dart';
 class MobileLyricsView extends StatefulWidget {
   final String lyricsText;
 
-  /// Called when the user manually scrolls down (to show controls).
-  final VoidCallback? onUserScrollDown;
+  /// Called when the user manually scrolls back/up (to reveal controls).
+  final VoidCallback? onUserScrollBack;
 
   const MobileLyricsView({
     super.key,
     required this.lyricsText,
-    this.onUserScrollDown,
+    this.onUserScrollBack,
   });
 
   @override
@@ -92,7 +92,7 @@ class _MobileLyricsViewState extends State<MobileLyricsView> {
 
       // Show controls whenever the user scrolls UP (to read past lyrics)
       if (!scrolledDown) {
-        widget.onUserScrollDown?.call();
+        widget.onUserScrollBack?.call();
       }
     }
   }

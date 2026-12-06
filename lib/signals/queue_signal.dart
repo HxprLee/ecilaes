@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:signals/signals_flutter.dart';
 import '../models/queue_model.dart';
 import '../models/song.dart';
@@ -82,11 +83,24 @@ class QueueSignal {
   }
 
   void _syncFromModel(QueueModel model) {
-    playbackOrder.value = List<String>.from(model.playbackOrder);
-    currentIndex.value = model.currentIndex;
-    history.value = List<String>.from(model.history);
-    isShuffleEnabled.value = model.isShuffleEnabled;
-    shuffleOrder.value = List<int>.from(model.shuffleOrder);
+    // Deduplicate playbackOrder to prevent duplicate entries from radio fills
+    // or concurrent queue mutations.
+    final dedupedOrder = model.playbackOrder.toSet().toList();
+    if (!listEquals(playbackOrder.value, dedupedOrder)) {
+      playbackOrder.value = dedupedOrder;
+    }
+    if (currentIndex.value != model.currentIndex) {
+      currentIndex.value = model.currentIndex;
+    }
+    if (!listEquals(history.value, model.history)) {
+      history.value = List<String>.from(model.history);
+    }
+    if (isShuffleEnabled.value != model.isShuffleEnabled) {
+      isShuffleEnabled.value = model.isShuffleEnabled;
+    }
+    if (!listEquals(shuffleOrder.value, model.shuffleOrder)) {
+      shuffleOrder.value = List<int>.from(model.shuffleOrder);
+    }
   }
 
   void _commit({

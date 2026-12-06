@@ -16,11 +16,15 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/playlist.dart';
 
 class PlaylistService {
   static const String _fileName = 'playlists.json';
+
+  // Serializes writes so concurrent saves can't interleave or invert order.
+  static Future<void> _writeTail = Future.value();
 
   static Future<String> get _cacheDir async {
     final dir = await getApplicationDocumentsDirectory();
@@ -41,27 +45,32 @@ class PlaylistService {
 
       final content = await file.readAsString();
       final List<dynamic> jsonList = jsonDecode(content);
-      return jsonList.map((json) => Playlist.fromJson(json)).toList();
+      return jsonList
+          .whereType<Map<String, dynamic>>()
+          .map(Playlist.fromJson)
+          .toList();
     } catch (e) {
-      print('Error loading playlists: $e');
+      debugPrint('Error loading playlists: $e');
       return [];
     }
   }
 
-  static Future<void> savePlaylists(List<Playlist> playlists) async {
-    try {
-      final jsonList = playlists.map((p) => p.toJson()).toList();
-      final file = File(await _filePath);
-
-      // Ensure directory exists
-      final dir = Directory(await _cacheDir);
-      if (!await dir.exists()) {
-        await dir.create(recursive: true);
+  static Future<void> savePlaylists(List<Playlist> playlists) {
+    final jsonList = playlists.map((p) => p.toJson()).toList();
+    _writeTail = _writeTail.then((_) async {
+      try {
+        final file = File(await _filePath);
+        final dir = Directory(await _cacheDir);
+        if (!await dir.exists()) {
+          await dir.create(recursive: true);
+        }
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(jsonEncode(jsonList));
+        await tmp.rename(file.path);
+      } catch (e) {
+        debugPrint('Error saving playlists: $e');
       }
-
-      await file.writeAsString(jsonEncode(jsonList));
-    } catch (e) {
-      print('Error saving playlists: $e');
-    }
+    });
+    return _writeTail;
   }
 }

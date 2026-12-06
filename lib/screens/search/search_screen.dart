@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/search_signal.dart';
 import '../../signals/audio_signal.dart';
@@ -43,9 +43,9 @@ class _SearchScreenState extends State<SearchScreen> {
       backgroundColor: Colors.transparent,
       body: SignalBuilder(builder: (context) {
         final recentSearches = searchSignal.recentSearches.value;
-        final exploreData = searchSignal.exploreData.value;
-        final moodCategories = searchSignal.moodCategories.value;
         final isLoading = searchSignal.isLoadingExplore.value;
+        final exploreData = searchSignal.currentExploreData.value;
+        final moodCategories = searchSignal.currentMoodCategories.value;
 
         return NotificationListener<OverscrollIndicatorNotification>(
           onNotification: (notification) {
@@ -94,9 +94,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         trailing: IconButton(
                           icon: const Icon(Icons.close, size: 16),
                           onPressed: () {
-                            final current = List<String>.from(recentSearches);
-                            current.remove(query);
-                            searchSignal.recentSearches.value = current;
+                            searchSignal.removeRecentSearch(query);
                           },
                         ),
                         onTap: () {
@@ -263,7 +261,7 @@ class _SearchScreenState extends State<SearchScreen> {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 11,
-                                color: Theme.of(context).colorScheme.onSurface.withOpacity(0.7),
+                                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
                               ),
                             ),
                         ],

@@ -14,8 +14,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
+import '../../signals/audio_signal.dart';
 import '../../signals/settings_signal.dart';
 import '../../theme/app_theme_tokens.dart';
 import '../../widgets/components/settings_section.dart';
@@ -78,6 +79,9 @@ class DiscordPresenceSection extends StatelessWidget {
                 ),
               ),
             ),
+          ),
+          SliverToBoxAdapter(
+            child: SignalBuilder(builder: (_) => SizedBox(height: audioSignal.reservedHeight.value)),
           ),
         ],
       ),

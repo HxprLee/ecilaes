@@ -15,13 +15,17 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../models/song.dart';
 import '../../signals/audio_signal.dart';
+import '../../theme/app_theme_tokens.dart';
+import '../../models/song_extensions.dart';
+import '../../services/youtube_datasource.dart';
+import '../../services/song_cache.dart';
 import '../song_actions_sheet.dart';
-import '../../services/YoutubeDatasource.dart';
+import 'tile_constants.dart';
 
 class SongTile extends StatelessWidget {
   final Song song;
@@ -47,7 +51,7 @@ class SongTile extends StatelessWidget {
 
   static String getArtPath(String songPath, String? artDirPath) {
     if (artDirPath == null) return '';
-    final fileName = '${songPath.hashCode.abs()}.jpg';
+    final fileName = SongCache.artFileName(songPath);
     return '$artDirPath/$fileName';
   }
 
@@ -65,69 +69,40 @@ class SongTile extends StatelessWidget {
     return SignalBuilder(builder: (context) {
       final isCurrent = audioSignal.currentSong.value?.path == song.path;
       final artDir = artDirPath ?? audioSignal.albumArtDir.value;
-      final isYoutube = song.path.startsWith('yt:');
+      final isYoutube = song.isYt;
       final hasArt = song.hasAlbumArt && (artDir != null || isYoutube);
       final artPath = hasArt && !isYoutube ? SongTile.getArtPath(song.path, artDir) : '';
       final ytThumbnailUrl = isYoutube ? youtubeDatasource.getSongArtworkUrl(song) : null;
 
       return ListTile(
-        contentPadding: const EdgeInsets.symmetric(vertical: 4, horizontal: 24),
+        contentPadding: TileConstants.tileContentPadding,
         leading: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             if (index != null)
-              Container(
+              SizedBox(
                 width: 32,
-                alignment: Alignment.centerLeft,
                 child: Text(
                   '${index! + 1}',
                   style: TextStyle(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.onSurface.withValues(alpha: 0.38),
+                    color: context.mutedText(),
                     fontSize: 13,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(8),
-                image: isYoutube && hasArt
-                    ? DecorationImage(
-                        image: NetworkImage(ytThumbnailUrl!),
-                        fit: BoxFit.cover,
-                      )
-                    : hasArt && !isYoutube
-                        ? DecorationImage(
-                            image: FileImage(
-                              File(artPath),
-                            ),
-                            fit: BoxFit.cover,
-                          )
-                        : null,
-              ),
-              child: !hasArt
-                  ? Center(
-                      child: FaIcon(
-                        FontAwesomeIcons.music,
-                        size: 18,
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.onSurface.withValues(alpha: 0.24),
-                      ),
-                    )
-                  : null,
+            _SongTileArt(
+              artPath: artPath,
+              ytThumbnailUrl: ytThumbnailUrl,
+              isYoutube: isYoutube,
+              hasArt: hasArt,
             ),
           ],
         ),
         title: Text(
           song.title,
           style: TextStyle(
-            color: Theme.of(context).colorScheme.secondary,
+            color: context.colorScheme.secondary,
             fontWeight: isCurrent ? FontWeight.bold : FontWeight.w600,
             fontSize: 14,
           ),
@@ -137,9 +112,7 @@ class SongTile extends StatelessWidget {
         subtitle: Text(
           song.artist,
           style: TextStyle(
-            color: Theme.of(
-              context,
-            ).colorScheme.secondary.withValues(alpha: 0.7),
+            color: context.subtitleText(),
             fontSize: 12,
           ),
           maxLines: 1,
@@ -150,21 +123,22 @@ class SongTile extends StatelessWidget {
             Text(
               _formatDuration(song.duration ?? Duration.zero),
               style: TextStyle(
-                color: Theme.of(
-                  context,
-                ).colorScheme.onSurface.withValues(alpha: 0.38),
+                color: context.mutedText(),
                 fontSize: 12,
               ),
             ),
-        onTap: onTap ?? () {
-          if (playlistId != null) {
-            final playlist = audioSignal.playlists.value.firstWhere((p) => p.id == playlistId);
-            final resolvedSongs = playlist.songPaths.map(audioSignal.resolveSong).toList();
-            audioSignal.playSong(song, fromList: resolvedSongs);
-          } else {
-            audioSignal.playSong(song, fromList: fromList);
-          }
-        },
+        onTap: onTap ??
+            () {
+              if (playlistId != null) {
+                final playlist = audioSignal.playlists.value
+                    .firstWhere((p) => p.id == playlistId);
+                final resolvedSongs =
+                    playlist.songPaths.map(audioSignal.resolveSong).toList();
+                audioSignal.playSong(song, fromList: resolvedSongs);
+              } else {
+                audioSignal.playSong(song, fromList: fromList);
+              }
+            },
         onLongPress: () {
           showSongMoreActionsSheet(
             context: context,
@@ -174,5 +148,71 @@ class SongTile extends StatelessWidget {
         },
       );
     });
+  }
+}
+
+/// Internal helper for [SongTile] leading-art rendering.
+class _SongTileArt extends StatelessWidget {
+  final String artPath;
+  final String? ytThumbnailUrl;
+  final bool isYoutube;
+  final bool hasArt;
+
+  const _SongTileArt({
+    required this.artPath,
+    required this.ytThumbnailUrl,
+    required this.isYoutube,
+    required this.hasArt,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (hasArt && isYoutube) {
+      return _box(
+        context,
+        image: DecorationImage(
+          image: ResizeImage(
+            NetworkImage(ytThumbnailUrl!),
+            width: TileConstants.tileLeadingSize.round(),
+          ),
+          fit: BoxFit.cover,
+        ),
+      );
+    }
+    if (hasArt) {
+      return _box(
+        context,
+        image: DecorationImage(
+          image: ResizeImage(
+            FileImage(File(artPath)),
+            width: TileConstants.tileLeadingSize.round(),
+          ),
+          fit: BoxFit.cover,
+        ),
+      );
+    }
+    return _box(
+      context,
+      child: Center(
+        child: FaIcon(
+          FontAwesomeIcons.music,
+          size: 18,
+          color: context.disabledIcon(0.24),
+        ),
+      ),
+    );
+  }
+
+  Widget _box(BuildContext context, {DecorationImage? image, Widget? child}) {
+    return Container(
+      width: TileConstants.tileLeadingSize,
+      height: TileConstants.tileLeadingSize,
+      decoration: BoxDecoration(
+        color: context.placeholderBg(),
+        borderRadius: BorderRadius.circular(8),
+        image: image,
+      ),
+      child: child,
+    );
   }
 }

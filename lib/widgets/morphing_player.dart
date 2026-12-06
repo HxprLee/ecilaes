@@ -14,15 +14,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import 'dart:collection';
 import 'dart:io';
 import 'dart:ui';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import 'package:audio_service/audio_service.dart';
 import '../models/song.dart';
+import '../models/song_extensions.dart';
 import '../services/album_art_cache.dart';
 import '../signals/audio_signal.dart';
 import '../signals/queue_signal.dart' as q;
@@ -31,7 +33,7 @@ import 'dialogs/song_info_dialog.dart';
 import 'dialogs/sleep_timer_dialog.dart';
 import 'dialogs/playback_speed_dialog.dart';
 import '../signals/settings_signal.dart';
-import '../services/YoutubeDatasource.dart';
+import '../services/youtube_datasource.dart';
 import '../services/share_intent_service.dart';
 import 'components/app_toast.dart';
 import '../theme/app_theme_tokens.dart';
@@ -45,6 +47,43 @@ import 'mobile_lyrics_view.dart';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'morphing_player/player_layout_spec.dart';
 import 'morphing_player/player_layout_calculator.dart';
+
+/// Bounded LRU cache. Oldest entry is evicted once `maxSize` is exceeded.
+class _LruCache<K, V> {
+  final int maxSize;
+  final LinkedHashMap<K, V> _map = LinkedHashMap();
+
+  _LruCache({required this.maxSize});
+
+  V? get(K key) {
+    final value = _map.remove(key);
+    if (value != null) _map[key] = value;
+    return value;
+  }
+
+  void put(K key, V value) {
+    _map.remove(key);
+    _map[key] = value;
+    while (_map.length > maxSize) {
+      _map.remove(_map.keys.first);
+    }
+  }
+}
+
+/// Cached `ImageFilter.blur` instances used by the player backdrops. They
+/// only depend on the global blur toggle, so caching them at module scope
+/// removes two allocations per animation tick from the morphing player.
+/// `ImageFilter.blur` does not have a const constructor, so these are
+/// lazy-initialized via the [_kBlurOn] / [_kBlurOff] getters below; the
+/// indirection keeps the cost to one allocation per (process, sigma)
+/// pair instead of one per frame.
+ImageFilter? _kBlurOnCached;
+ImageFilter? _kBlurOffCached;
+
+ImageFilter get _kBlurOn =>
+    _kBlurOnCached ??= ImageFilter.blur(sigmaX: 20, sigmaY: 20);
+ImageFilter get _kBlurOff =>
+    _kBlurOffCached ??= ImageFilter.blur(sigmaX: 0, sigmaY: 0);
 
 Color placeholderIconColor(BuildContext context) {
   return context.tokens.placeholderIcon;
@@ -60,6 +99,7 @@ class _LyricsQueueShell extends StatefulWidget {
   final double paneGap;
   final bool showControls;
   final AnimationController lyricsController;
+  final VoidCallback onUserScrollBack;
 
   const _LyricsQueueShell({
     required this.currentSong,
@@ -71,6 +111,7 @@ class _LyricsQueueShell extends StatefulWidget {
     required this.paneGap,
     required this.showControls,
     required this.lyricsController,
+    required this.onUserScrollBack,
   });
 
   @override
@@ -78,40 +119,29 @@ class _LyricsQueueShell extends StatefulWidget {
 }
 
 class _LyricsQueueShellState extends State<_LyricsQueueShell> {
-  late final ValueNotifier<bool> _showQueueNotifier;
   bool _showQueue = false;
-  Timer? _localImmersionTimer;
+  void Function()? _queueEffectDispose;
 
   @override
   void initState() {
     super.initState();
     _showQueue = audioSignal.showQueueInPlayer.value;
-    _showQueueNotifier = ValueNotifier(_showQueue);
+    _queueEffectDispose = effect(() {
+      final next = audioSignal.showQueueInPlayer.value;
+      if (next != _showQueue && mounted) {
+        setState(() => _showQueue = next);
+      }
+    });
   }
 
   @override
   void dispose() {
-    _showQueueNotifier.dispose();
-    _localImmersionTimer?.cancel();
+    _queueEffectDispose?.call();
     super.dispose();
   }
 
   void _localResetImmersionTimer() {
-    _localImmersionTimer?.cancel();
-    if (!mounted) return;
-
-    final lyrics = audioSignal.currentLyrics.value;
-    final hasSyncedLyrics =
-        lyrics != null && RegExp(r'\[\d{2}:\d{2}').hasMatch(lyrics);
-
-    final isDesktopLayout = MediaQuery.of(context).size.width >= 900;
-
-    if (audioSignal.showLyrics.value &&
-        audioSignal.isPlaying.value &&
-        hasSyncedLyrics &&
-        !isDesktopLayout) {
-      _localImmersionTimer = Timer(const Duration(seconds: 5), () {});
-    }
+    widget.onUserScrollBack();
   }
 
   Widget _buildLyricsBodyInline(BuildContext context, double width) {
@@ -172,7 +202,7 @@ class _LyricsQueueShellState extends State<_LyricsQueueShell> {
     } else {
       final lyricsWidget = MobileLyricsView(
         lyricsText: lyrics,
-        onUserScrollDown: _localResetImmersionTimer,
+        onUserScrollBack: _localResetImmersionTimer,
       );
 
       content = AnimatedContainer(
@@ -240,11 +270,6 @@ class _LyricsQueueShellState extends State<_LyricsQueueShell> {
       widget.lyricsController.value,
     );
     if (rawLyricsValue <= 0) return const SizedBox.shrink();
-
-    if (audioSignal.showQueueInPlayer.value != _showQueue) {
-      _showQueue = audioSignal.showQueueInPlayer.value;
-      _showQueueNotifier.value = _showQueue;
-    }
 
     final opacity = rawLyricsValue.clamp(0.0, 1.0);
 
@@ -334,12 +359,26 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   // Cached Layout
   dynamic _cachedLayout;
   ExpandedPlayerSpec? _cachedRawExpandedSpec;
-  Size? _lastLayoutSize;
+
+  // The expanded layout is memoized on values that stay stable across a
+  // window resize. Keying it on the raw pixel size (playerWidth/screenHeight)
+  // meant the cache could never hit while the user dragged a window edge:
+  // every resize frame changed the key, so `calculateExpandedLayout` ran and
+  // a fresh `ExpandedPlayerSpec` was allocated each frame.
+  //
+  // `playerWidth` is the width the expanded player actually occupies, which
+  // is the screen width on the compact layout and the pane width otherwise.
+  // Both are quantized below so that a drag resize hits the cache instead of
+  // missing it by a pixel.
+  static const double _layoutQuantum = 8.0;
+  double? _lastLayoutPlayerWidth;
+  double? _lastLayoutScreenHeight;
   EdgeInsets? _lastPadding;
   bool? _lastIsCompact;
   double? _lastLyricsValue;
 
-  static final _bitrateCache = <String, String>{};
+  /// Bounded LRU so the bitrate cache does not grow forever across sessions.
+  static final _bitrateCache = _LruCache<String, String>(maxSize: 500);
 
   Timer? _immersionTimer;
   bool _showControls = true;
@@ -394,7 +433,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
 
     // Load Metadata (async)
     String metadata;
-    if (song.path.startsWith('yt:')) {
+    if (song.isYt) {
       final mime = youtubeService.lastStreamMimeType ?? 'audio/mp4';
       final codecLabel = mime.contains('mp4')
           ? 'M4A'
@@ -406,8 +445,9 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     } else {
       final ext = song.path.split('.').last.toUpperCase();
       String? bitrate;
-      if (_bitrateCache.containsKey(song.path)) {
-        bitrate = _bitrateCache[song.path];
+      final cachedBitrate = _bitrateCache.get(song.path);
+      if (cachedBitrate != null) {
+        bitrate = cachedBitrate;
       } else {
         try {
           final file = File(song.path);
@@ -416,7 +456,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
             final meta = readMetadata(file, getImage: false);
             if (meta.bitrate != null) {
               bitrate = '${(meta.bitrate! / 1000).round()}';
-              _bitrateCache[song.path] = bitrate;
+              _bitrateCache.put(song.path, bitrate);
             }
           }
         } catch (_) {}
@@ -701,8 +741,6 @@ class _MorphingPlayerState extends State<MorphingPlayer>
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.of(context).size.width;
-    final screenHeight = MediaQuery.of(context).size.height;
     final isActualMobile = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
     final isMobile = isActualMobile; // Use platform check for layout style
 
@@ -711,6 +749,15 @@ class _MorphingPlayerState extends State<MorphingPlayer>
         final currentSong = audioSignal.currentSong.value;
         final isPlaying = audioSignal.isPlaying.value;
         final duration = audioSignal.duration.value;
+
+        // The window size is read here rather than in the widget's own
+        // `build()` so that a resize invalidates this subtree only, and not
+        // the widget above it. `MediaQuery.sizeOf` also registers a finer
+        // dependency than `MediaQuery.of`: a padding-only change (safe area,
+        // keyboard) no longer rebuilds the player.
+        final screenSize = MediaQuery.sizeOf(context);
+        final screenWidth = screenSize.width;
+        final screenHeight = screenSize.height;
 
         // Calculate availability-based compactness
         final availableBarWidth = screenWidth - widget.leftOffset;
@@ -734,8 +781,9 @@ class _MorphingPlayerState extends State<MorphingPlayer>
           builder: (context, child) {
             final value = _controller.value;
 
-            final topPadding = MediaQuery.of(context).padding.top;
-            final bottomPadding = MediaQuery.of(context).padding.bottom;
+            final mediaPadding = MediaQuery.paddingOf(context);
+            final topPadding = mediaPadding.top;
+            final bottomPadding = mediaPadding.bottom;
             final currentTopPadding = lerpDouble(0, topPadding, value)!;
 
             final rawLyricsValue = Curves.easeOutCubic.transform(
@@ -760,16 +808,26 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                 : screenWidth;
 
             // Memoize Layout Calculation
+            //
+            // The cache key is quantized so a drag-resize reuses the previous
+            // layout instead of reallocating one per pixel of movement. The
+            // quantization is visible as a sub-8px jitter of the expanded
+            // player while resizing, which is imperceptible next to a
+            // reallocated layout every frame.
             final isCompactLayout = isCompact || isMobile;
+            final layoutPlayerWidth =
+                (playerWidth / _layoutQuantum).round() * _layoutQuantum;
+            final layoutScreenHeight =
+                (screenHeight / _layoutQuantum).round() * _layoutQuantum;
             if (_cachedLayout == null ||
-                _lastLayoutSize?.width != playerWidth ||
-                _lastLayoutSize?.height != screenHeight ||
-                _lastPadding != MediaQuery.of(context).padding ||
+                _lastLayoutPlayerWidth != layoutPlayerWidth ||
+                _lastLayoutScreenHeight != layoutScreenHeight ||
+                _lastPadding != mediaPadding ||
                 _lastIsCompact != isCompactLayout ||
                 _lastLyricsValue != rawLyricsValue) {
               final rawLayout = PlayerLayoutCalculator.calculateExpandedLayout(
-                playerWidth: playerWidth,
-                screenHeight: screenHeight,
+                playerWidth: layoutPlayerWidth,
+                screenHeight: layoutScreenHeight,
                 topPadding: topPadding,
                 bottomPadding: bottomPadding,
                 useFullWidth: isCompactLayout,
@@ -795,8 +853,9 @@ class _MorphingPlayerState extends State<MorphingPlayer>
               );
               _cachedRawExpandedSpec = rawLayout;
 
-              _lastLayoutSize = Size(playerWidth, screenHeight);
-              _lastPadding = MediaQuery.of(context).padding;
+              _lastLayoutPlayerWidth = layoutPlayerWidth;
+              _lastLayoutScreenHeight = layoutScreenHeight;
+              _lastPadding = mediaPadding;
               _lastIsCompact = isCompactLayout;
               _lastLyricsValue = rawLyricsValue;
             }
@@ -921,198 +980,202 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                     borderRadius: BorderRadius.circular(
                       lerpDouble(50, 0, value)!,
                     ),
-                    child: BackdropFilter(
-                      filter: settingsSignal.enableGlobalBlur.value
-                          ? ImageFilter.blur(sigmaX: 20, sigmaY: 20)
-                          : ImageFilter.blur(sigmaX: 0, sigmaY: 0),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: Color.lerp(
-                            context.tokens.playerBarBackground.withValues(
-                              alpha: settingsSignal.enableGlobalBlur.value
-                                  ? 0.67
-                                  : 1.0,
-                            ),
-                            context.colorScheme.surface,
-                            value,
-                          ),
-                          borderRadius: BorderRadius.circular(
-                            lerpDouble(50, 0, value)!,
-                          ),
-                          border: Border.all(
+                    child: RepaintBoundary(
+                      child: BackdropFilter(
+                        filter: settingsSignal.enableGlobalBlur.value
+                            ? _kBlurOn
+                            : _kBlurOff,
+                        child: Container(
+                          decoration: BoxDecoration(
                             color: Color.lerp(
-                              Theme.of(
-                                context,
-                              ).colorScheme.secondary.withValues(alpha: 0.15),
-                              Colors.transparent,
+                              context.tokens.playerBarBackground.withValues(
+                                alpha: settingsSignal.enableGlobalBlur.value
+                                    ? 0.67
+                                    : 1.0,
+                              ),
+                              context.colorScheme.surface,
                               value,
-                            )!,
-                            width: lerpDouble(2, 0, value)!,
+                            ),
+                            borderRadius: BorderRadius.circular(
+                              lerpDouble(50, 0, value)!,
+                            ),
+                            border: Border.all(
+                              color: Color.lerp(
+                                Theme.of(
+                                  context,
+                                ).colorScheme.secondary.withValues(alpha: 0.15),
+                                Colors.transparent,
+                                value,
+                              )!,
+                              width: lerpDouble(2, 0, value)!,
+                            ),
+                            boxShadow: [
+                              if (value > 0)
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.3),
+                                  blurRadius: 10,
+                                  offset: const Offset(0, -2),
+                                ),
+                            ],
                           ),
-                          boxShadow: [
-                            if (value > 0)
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.3),
-                                blurRadius: 10,
-                                offset: const Offset(0, -2),
-                              ),
-                          ],
-                        ),
-                        child: Stack(
-                          children: [
-                            // 2. Full Screen Background
-                            if (currentSong != null)
-                              _PlayerBackground(
-                                song: currentSong,
-                                opacity: fullOpacity,
-                                albumArt: _currentAlbumArt,
-                              ),
+                          child: Stack(
+                            children: [
+                              // 2. Full Screen Background
+                              if (currentSong != null)
+                                _PlayerBackground(
+                                  song: currentSong,
+                                  opacity: fullOpacity,
+                                  albumArt: _currentAlbumArt,
+                                ),
 
-                            Positioned.fill(
-                              child: Stack(
-                                children: [
-                                  // 2. Lyrics / Queue Layer
-                                  // Lyrics/queue rendering lives in
-                                  // `_LyricsQueueShell` so that animation ticks
-                                  // don't tear down MobileLyricsView/QueueListCore
-                                  // on every frame — the heavy subtrees stay
-                                  // mounted under stable KeyedSubtree keys.
-                                  // The wrapping SignalBuilder is required so the shell
-                                  // rebuilds when either flag flips; the local
-                                  // `_showQueue` flag inside the shell only
-                                  // syncs inside `build`, so we must rebuild
-                                  // the shell itself for the crossfade to flip.
-                                  if (rawLyricsValue > 0)
-                                    SignalBuilder(
-                                      builder: (_) {
-                                        audioSignal.showLyrics.value;
-                                        audioSignal.showQueueInPlayer.value;
-                                        return _LyricsQueueShell(
-                                          currentSong: currentSong,
-                                          isDesktopLayoutMode:
-                                              isDesktopLayoutMode,
-                                          screenWidth: screenWidth,
-                                          expandedLayout: expandedLayout,
-                                          groupLeft: groupLeft,
-                                          maxPaneWidth: maxPaneWidth,
-                                          paneGap: paneGap,
-                                          showControls: _showControls,
-                                          lyricsController: _lyricsController,
-                                        );
-                                      },
+                              Positioned.fill(
+                                child: Stack(
+                                  children: [
+                                    // 2. Lyrics / Queue Layer
+                                    // Lyrics/queue rendering lives in
+                                    // `_LyricsQueueShell` so that animation ticks
+                                    // don't tear down MobileLyricsView/QueueListCore
+                                    // on every frame — the heavy subtrees stay
+                                    // mounted under stable KeyedSubtree keys.
+                                    // The wrapping SignalBuilder is required so the shell
+                                    // rebuilds when either flag flips; the local
+                                    // `_showQueue` flag inside the shell only
+                                    // syncs inside `build`, so we must rebuild
+                                    // the shell itself for the crossfade to flip.
+                                    if (rawLyricsValue > 0)
+                                      SignalBuilder(
+                                        builder: (_) {
+                                          audioSignal.showLyrics.value;
+                                          audioSignal.showQueueInPlayer.value;
+                                          return _LyricsQueueShell(
+                                            currentSong: currentSong,
+                                            isDesktopLayoutMode:
+                                                isDesktopLayoutMode,
+                                            screenWidth: screenWidth,
+                                            expandedLayout: expandedLayout,
+                                            groupLeft: groupLeft,
+                                            maxPaneWidth: maxPaneWidth,
+                                            paneGap: paneGap,
+                                            showControls: _showControls,
+                                            lyricsController: _lyricsController,
+                                            onUserScrollBack:
+                                                _resetImmersionTimer,
+                                          );
+                                        },
+                                      ),
+
+                                    // 3. Album Art
+                                    Positioned(
+                                      top: artTop,
+                                      left: artLeft,
+                                      width: artSize,
+                                      height: artSize,
+                                      child: SignalBuilder(
+                                        builder: (context) {
+                                          final position =
+                                              audioSignal.position.value;
+                                          return _buildMorphingArt(
+                                            currentSong,
+                                            value,
+                                            artSize,
+                                            isPlaying,
+                                            duration,
+                                            position,
+                                          );
+                                        },
+                                      ),
                                     ),
 
-                                  // 3. Album Art
-                                  Positioned(
-                                    top: artTop,
-                                    left: artLeft,
-                                    width: artSize,
-                                    height: artSize,
-                                    child: SignalBuilder(
+                                    // 4. Song Info (Text)
+                                    _buildMorphingText(
+                                      value,
+                                      lyricsValue,
+                                      collapsedWidth,
+                                      currentSong,
+                                      isPlaying,
+                                      expandedLayout.info,
+                                      targetLyricsInfoRect,
+                                      isCompact,
+                                      isMobile,
+                                    ),
+
+                                    // 4. Playback Controls
+                                    _buildMorphingControls(
+                                      value,
+                                      screenWidth,
+                                      screenHeight,
+                                      collapsedWidth,
+                                      isPlaying,
+                                      isCompact,
+                                      expandedLayout.controls,
+                                    ),
+
+                                    // 5. Seekbar
+                                    SignalBuilder(
                                       builder: (context) {
                                         final position =
                                             audioSignal.position.value;
-                                        return _buildMorphingArt(
-                                          currentSong,
+                                        final lyrics =
+                                            audioSignal.currentLyrics.value;
+                                        final hasLyrics = lyrics != null;
+                                        final showQueue =
+                                            audioSignal.showQueueInPlayer.value;
+                                        return _buildMorphingSeekbar(
+                                          isMobile,
                                           value,
-                                          artSize,
-                                          isPlaying,
-                                          duration,
+                                          lyricsValue,
+                                          hasLyrics,
+                                          showQueue,
                                           position,
+                                          duration,
+                                          screenWidth,
+                                          expandedLayout.seekbar,
+                                          isDesktopLayoutMode:
+                                              isDesktopLayoutMode,
                                         );
                                       },
                                     ),
-                                  ),
 
-                                  // 4. Song Info (Text)
-                                  _buildMorphingText(
-                                    value,
-                                    lyricsValue,
-                                    collapsedWidth,
-                                    currentSong,
-                                    isPlaying,
-                                    expandedLayout.info,
-                                    targetLyricsInfoRect,
-                                    isCompact,
-                                    isMobile,
-                                  ),
-
-                                  // 4. Playback Controls
-                                  _buildMorphingControls(
-                                    value,
-                                    screenWidth,
-                                    screenHeight,
-                                    collapsedWidth,
-                                    isPlaying,
-                                    isCompact,
-                                    expandedLayout.controls,
-                                  ),
-
-                                  // 5. Seekbar
-                                  SignalBuilder(
-                                    builder: (context) {
-                                      final position =
-                                          audioSignal.position.value;
-                                      final lyrics =
-                                          audioSignal.currentLyrics.value;
-                                      final hasLyrics = lyrics != null;
-                                      final showQueue =
-                                          audioSignal.showQueueInPlayer.value;
-                                      return _buildMorphingSeekbar(
-                                        isMobile,
-                                        value,
-                                        lyricsValue,
-                                        hasLyrics,
-                                        showQueue,
-                                        position,
-                                        duration,
-                                        screenWidth,
-                                        expandedLayout.seekbar,
-                                        isDesktopLayoutMode:
-                                            isDesktopLayoutMode,
-                                      );
-                                    },
-                                  ),
-
-                                  // 6. Expanded Content (Actions)
-                                  _buildMorphingActions(
-                                    currentSong,
-                                    value,
-                                    expandedLayout.actions,
-                                    collapsedWidth,
-                                    isCompact,
-                                    screenWidth,
-                                    screenHeight,
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            // 7. Collapse Button
-                            if (fullOpacity > 0)
-                              Positioned(
-                                top: 8 + currentTopPadding,
-                                left: screenWidth / 2 - 24,
-                                child: Opacity(
-                                  opacity: fullOpacity,
-                                  child: IconButton(
-                                    icon: Icon(
-                                      Icons.keyboard_arrow_down,
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.secondary,
-                                      size: 24,
+                                    // 6. Expanded Content (Actions)
+                                    _buildMorphingActions(
+                                      currentSong,
+                                      value,
+                                      expandedLayout.actions,
+                                      collapsedWidth,
+                                      isCompact,
+                                      screenWidth,
+                                      screenHeight,
                                     ),
-                                    onPressed: () => _controller.animateTo(
-                                      0.0,
-                                      curve: Curves.fastLinearToSlowEaseIn,
-                                    ),
-                                  ),
+                                  ],
                                 ),
                               ),
 
-                            // 8. Reserved Space for Morphings (removed redundancy)
-                          ],
+                              // 7. Collapse Button
+                              if (fullOpacity > 0)
+                                Positioned(
+                                  top: 8 + currentTopPadding,
+                                  left: screenWidth / 2 - 24,
+                                  child: Opacity(
+                                    opacity: fullOpacity,
+                                    child: IconButton(
+                                      icon: Icon(
+                                        Icons.keyboard_arrow_down,
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.secondary,
+                                        size: 24,
+                                      ),
+                                      onPressed: () => _controller.animateTo(
+                                        0.0,
+                                        curve: Curves.fastLinearToSlowEaseIn,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+
+                              // 8. Reserved Space for Morphings (removed redundancy)
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -1498,12 +1561,26 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     double value,
   ) {
     final title = currentSong?.title ?? 'No song playing';
+    final playbackError = audioSignal.lastPlaybackError.value;
 
     return Column(
       spacing: value <= 0.5 ? 0 : 1,
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (playbackError != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Text(
+              playbackError,
+              style: artistStyle.copyWith(
+                color: artistStyle.color?.withValues(alpha: 0.7),
+                fontStyle: FontStyle.italic,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
         LayoutBuilder(
           builder: (context, constraints) {
             final textPainter = TextPainter(
@@ -1568,7 +1645,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     Duration duration,
     Duration position,
   ) {
-    final isYoutube = currentSong?.path.startsWith('yt:') ?? false;
+    final isYoutube = currentSong?.isYt ?? false;
     final ytThumbnailUrl = isYoutube
         ? youtubeDatasource.getSongArtworkUrl(currentSong!)
         : null;
@@ -2244,7 +2321,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                   try {
                     await shareIntentService.shareSong(currentSong);
                     ToastService.show(
-                      currentSong.path.startsWith('yt:')
+                      currentSong.isYt
                           ? 'Link copied to clipboard'
                           : 'File path copied to clipboard',
                       variant: AppToastVariant.success,
@@ -2424,7 +2501,7 @@ class _PlayerBackground extends StatelessWidget {
   }
 
   Widget _buildBackgroundImage(BuildContext context) {
-    final isYoutube = song.path.startsWith('yt:');
+    final isYoutube = song.isYt;
     if (isYoutube) {
       final ytThumbnailUrl = youtubeDatasource.getSongArtworkUrl(song);
       return Image.network(

@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/settings_signal.dart';
@@ -177,10 +177,9 @@ class LyricsAppearanceSection extends StatelessWidget {
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),
                           itemCount: providers.length,
-                          onReorder: (oldIndex, newIndex) {
-                            if (oldIndex < newIndex) {
-                              newIndex -= 1;
-                            }
+                          onReorderItem: (oldIndex, newIndex) {
+                            // `onReorderItem` already compensates newIndex for
+                            // the removed item at oldIndex.
                             final items = List<String>.from(providers);
                             final item = items.removeAt(oldIndex);
                             items.insert(newIndex, item);

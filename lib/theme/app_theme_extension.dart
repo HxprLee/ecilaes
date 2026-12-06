@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Identifies which theme style produced this extension's tokens.
 enum AppColorScheme { signature, material3 }
@@ -50,6 +50,20 @@ class AppThemeExtension extends ThemeExtension<AppThemeExtension> {
   /// buttons in headers).
   final Color circleIconBackground;
 
+  /// Background for missing-artwork placeholder tiles. When null,
+  /// widgets should fall back to `context.placeholderBg()`'s default.
+  final Color? placeholderBg;
+
+  /// Small tile radius (default 4 px). Used for chips, pill buttons.
+  final double tileRadiusSm;
+
+  /// Medium tile radius (default 8 px). Used for leading thumbnails,
+  /// list tiles, dialogs.
+  final double tileRadiusMd;
+
+  /// Large tile radius (default 12 px). Used for cards, hero art.
+  final double tileRadiusLg;
+
   const AppThemeExtension({
     required this.scheme,
     required this.cardBackground,
@@ -58,6 +72,10 @@ class AppThemeExtension extends ThemeExtension<AppThemeExtension> {
     required this.headerBarBackground,
     required this.placeholderIcon,
     required this.circleIconBackground,
+    this.placeholderBg,
+    this.tileRadiusSm = 4,
+    this.tileRadiusMd = 8,
+    this.tileRadiusLg = 12,
   });
 
   @override
@@ -69,6 +87,10 @@ class AppThemeExtension extends ThemeExtension<AppThemeExtension> {
     Color? headerBarBackground,
     Color? placeholderIcon,
     Color? circleIconBackground,
+    Color? placeholderBg,
+    double? tileRadiusSm,
+    double? tileRadiusMd,
+    double? tileRadiusLg,
   }) {
     return AppThemeExtension(
       scheme: scheme ?? this.scheme,
@@ -78,6 +100,10 @@ class AppThemeExtension extends ThemeExtension<AppThemeExtension> {
       headerBarBackground: headerBarBackground ?? this.headerBarBackground,
       placeholderIcon: placeholderIcon ?? this.placeholderIcon,
       circleIconBackground: circleIconBackground ?? this.circleIconBackground,
+      placeholderBg: placeholderBg ?? this.placeholderBg,
+      tileRadiusSm: tileRadiusSm ?? this.tileRadiusSm,
+      tileRadiusMd: tileRadiusMd ?? this.tileRadiusMd,
+      tileRadiusLg: tileRadiusLg ?? this.tileRadiusLg,
     );
   }
 
@@ -98,6 +124,14 @@ class AppThemeExtension extends ThemeExtension<AppThemeExtension> {
           Color.lerp(placeholderIcon, other.placeholderIcon, t)!,
       circleIconBackground:
           Color.lerp(circleIconBackground, other.circleIconBackground, t)!,
+      placeholderBg: Color.lerp(
+        placeholderBg ?? other.placeholderBg,
+        other.placeholderBg ?? placeholderBg,
+        t,
+      ),
+      tileRadiusSm: tileRadiusSm,
+      tileRadiusMd: tileRadiusMd,
+      tileRadiusLg: tileRadiusLg,
     );
   }
 }
