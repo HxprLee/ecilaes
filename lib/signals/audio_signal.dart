@@ -44,7 +44,9 @@ import '../services/playback_history_service.dart';
 import '../services/youtube_datasource.dart';
 import '../services/metadata_service.dart';
 import '../services/album_art_cache.dart';
+import '../services/album_art_service.dart';
 import '../services/artist_art_cache.dart';
+import '../services/streaming/provider_registry.dart';
 import '../services/audio_cache_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/share_intent_service.dart';
@@ -765,6 +767,14 @@ class AudioSignal {
   // Discord RPC
   Timer? _discordSeekDebounce;
   bool _discordMuted = false;
+  final _LruCache<String, String> _discordArtworkCache = _LruCache(
+    maxSize: 200,
+  );
+
+  /// Bumped on every presence refresh and clear so an in-flight artwork
+  /// lookup cannot resurrect a track the user has already skipped or a
+  /// presence that was just cleared.
+  int _discordGeneration = 0;
 
   /// Bumped on every song change so in-flight palette / theme work from a
   /// prior song can detect it has been superseded and bail before applying
@@ -779,6 +789,7 @@ class AudioSignal {
       return;
     }
 
+    final generation = ++_discordGeneration;
     final song = currentSong.value;
     if (song == null) {
       _clearDiscordPresence();
@@ -812,9 +823,16 @@ class AudioSignal {
           : null;
     }
 
+    final artworkUrl = await _resolveDiscordArtworkUrl(song);
+
+    // A newer update (or a clear) superseded this one while the lookup ran.
+    if (generation != _discordGeneration) return;
+    if (!settingsSignal.enableDiscordRpc.value || _discordMuted) return;
+
     try {
       await PlatformService().updatePresence(
         song,
+        artworkUrl: artworkUrl,
         isPlaying: playing,
         startTimeStamp: start,
         endTimeStamp: end,
@@ -824,7 +842,47 @@ class AudioSignal {
     }
   }
 
+  /// Resolve a URL Discord can proxy. Streaming providers expose one
+  /// synchronously; local files fall back to the online artwork lookup, which
+  /// is bounded so a slow provider cannot stall the presence update.
+  Future<String?> _resolveDiscordArtworkUrl(Song song) async {
+    final cacheKey =
+        '${song.path}|${song.title}|${song.artist}|${song.album ?? ''}';
+    final cached = _discordArtworkCache.get(cacheKey);
+    if (cached != null) return cached.isEmpty ? null : cached;
+
+    String? url;
+    // A local lookup costs seconds of network time, so its misses are cached
+    // for the session. Provider URLs are synchronous and must stay retryable:
+    // a registry that is momentarily unavailable should not stick forever.
+    var cacheMiss = false;
+    try {
+      if (song.isStreaming && song.streamingSource != null) {
+        url = providerRegistry
+            .datasource(song.streamingSource!)
+            .getSongArtworkUrl(song);
+      } else {
+        cacheMiss = true;
+        url = await AlbumArtService().getAlbumArtUrl(
+          song.artist,
+          song.album ?? '',
+          song.title,
+          timeout: const Duration(seconds: 3),
+        );
+      }
+    } catch (e) {
+      debugPrint('AudioSignal: Discord artwork lookup failed: $e');
+    }
+
+    final resolved = (url == null || url.trim().isEmpty) ? null : url.trim();
+    if (resolved != null || cacheMiss) {
+      _discordArtworkCache.put(cacheKey, resolved ?? '');
+    }
+    return resolved;
+  }
+
   void _clearDiscordPresence() {
+    _discordGeneration++;
     unawaited(PlatformService().clearPresence());
   }
 

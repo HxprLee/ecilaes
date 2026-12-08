@@ -28,6 +28,7 @@ import 'streaming/provider_registry.dart';
 class DiscordPresenceSnapshot {
   const DiscordPresenceSnapshot({
     required this.song,
+    required this.artworkUrl,
     required this.isPlaying,
     required this.startTimeStamp,
     required this.endTimeStamp,
@@ -35,6 +36,7 @@ class DiscordPresenceSnapshot {
   });
 
   final Song? song;
+  final String? artworkUrl;
   final bool isPlaying;
   final int? startTimeStamp;
   final int? endTimeStamp;
@@ -44,6 +46,7 @@ class DiscordPresenceSnapshot {
 
   static const DiscordPresenceSnapshot cleared = DiscordPresenceSnapshot(
     song: null,
+    artworkUrl: null,
     isPlaying: false,
     startTimeStamp: null,
     endTimeStamp: null,
@@ -58,6 +61,7 @@ class DiscordPresenceSnapshot {
     if (song?.title != other.song?.title) return false;
     if (song?.artist != other.song?.artist) return false;
     if (song?.album != other.song?.album) return false;
+    if (artworkUrl != other.artworkUrl) return false;
     if (isPlaying != other.isPlaying) return false;
     if (startTimeStamp != other.startTimeStamp) return false;
     if (endTimeStamp != other.endTimeStamp) return false;
@@ -75,6 +79,7 @@ class DiscordPresenceSnapshot {
     song?.title,
     song?.artist,
     song?.album,
+    artworkUrl,
     isPlaying,
     startTimeStamp,
     endTimeStamp,
@@ -175,6 +180,10 @@ class DiscordRpcService {
 
   static const String _applicationId = '1453422309057757307';
 
+  /// Discord rejects asset keys longer than this. URLs are dropped rather
+  /// than truncated, since a clipped URL cannot be fetched.
+  static const int _maxArtworkUrlLength = 313;
+
   // ─────────────────────────────────────────────────────────────────────
   // Public API
   // ─────────────────────────────────────────────────────────────────────
@@ -247,6 +256,7 @@ class DiscordRpcService {
   /// most recent snapshot is written to Discord.
   Future<void> updatePresence(
     Song song, {
+    String? artworkUrl,
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,
@@ -255,6 +265,7 @@ class DiscordRpcService {
     try {
       _pending = DiscordPresenceSnapshot(
         song: song,
+        artworkUrl: _normalizeArtworkUrl(artworkUrl),
         isPlaying: isPlaying,
         startTimeStamp: startTimeStamp,
         endTimeStamp: endTimeStamp,
@@ -552,9 +563,29 @@ class DiscordRpcService {
       details: _truncate(_sanitize(song.title), 128),
       state: _truncate(_sanitize(song.artist), 128),
       timestamps: timestamps,
-      largeAsset: const DiscordAsset.fromKey('app_icon'),
+      largeAsset: snapshot.artworkUrl != null
+          ? DiscordAsset.fromUrl(snapshot.artworkUrl!)
+          : const DiscordAsset.fromKey('app_icon'),
       buttons: snapshot.buttons.isEmpty ? null : snapshot.buttons,
     );
+  }
+
+  /// Discord proxies external asset URLs itself, but only accepts `http(s)`.
+  /// Normalizing here keeps deduplication honest: two different unusable URLs
+  /// both render the app icon, so they must produce the same snapshot.
+  String? _normalizeArtworkUrl(String? url) {
+    if (url == null) return null;
+    var value = url.trim();
+    if (value.isEmpty) return null;
+    if (value.startsWith('//')) value = 'https:$value';
+    if (value.length > _maxArtworkUrlLength) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return null;
+    }
+    return value;
   }
 
   List<DiscordButton> _buildButtons(Song song) {

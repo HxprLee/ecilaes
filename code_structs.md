@@ -32,6 +32,7 @@ lib/
 │   ├── audio_handler.dart
 │   ├── audio_cache_service.dart     ← provider-keyed audio cache
 │   ├── album_art_cache.dart
+│   ├── album_art_service.dart       ← Deezer/iTunes/MusicBrainz cover lookup
 │   ├── artist_art_cache.dart
 │   ├── cache_service.dart
 │   ├── lyrics_service.dart
@@ -383,11 +384,19 @@ Async errors log their code and invalidate deduplication without automatic
 retry: `dart_discord_presence` 1.2.1 exposes neither command correlation nor
 activity acknowledgment, and subscription errors share the same stream.
 Successful socket writes log `sent activity` or `sent clear`; socket-send
-completion does not prove server acceptance. The payload always uses the
-`app_icon` asset key: live Equibop checks acknowledged text, timestamps,
-buttons, and asset keys but stalled on external artwork URLs, so remote cover
-art stays disabled. Activity updates are rate-limited to Discord's five per
-twenty seconds and coalesce into a trailing write; clears bypass the limiter.
+completion does not prove server acceptance. The payload uses the current
+track's artwork URL when one resolves and the bundled `app_icon` otherwise.
+Both the official client and Equibop's arRPC rewrite a raw `large_image` URL
+into an `mp:external/...` proxy path, so no bot token or external-asset upload
+is needed. URLs are normalized before deduplication: a scheme-less `//host`
+becomes `https:`, and anything that is not an `http(s)` URL with a host, or
+that exceeds Discord's 313-character asset-key limit, falls back to
+`app_icon`. `AudioSignal` caches resolved URLs per song and metadata; streamed
+tracks use the provider datasource synchronously, while local files get a
+three-second Deezer/iTunes/MusicBrainz budget. Embedded-only artwork still
+falls back to `app_icon`, because Discord accepts URLs rather than image
+bytes. Activity updates are rate-limited to Discord's five per twenty seconds
+and coalesce into a trailing write; clears bypass the limiter.
 `AudioSignal` refreshes presence on playback transitions, song/duration
 changes, RPC settings changes, and seeks (debounced 400 ms). Position-only
 playback-state ticks do not trigger RPC writes, and timestamps are quantized to

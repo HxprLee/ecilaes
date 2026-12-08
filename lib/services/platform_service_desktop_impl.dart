@@ -276,6 +276,7 @@ class PlatformServiceDesktopImpl implements PlatformService {
   @override
   Future<void> updatePresence(
     Song song, {
+    String? artworkUrl,
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,
@@ -283,6 +284,7 @@ class PlatformServiceDesktopImpl implements PlatformService {
   }) async {
     await DiscordRpcService().updatePresence(
       song,
+      artworkUrl: artworkUrl,
       isPlaying: isPlaying,
       startTimeStamp: startTimeStamp,
       endTimeStamp: endTimeStamp,

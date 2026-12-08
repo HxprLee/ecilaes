@@ -116,6 +116,7 @@ void main() {
     await service.init();
     await service.updatePresence(
       song,
+      artworkUrl: 'https://example.com/cover.jpg',
       startTimeStamp: 1700000000000,
       endTimeStamp: 1700000180000,
       buttons: [],
@@ -125,9 +126,8 @@ void main() {
     expect(activity.state, 'Test artist');
     expect(activity.timestamps?.start, 1700000000);
     expect(activity.timestamps?.end, 1700000180);
-    // External URLs can stall the client's SET_ACTIVITY handler.
-    expect(activity.largeAsset?.effectiveKey, 'app_icon');
-    expect(activity.largeAsset?.url, isNull);
+    expect(activity.largeAsset?.url, 'https://example.com/cover.jpg');
+    expect(activity.largeAsset?.key, isNull);
     await service.updatePresence(song, isPlaying: false, buttons: []);
     expect(rpc.activities.last.timestamps, isNull);
     await service.updatePresence(
@@ -135,6 +135,75 @@ void main() {
       buttons: [],
     );
     expect(rpc.activities.last.details, 'Next song');
+  });
+
+  test('unusable artwork falls back to the app icon', () async {
+    final rpc = FakeDiscord();
+    final service = DiscordRpcService.withClient(() => rpc);
+    addTearDown(service.dispose);
+    await service.init();
+
+    final unusable = <String?>[
+      null,
+      '',
+      'ftp://example.com/cover.jpg',
+      'not a url',
+      'https://example.com/${'x' * 400}.jpg',
+    ];
+    for (var i = 0; i < unusable.length; i++) {
+      await service.updatePresence(
+        Song(path: 'yt:invalid$i', title: 'Track $i', artist: 'Artist'),
+        artworkUrl: unusable[i],
+        buttons: [],
+      );
+      final asset = rpc.activities.last.largeAsset;
+      expect(asset?.effectiveKey, 'app_icon', reason: 'input: ${unusable[i]}');
+      expect(asset?.url, isNull);
+    }
+  });
+
+  test('protocol-relative artwork is normalized to https', () async {
+    final rpc = FakeDiscord();
+    final service = DiscordRpcService.withClient(() => rpc);
+    addTearDown(service.dispose);
+    await service.init();
+
+    await service.updatePresence(
+      song,
+      artworkUrl: '//example.com/cover.jpg',
+      buttons: [],
+    );
+    expect(
+      rpc.activities.last.largeAsset?.url,
+      'https://example.com/cover.jpg',
+    );
+  });
+
+  test('changed artwork republishes while identical artwork dedupes', () async {
+    final rpc = FakeDiscord();
+    final service = DiscordRpcService.withClient(() => rpc);
+    addTearDown(service.dispose);
+    await service.init();
+
+    await service.updatePresence(
+      song,
+      artworkUrl: 'https://example.com/a.jpg',
+      buttons: [],
+    );
+    await service.updatePresence(
+      song,
+      artworkUrl: 'https://example.com/a.jpg',
+      buttons: [],
+    );
+    expect(rpc.activities, hasLength(1));
+
+    await service.updatePresence(
+      song,
+      artworkUrl: 'https://example.com/b.jpg',
+      buttons: [],
+    );
+    expect(rpc.activities, hasLength(2));
+    expect(rpc.activities.last.largeAsset?.url, 'https://example.com/b.jpg');
   });
 
   test('reconnect replays an unchanged song on the new client', () async {

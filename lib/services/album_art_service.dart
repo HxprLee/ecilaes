@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
@@ -54,7 +55,7 @@ class AlbumArtService {
 
   // MusicBrainz requires a descriptive User-Agent
   static const String _userAgent =
-      'Ecilaes/1.0.0 ( https://github.com/lee/ecilaes )';
+      'Ecilaes/1.0.0 ( https://github.com/HxprLee/ecilaes )';
 
   /// Network timeout for each external artwork API call.
   static const Duration _httpTimeout = Duration(seconds: 10);
@@ -62,12 +63,32 @@ class AlbumArtService {
   Future<String?> getAlbumArtUrl(
     String artist,
     String album,
-    String songTitle,
-  ) async {
-    final cacheKey = '$artist - $album'.toLowerCase();
+    String songTitle, {
+    Duration timeout = _httpTimeout,
+  }) async {
+    // Album art is cached per album, so every track on a release shares one
+    // lookup. Untagged files carry no album, so fall back to the title —
+    // otherwise every song by the same artist would share the first cover.
+    final cacheAlbum = album.trim().isEmpty ? songTitle.trim() : album.trim();
+    final cacheKey = '${artist.trim()} - $cacheAlbum'.toLowerCase();
     final cached = _urlCache.get(cacheKey);
     if (cached != null) {
       return cached;
+    }
+
+    // The strategies below chain several requests; `timeout` caps the whole
+    // lookup, not each request, so a slow provider cannot starve the caller.
+    final deadline = DateTime.now().add(timeout);
+
+    Future<http.Response> fetch(Uri url, {Map<String, String>? headers}) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('AlbumArtService: budget exhausted', timeout);
+      }
+      final requestTimeout = remaining < _httpTimeout
+          ? remaining
+          : _httpTimeout;
+      return http.get(url, headers: headers).timeout(requestTimeout);
     }
 
     try {
@@ -79,7 +100,7 @@ class AlbumArtService {
       final deezerUrl = Uri.parse(
         'https://api.deezer.com/search?q=$deezerQuery&limit=1',
       );
-      final deezerResponse = await http.get(deezerUrl).timeout(_httpTimeout);
+      final deezerResponse = await fetch(deezerUrl);
 
       if (deezerResponse.statusCode == 200) {
         final data = json.decode(deezerResponse.body);
@@ -104,7 +125,7 @@ class AlbumArtService {
       final iTunesUrl = Uri.parse(
         'https://itunes.apple.com/search?term=$iTunesQuery&media=music&limit=1',
       );
-      final iTunesResponse = await http.get(iTunesUrl).timeout(_httpTimeout);
+      final iTunesResponse = await fetch(iTunesUrl);
 
       if (iTunesResponse.statusCode == 200) {
         final data = json.decode(iTunesResponse.body);
@@ -137,12 +158,10 @@ class AlbumArtService {
           'https://musicbrainz.org/ws/2/release/?query=$query&fmt=json',
         );
 
-        final searchResponse = await http
-            .get(
-              searchUrl,
-              headers: {'User-Agent': _userAgent},
-            )
-            .timeout(_httpTimeout);
+        final searchResponse = await fetch(
+          searchUrl,
+          headers: {'User-Agent': _userAgent},
+        );
         if (searchResponse.statusCode == 200) {
           final searchData = json.decode(searchResponse.body);
           final releases = searchData['releases'] as List?;
@@ -152,24 +171,20 @@ class AlbumArtService {
             var caaJsonUrl = Uri.parse(
               'https://coverartarchive.org/release/$mbid',
             );
-            var caaResponse = await http
-                .get(
-                  caaJsonUrl,
-                  headers: {'User-Agent': _userAgent},
-                )
-                .timeout(_httpTimeout);
+            var caaResponse = await fetch(
+              caaJsonUrl,
+              headers: {'User-Agent': _userAgent},
+            );
 
             if (caaResponse.statusCode == 307 ||
                 caaResponse.statusCode == 302 ||
                 caaResponse.statusCode == 301) {
               final location = caaResponse.headers['location'];
               if (location != null) {
-                caaResponse = await http
-                    .get(
-                      Uri.parse(location),
-                      headers: {'User-Agent': _userAgent},
-                    )
-                    .timeout(_httpTimeout);
+                caaResponse = await fetch(
+                  Uri.parse(location),
+                  headers: {'User-Agent': _userAgent},
+                );
               }
             }
 

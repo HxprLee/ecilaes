@@ -40,6 +40,7 @@ class PlatformServiceProxy implements PlatformService {
   @override
   Future<void> updatePresence(
     Song song, {
+    String? artworkUrl,
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,
@@ -48,6 +49,7 @@ class PlatformServiceProxy implements PlatformService {
     if (_delegate != null) {
       await _delegate!.updatePresence(
         song,
+        artworkUrl: artworkUrl,
         isPlaying: isPlaying,
         startTimeStamp: startTimeStamp,
         endTimeStamp: endTimeStamp,
