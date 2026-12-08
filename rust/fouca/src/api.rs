@@ -185,10 +185,9 @@ impl FoucaBridge {
     pub async fn open_stream(
         &self,
         video_id: String,
-        prefer_high_quality: bool,
         cache_path: String,
     ) -> anyhow::Result<u64> {
-        open_progressive_stream(video_id, prefer_high_quality, cache_path).await
+        open_progressive_stream(video_id, cache_path).await
     }
 
     /// Plays a progressive stream by its handle.
@@ -330,7 +329,6 @@ fn network_runtime() -> &'static tokio::runtime::Runtime {
 /// keeps working. Pass an empty string to skip the cache.
 pub async fn open_progressive_stream(
     video_id: String,
-    prefer_high_quality: bool,
     cache_path: String,
 ) -> anyhow::Result<u64> {
     let buffer = crate::stream::StreamBuffer::new();
@@ -338,7 +336,7 @@ pub async fn open_progressive_stream(
     // The resolution happens before the handle is handed out, so a refused
     // track never reaches the engine as a handle that cannot play.
     let info = crate::innertube::shared()
-        .stream(&video_id, prefer_high_quality)
+        .stream(&video_id)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
 
@@ -347,8 +345,8 @@ pub async fn open_progressive_stream(
     if let Some(total) = info.content_length {
         buffer.set_total(total);
     }
-    // The player says how loud the track is, so the engine can even the
-    // volume out.
+    // The player says how loud the track is, so the engine can undo the
+    // boost YouTube applied.
     buffer.set_loudness_db(info.loudness_db);
 
     let cache = if cache_path.is_empty() {
@@ -367,7 +365,7 @@ pub async fn open_progressive_stream(
     let inner_tube = crate::innertube::shared();
     let id = video_id.clone();
     network_runtime().spawn(async move {
-        crate::download::download(inner_tube, id, prefer_high_quality, info, buffer, cache).await;
+        crate::download::download(inner_tube, id, info, buffer, cache).await;
     });
 
     Ok(handle)
@@ -383,11 +381,10 @@ pub async fn open_progressive_stream(
 /// with YouTube's own reason.
 pub async fn download_to_file(
     video_id: String,
-    prefer_high_quality: bool,
     output_path: String,
 ) -> anyhow::Result<()> {
     let info = crate::innertube::shared()
-        .stream(&video_id, prefer_high_quality)
+        .stream(&video_id)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
 
@@ -405,15 +402,7 @@ pub async fn download_to_file(
     buffer.set_loudness_db(info.loudness_db);
 
     let inner_tube = crate::innertube::shared();
-    crate::download::download(
-        inner_tube,
-        video_id,
-        prefer_high_quality,
-        info,
-        buffer,
-        Some(cache),
-    )
-    .await;
+    crate::download::download(inner_tube, video_id, info, buffer, Some(cache)).await;
 
     // The cache writer renames the `.part` file only when the download
     // finished cleanly, so the file's presence is the success signal.

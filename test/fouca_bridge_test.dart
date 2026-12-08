@@ -244,7 +244,6 @@ void main() {
     try {
       await FoucaEngine.openStream(
         videoId: 'ecilaes-invalid-video-id',
-        preferHighQuality: false,
       );
     } catch (e) {
       caught = e;

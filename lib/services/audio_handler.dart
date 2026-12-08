@@ -678,12 +678,20 @@ class MyAudioHandler extends BaseAudioHandler {
   ///
   /// The normalisation gain is folded in as the `gainDb` slot, so the
   /// engine can apply it without a second call.
+  ///
+  /// A streamed track is skipped: the native engine already corrects
+  /// YouTube's loudness, and adding the target term on top of that would
+  /// be a second gain path. It is also the wrong gain — a stream carries
+  /// no ReplayGain tags, so `trackGain` is zero and the target term
+  /// would push a loud track straight past full scale.
   DspSettings _currentDsp() {
     final trackId = mediaItem.value?.id;
     var gainDb = 0.0;
-    if (_normalizationEnabled && trackId != null) {
+    if (_normalizationEnabled && trackId != null && !trackId.isStreaming) {
       var trackGain = _gainMap[trackId] ?? 0.0;
       if (trackGain.isNaN || trackGain.isInfinite) trackGain = 0;
+      // The target term is the offset from the reference loudness the
+      // track gain is measured against (-14 LUFS).
       gainDb = trackGain + (_normalizationTargetLufs + 14.0);
     }
 
@@ -1063,11 +1071,7 @@ class MyAudioHandler extends BaseAudioHandler {
 
       final file = await providerRegistry
           .streamService(source)
-          .downloadAudioToFile(
-            providerId,
-            downloadBase,
-            preferHighQuality: settingsSignal.preferHighQualityStream.value,
-          );
+          .downloadAudioToFile(providerId, downloadBase);
       _throwIfCancelled(token);
       if (file == null) {
         audioSignal.lastPlaybackError.value =
@@ -1121,7 +1125,6 @@ class MyAudioHandler extends BaseAudioHandler {
     try {
       return await streamService.openStream(
         providerId,
-        preferHighQuality: settingsSignal.preferHighQualityStream.value,
         cachePath: cachePath,
       );
     } on Exception catch (e) {

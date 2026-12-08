@@ -49,8 +49,8 @@ pub struct StreamBuffer {
     arrived: Condvar,
     /// The track's loudness in dB, once the player answered.
     ///
-    /// The engine uses it to even the volume out, so a quiet track is not
-    /// quieter than a loud one.
+    /// The engine uses it to undo the boost YouTube applied, so the track
+    /// arrives at the same level as the local library.
     loudness_db: Mutex<Option<f64>>,
 }
 
@@ -70,6 +70,7 @@ impl StreamBuffer {
     pub fn loudness_db(&self) -> Option<f64> {
         self.loudness_db.lock().ok().and_then(|v| *v)
     }
+
     /// Announces the total size, so the decoder knows the track's length.
     pub fn set_total(&self, total: u64) {
         if let Ok(mut b) = self.bytes.lock() {

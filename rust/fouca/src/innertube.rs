@@ -159,7 +159,11 @@ pub struct StreamInfo {
     /// `AAC` or `Opus`.
     pub codec: String,
     pub bitrate: Option<i64>,
-    /// The track's loudness, so the engine can even the volume out.
+    /// The boost YouTube applied to the encoded audio, in dB.
+    ///
+    /// The stream arrives with this gain already baked in, so the engine
+    /// has to undo it to bring the track back to YouTube's loudness
+    /// target.
     pub loudness_db: Option<f64>,
     pub duration_ms: Option<u64>,
     /// When the link stops working.
@@ -338,11 +342,7 @@ impl InnerTube {
     ///
     /// Tries two clients before giving up, because a bot check usually
     /// clears with a fresh visitor id.
-    pub async fn stream(
-        &self,
-        video_id: &str,
-        prefer_high_quality: bool,
-    ) -> Result<StreamInfo, String> {
+    pub async fn stream(&self, video_id: &str) -> Result<StreamInfo, String> {
         if let Ok(cache) = self.stream_cache.read() {
             if let Some(cached) = cache.get(video_id) {
                 if cached.is_fresh() {
@@ -374,7 +374,7 @@ impl InnerTube {
                 }
             };
 
-            let Some(info) = pick_stream(&response, client, prefer_high_quality) else {
+            let Some(info) = pick_stream(&response, client) else {
                 reasons.push(format!("{}: no playable stream found", client.name));
                 continue;
             };
@@ -432,12 +432,12 @@ impl InnerTube {
 
 /// Picks the best audio format out of a player answer.
 ///
-/// AAC in an MP4 comes first, because the decoder plays it everywhere;
-/// Opus in a WebM is the fallback.
+/// The best AAC in an MP4 wins, because the decoder plays it everywhere.
+/// Opus in a WebM is only a last resort: the decoder has no Opus codec, so
+/// a WebM would be a track that cannot play.
 pub fn pick_stream(
     response: &Value,
     client: &YouTubeClient,
-    prefer_high_quality: bool,
 ) -> Option<StreamInfo> {
     let streaming = response.get("streamingData")?;
     let lifetime = streaming
@@ -471,7 +471,8 @@ pub fn pick_stream(
         })
         .unwrap_or_default();
 
-    // AAC first, then the higher bitrate.
+    // AAC in an MP4 first, because the decoder plays it everywhere, then
+    // the higher bitrate.
     audio.sort_by_key(|f| {
         let is_mp4 = f
             .get("mimeType")
@@ -482,17 +483,25 @@ pub fn pick_stream(
         (if is_mp4 { 1 } else { 0 }, bitrate)
     });
 
-    let format = if prefer_high_quality {
-        audio.last()
-    } else {
-        audio.iter().find(|f| {
+    // The best AAC stream, which is the best the decoder can play.
+    //
+    // YouTube offers a 48 kbps HE-AAC stream next to the 128 kbps AAC-LC
+    // one. The HE-AAC stream is decoded without SBR, so everything above
+    // ~11 kHz is thrown away — that is the "low quality" the user hears.
+    // The highest-bitrate AAC is the right pick either way.
+    //
+    // Opus in a WebM is never picked: the decoder has no Opus codec, so
+    // choosing one would produce a track that cannot play. It is only
+    // reached when YouTube offers no AAC at all.
+    let format = audio
+        .iter()
+        .rfind(|f| {
             f.get("mimeType")
                 .and_then(|m| m.as_str())
                 .unwrap_or_default()
                 .starts_with("audio/mp4")
         })
-        .or_else(|| audio.first())
-    }?;
+        .or_else(|| audio.last())?;
 
     let url = format.get("url").and_then(|u| u.as_str())?.to_string();
     let mime = format
@@ -577,33 +586,62 @@ mod tests {
             }
         });
 
-        let info = pick_stream(&response, &YouTubeClient::VISION_OS, false).expect("a stream");
+        let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
         assert_eq!(info.codec, "AAC");
         assert_eq!(info.url, "https://example.test/aac");
     }
 
+    /// The picker has to take the *highest* AAC bitrate.
+    ///
+    /// YouTube offers a 48 kbps HE-AAC stream next to the 128 kbps
+    /// AAC-LC one. The HE-AAC stream is decoded without SBR, so
+    /// everything above ~11 kHz is thrown away — the "low quality" the
+    /// user heard. Picking the lowest bitrate made every stream that.
     #[test]
-    fn the_stream_picker_takes_the_highest_bitrate_when_asked() {
+    fn the_stream_picker_takes_the_highest_aac_bitrate() {
         let response = json!({
             "streamingData": {
                 "expiresInSeconds": 21540,
                 "adaptiveFormats": [
                     {
-                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                        "url": "https://example.test/low",
-                        "bitrate": 128000
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "url": "https://example.test/he-aac",
+                        "bitrate": 50152
                     },
                     {
                         "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                        "url": "https://example.test/high",
-                        "bitrate": 256000
+                        "url": "https://example.test/aac",
+                        "bitrate": 130677
                     }
                 ]
             }
         });
 
-        let info = pick_stream(&response, &YouTubeClient::VISION_OS, true).expect("a stream");
-        assert_eq!(info.url, "https://example.test/high");
+        let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
+        assert_eq!(info.url, "https://example.test/aac");
+        assert_eq!(info.bitrate, Some(130677));
+    }
+
+    /// A WebM is only a last resort, because the decoder has no Opus
+    /// codec — a WebM would be a track that cannot play.
+    #[test]
+    fn the_stream_picker_falls_back_to_a_webm_only_without_aac() {
+        let response = json!({
+            "streamingData": {
+                "expiresInSeconds": 21540,
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "url": "https://example.test/opus",
+                        "bitrate": 136544
+                    }
+                ]
+            }
+        });
+
+        let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
+        assert_eq!(info.codec, "Opus");
+        assert_eq!(info.url, "https://example.test/opus");
     }
 
     #[test]
@@ -622,13 +660,13 @@ mod tests {
             }
         });
 
-        let info = pick_stream(&response, &YouTubeClient::VISION_OS, false).expect("a stream");
+        let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
         assert_eq!(info.loudness_db, Some(-8.5));
     }
 
     #[test]
     fn a_response_without_a_stream_has_no_pick() {
         let response = json!({ "playabilityStatus": { "status": "OK" } });
-        assert!(pick_stream(&response, &YouTubeClient::VISION_OS, false).is_none());
+        assert!(pick_stream(&response, &YouTubeClient::VISION_OS).is_none());
     }
 }

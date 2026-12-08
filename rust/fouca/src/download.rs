@@ -83,12 +83,11 @@ pub fn check_size(known: Option<u64>, incoming: Option<u64>) -> SizeVerdict {
 pub fn spawn_download(
     inner_tube: Arc<InnerTube>,
     video_id: String,
-    prefer_high_quality: bool,
     info: StreamInfo,
     buffer: Arc<StreamBuffer>,
 ) {
     tokio::spawn(async move {
-        download(inner_tube, video_id, prefer_high_quality, info, buffer, None).await;
+        download(inner_tube, video_id, info, buffer, None).await;
     });
 }
 
@@ -103,6 +102,14 @@ pub struct CacheWriter {
     /// The bytes land in a `.part` file first, so a half-written file is
     /// never mistaken for a complete one.
     final_path: std::path::PathBuf,
+    /// The boost YouTube applied to the encoded audio, in dB.
+    ///
+    /// It travels next to the cached file, because the engine has to undo
+    /// that boost on every play — and a cached file arrives through the
+    /// file path, where the player answer is long gone. Without the
+    /// sidecar the same track would play 6 dB louder from the cache than
+    /// it does while it is downloading.
+    loudness_db: Option<f64>,
 }
 
 impl CacheWriter {
@@ -115,7 +122,13 @@ impl CacheWriter {
         Ok(Self {
             writer: BufWriter::new(File::create(&part_path)?),
             final_path: path.to_path_buf(),
+            loudness_db: None,
         })
+    }
+
+    /// Remembers the boost YouTube applied to the encoded audio.
+    pub fn set_loudness_db(&mut self, loudness_db: Option<f64>) {
+        self.loudness_db = loudness_db;
     }
 
     fn write(&mut self, chunk: &[u8]) -> bool {
@@ -127,6 +140,28 @@ impl CacheWriter {
         let _ = self.writer.flush();
         let part_path = self.final_path.with_extension("part");
         let _ = std::fs::rename(&part_path, &self.final_path);
+        self.write_loudness_sidecar();
+    }
+
+    /// Writes the loudness next to the cached file.
+    ///
+    /// The sidecar is a plain text file with one number in it. It is
+    /// written next to the audio, so the engine can find it from the path
+    /// alone and undo YouTube's boost on a cached track as well.
+    ///
+    /// A failure here is not fatal: the track still plays, it just plays
+    /// at the level the encoded audio carries.
+    fn write_loudness_sidecar(&self) {
+        let Some(loudness_db) = self.loudness_db else {
+            return;
+        };
+        let path = loudness_sidecar_path(&self.final_path);
+        if let Err(e) = std::fs::write(&path, format!("{loudness_db}\n")) {
+            eprintln!(
+                "fouca: could not write the loudness sidecar {}: {e}",
+                path.display()
+            );
+        }
     }
 
     /// Throws the half-written file away.
@@ -136,12 +171,33 @@ impl CacheWriter {
     }
 }
 
+/// The path of the loudness sidecar that belongs to a cached audio file.
+///
+/// The extension is added to the whole file name, so a cached
+/// `abc123.audio` gets the sidecar `abc123.loudness`.
+pub fn loudness_sidecar_path(audio_path: &std::path::Path) -> std::path::PathBuf {
+    audio_path.with_extension("loudness")
+}
+
+/// Reads the loudness that was saved next to a cached audio file.
+///
+/// Returns `None` when there is no sidecar or it cannot be read, so a
+/// missing sidecar means "no correction", not a failure.
+pub fn read_loudness_sidecar(audio_path: &std::path::Path) -> Option<f64> {
+    let path = loudness_sidecar_path(audio_path);
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// The whole song, a chunk at a time, into the buffer the decoder reads
 /// from.
 pub async fn download(
     inner_tube: Arc<InnerTube>,
     video_id: String,
-    prefer_high_quality: bool,
     mut info: StreamInfo,
     buffer: Arc<StreamBuffer>,
     mut cache: Option<CacheWriter>,
@@ -150,6 +206,12 @@ pub async fn download(
     let mut total: Option<u64> = None;
     let mut refreshes = 0;
     let mut stalls = 0;
+
+    // The boost YouTube applied travels with the file, so the engine can
+    // undo it when the cached track is played back.
+    if let Some(writer) = cache.as_mut() {
+        writer.set_loudness_db(info.loudness_db);
+    }
 
     loop {
         let mut fetched = None;
@@ -179,11 +241,8 @@ pub async fn download(
             if refreshes < MAX_REFRESHES {
                 refreshes += 1;
                 inner_tube.invalidate_stream(&video_id).await;
-                let fresh = tokio::time::timeout(
-                    STREAM_TIMEOUT,
-                    inner_tube.stream(&video_id, prefer_high_quality),
-                )
-                .await;
+                let fresh = tokio::time::timeout(STREAM_TIMEOUT, inner_tube.stream(&video_id))
+                    .await;
                 if let Ok(Ok(fresh)) = fresh {
                     // Two different files must never be spliced together, so
                     // the format has to match.
@@ -307,5 +366,71 @@ mod tests {
     #[test]
     fn the_chunk_size_is_a_megabyte() {
         assert_eq!(DOWNLOAD_CHUNK, 1024 * 1024);
+    }
+
+    /// The loudness has to survive the trip to the disk and back.
+    ///
+    /// A cached track arrives through the file path, where the player
+    /// answer is long gone. Without the sidecar the same track would play
+    /// 6 dB louder from the cache than it does while it is downloading.
+    #[test]
+    fn the_loudness_survives_a_cache_round_trip() {
+        let dir = std::env::temp_dir().join("fouca_loudness_sidecar_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        std::fs::write(&audio, b"not really audio").expect("the file should write");
+
+        let mut writer = CacheWriter::create(&audio).expect("the writer should open");
+        writer.set_loudness_db(Some(6.69));
+        writer.finish();
+
+        assert_eq!(
+            read_loudness_sidecar(&audio),
+            Some(6.69),
+            "the loudness must be readable next to the cached file"
+        );
+
+        // The sidecar sits next to the audio, not on top of it.
+        assert!(audio.exists(), "the cached audio must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file without a sidecar has no correction.
+    ///
+    /// A missing sidecar means "the engine does not know a boost", not a
+    /// failure — the track still plays, at the level the audio carries.
+    #[test]
+    fn a_file_without_a_sidecar_has_no_loudness() {
+        let dir = std::env::temp_dir().join("fouca_loudness_missing_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        std::fs::write(&audio, b"not really audio").expect("the file should write");
+
+        assert_eq!(read_loudness_sidecar(&audio), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sidecar that cannot be read must not break the playback.
+    ///
+    /// A half-written or corrupt file has to read as "no correction",
+    /// because a broken sidecar must never cost the user their track.
+    #[test]
+    fn a_broken_sidecar_reads_as_no_loudness() {
+        let dir = std::env::temp_dir().join("fouca_loudness_broken_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        std::fs::write(&audio, b"not really audio").expect("the file should write");
+
+        for content in ["", "   ", "not a number", "NaN", "inf"] {
+            std::fs::write(loudness_sidecar_path(&audio), content).expect("the sidecar should write");
+            assert_eq!(
+                read_loudness_sidecar(&audio),
+                None,
+                "the sidecar {content:?} must read as no correction"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

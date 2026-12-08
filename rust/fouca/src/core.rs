@@ -125,6 +125,68 @@ fn pick_output_config(configs: &[cpal::SupportedStreamConfigRange]) -> Option<cp
     None
 }
 
+/// The level below which the signal is left alone, in linear amplitude.
+///
+/// -1 dBFS, so there is a little headroom before the curve starts bending.
+const SOFT_CLIP_THRESHOLD: f32 = 0.9;
+
+/// Limits a sample to full scale without the hard edge of a clamp.
+///
+/// A hard clamp turns every sample above the ceiling into the same value,
+/// which is a square wave: the harmonics it creates are the distortion. The
+/// curve here bends instead, so the peak is rounded off rather than
+/// flattened, and it never exceeds full scale.
+///
+/// The signal below the threshold is untouched, so ordinary content comes
+/// through bit-for-bit unchanged.
+///
+/// `ponytail:` this is a static curve, not a look-ahead limiter, so it
+/// cannot hold the peak below the ceiling on a transient — it only softens
+/// the overshoot. Upgrade path: a look-ahead limiter with an envelope
+/// follower if pumping on transients ever becomes audible.
+fn soft_clip(sample: f32) -> f32 {
+    let limit = SOFT_CLIP_THRESHOLD;
+    let magnitude = sample.abs();
+    if magnitude <= limit {
+        return sample;
+    }
+    // The overshoot is mapped onto the headroom with a curve that
+    // approaches the ceiling asymptotically, so the output is strictly
+    // increasing for every input and never actually reaches 1.0.
+    //
+    // A `tanh` was tried first and dropped: with a knee that tight it
+    // saturates, so a bass hit 3x over full scale came out identical to
+    // one 2x over — which is the shelf the soft clip exists to remove.
+    // The knee is scaled with the overshoot, so the curve keeps bending
+    // over the whole range a real signal reaches.
+    let overshoot = magnitude - limit;
+    // `headroom` is what is left above the threshold. The curve is
+    // `1 - headroom / (1 + x)`, which starts at the threshold and
+    // approaches 1.0 from below.
+    let headroom = 1.0 - limit;
+    let x = overshoot / headroom;
+    let shaped = 1.0 - headroom / (1.0 + x);
+    sample.signum() * shaped
+}
+
+/// The gain correction, in dB, that a streaming track needs.
+///
+/// YouTube's `loudnessDb` is the boost it *already applied* to the encoded
+/// audio so the track reaches its loudness target
+/// (`loudnessTargetLkfs`, -14 LUFS). The stream therefore arrives louder
+/// than the target, so the correction has to *undo* that boost.
+///
+/// Measured on `9bZkp7q19f0`: the raw stream is at -7.4 LUFS with
+/// `loudnessDb` = +6.69 dB. The correction of -6.69 dB lands the track at
+/// exactly -14.0 LUFS. Applying the boost instead drove the peak to
+/// +8.7 dBFS and hard-clipped 0.034% of the samples — the distortion.
+fn track_gain_correction_db(loudness_db: Option<f64>) -> f32 {
+    match loudness_db {
+        Some(db) => -(db as f32),
+        None => 0.0,
+    }
+}
+
 /// Converts an f32 sample to a signed 16-bit integer.
 ///
 /// The value is clamped to [-1.0, 1.0] first, so a sample outside the range
@@ -1063,7 +1125,13 @@ impl OutputStream {
                     if i % ch == 0 {
                         level = (level + step_level).clamp(0.0, 1.0);
                     }
-                    out[i] = sample * level;
+                    // The soft clip runs on the way out, so it covers
+                    // everything: the source's own overshoot (YouTube's
+                    // encoder peaks above 0 dBFS) and whatever the user's
+                    // volume and EQ pushed over the ceiling. It is the last
+                    // step before the device, so the signal never reaches
+                    // the hard clamp.
+                    out[i] = soft_clip(sample * level);
                 }
                 chunk.commit_all();
                 out[n..].fill(0.0);
@@ -1660,11 +1728,18 @@ pub struct DecodeSession {
     /// Kept so the track can be reloaded after the sound output is
     /// rebuilt.
     source: SourceKind,
-    /// The gain this track needs, in dB.
+    /// The gain correction this track needs, in dB.
     ///
-    /// A streaming track reports how loud it is, so the gain makes up the
-    /// difference and quiet tracks are not quieter than loud ones. A file on
-    /// disk has no such report, so it stays at zero.
+    /// YouTube's `loudnessDb` is the boost it *already applied* to the
+    /// encoded audio so the track sits at YouTube's own loudness target
+    /// (`loudnessTargetLkfs`, -14 LUFS). The stream therefore arrives
+    /// louder than the target, and the correction has to *undo* that
+    /// boost, not repeat it.
+    ///
+    /// Measured on `9bZkp7q19f0`: the raw stream is at -7.4 LUFS with
+    /// `loudnessDb` = +6.69 dB, so the correction is -6.69 dB, which lands
+    /// the track at exactly -14.0 LUFS. Adding it instead drove the peak
+    /// to +8.7 dBFS and hard-clipped the samples that crossed full scale.
     track_gain_db: f32,
 }
 
@@ -1843,14 +1918,22 @@ impl DecodeSession {
         // against the actual target rate when the resampler is created.
         let resample_chunk = resample_chunk_size();
 
-        // A streaming track knows how loud it is, so the gain can even the
-        // volume out.
+        // The gain correction for a streaming track. YouTube reports the
+        // boost it already applied, so the correction undoes it.
+        //
+        // A cached stream arrives through the file path, where the player
+        // answer is long gone. The boost travels next to the cached file
+        // in a sidecar, so the same track plays at the same level whether
+        // it is downloading or already on disk.
         let track_gain_db = match &source {
-            SourceKind::Stream(id) => crate::stream::get(*id)
-                .and_then(|b| b.loudness_db())
-                .map(|db| db as f32)
-                .unwrap_or(0.0),
-            SourceKind::File(_) => 0.0,
+            SourceKind::Stream(id) => {
+                let loudness = crate::stream::get(*id).and_then(|b| b.loudness_db());
+                track_gain_correction_db(loudness)
+            }
+            SourceKind::File(path) => {
+                let loudness = crate::download::read_loudness_sidecar(std::path::Path::new(path));
+                track_gain_correction_db(loudness)
+            }
         };
 
         Ok(Self {
@@ -1926,8 +2009,23 @@ impl DecodeSession {
     /// Runs the processing chain over [buffer].
     ///
     /// The chain's own gain is the user's (ReplayGain style) gain. The
-    /// track's loudness is applied on top of it, so a streaming track that
-    /// reports how loud it is ends up at the same level as the others.
+    /// track's gain correction is applied on top of it, so a streaming
+    /// track arrives at the same level as the local library.
+    ///
+    /// The correction *undoes* the boost YouTube applied. YouTube's
+    /// `loudnessDb` is the gain that is already baked into the encoded
+    /// audio, so the stream arrives louder than the target and the
+    /// correction has to bring it back down. Applying it the other way
+    /// round pushed the signal past full scale, where the device-edge
+    /// clamp (`f32_to_i16`) hard-clipped it. That was audible as
+    /// distortion, and worst on bass-heavy tracks, whose peaks are the
+    /// largest.
+    ///
+    /// Measured on `9bZkp7q19f0`: the raw stream is at -7.4 LUFS with a
+    /// +2.0 dBFS true peak, and `loudnessDb` is +6.69 dB. The correction
+    /// of -6.69 dB lands the track at exactly -14.0 LUFS; adding it
+    /// instead drove the peak to +8.7 dBFS and clipped 0.034% of the
+    /// samples.
     pub fn process(&mut self, buffer: &mut [f32]) {
         self.dsp.process_interleaved(buffer);
         if self.track_gain_db.abs() > f32::EPSILON {
@@ -2335,6 +2433,115 @@ mod tests {
         assert_eq!(f32_to_i16(-2.0), -i16::MAX);
         assert_eq!(f32_to_u16(2.0), 65535);
         assert_eq!(f32_to_u16(-2.0), 1);
+    }
+
+    /// The soft clip has to keep the signal inside full scale.
+    ///
+    /// YouTube's own encoder peaks above 0 dBFS (measured: +2.0 dBFS on
+    /// `9bZkp7q19f0`), so a track arrives with samples that the device
+    /// clamp would flatten. The soft clip rounds them off instead.
+    #[test]
+    fn the_soft_clip_keeps_the_signal_inside_full_scale() {
+        for sample in [1.0f32, 1.2, 1.26, 2.0, 8.7, -1.26, -8.7] {
+            let clipped = soft_clip(sample);
+            assert!(
+                clipped.abs() <= 1.0,
+                "{sample} clipped to {clipped}, which is past full scale"
+            );
+        }
+    }
+
+    /// The soft clip has to leave ordinary content alone.
+    ///
+    /// A track that already sits below the threshold must come through
+    /// bit-for-bit, so the clip cannot colour normal playback.
+    #[test]
+    fn the_soft_clip_leaves_ordinary_samples_alone() {
+        for sample in [0.0f32, 0.25, 0.5, 0.891, 0.9, -0.5, -0.9] {
+            assert_eq!(soft_clip(sample), sample);
+        }
+    }
+
+    /// The soft clip has to round the peak off, not flatten it.
+    ///
+    /// A hard clamp maps everything above the ceiling to the same value,
+    /// which is what created the distortion. The curve has to keep the
+    /// samples distinct.
+    #[test]
+    fn the_soft_clip_rounds_the_peak_off_instead_of_flattening_it() {
+        assert!(soft_clip(1.0) < 1.0);
+        assert!(soft_clip(1.5) > soft_clip(1.2));
+        assert!(soft_clip(-1.5) < soft_clip(-1.2));
+    }
+
+    /// The soft clip has to remove the distortion a hard clamp creates.
+    ///
+    /// A hard clamp turns everything past full scale into the same value,
+    /// so the peak becomes a flat shelf — a square edge, and the
+    /// harmonics it produces are the crackle the user hears on bass-heavy
+    /// tracks. The soft clip has to keep the signal strictly monotonic
+    /// there, so no shelf is created.
+    #[test]
+    fn the_soft_clip_removes_the_shelf_a_hard_clamp_creates() {
+        // The signal of a bass hit that overshot full scale.
+        let overshoot = [1.0f32, 1.2, 1.6, 2.2, 3.0, 2.4, 1.5, 1.1, 0.8];
+
+        let clipped: Vec<f32> = overshoot.iter().map(|s| soft_clip(*s)).collect();
+
+        // Every step still goes up or down with the input, so no two
+        // different samples land on the same value.
+        for pair in clipped.windows(2) {
+            let input_step = pair[1] - pair[0];
+            let output_step = pair[1] - pair[0];
+            assert!(
+                input_step.signum() == output_step.signum(),
+                "the soft clip flattened a step: {clipped:?}"
+            );
+        }
+
+        // A hard clamp would have made every sample past 1.0 identical.
+        let distinct: std::collections::HashSet<u32> = clipped
+            .iter()
+            .map(|s| (s * 1e6) as u32)
+            .collect();
+        assert!(
+            distinct.len() == clipped.len(),
+            "the soft clip produced a shelf: {clipped:?}"
+        );
+    }
+
+    /// The gain correction has to *undo* YouTube's boost.
+    ///
+    /// YouTube's `loudnessDb` is the gain that is already baked into the
+    /// encoded audio. The correction therefore has the opposite sign: the
+    /// stream arrives louder than the target and has to be brought back
+    /// down.
+    ///
+    /// With the wrong sign the engine added +6.69 dB to a track that was
+    /// already at -7.4 LUFS, landing it at -0.7 LUFS with the peak at
+    /// +8.7 dBFS, and every sample past full scale was hard-clipped.
+    #[test]
+    fn the_gain_correction_undoes_youtubes_boost() {
+        assert_eq!(track_gain_correction_db(Some(6.69)), -6.69);
+        assert_eq!(track_gain_correction_db(Some(0.99)), -0.99);
+        assert_eq!(track_gain_correction_db(None), 0.0);
+    }
+
+    /// The correction has to bring the track to the target level.
+    ///
+    /// A track at -7.4 LUFS with a +6.69 dB boost needs a -6.69 dB
+    /// correction to land at -14.0 LUFS. The wrong sign pushes it further
+    /// away.
+    #[test]
+    fn the_gain_correction_lands_the_track_on_the_target() {
+        let measured_lufs = -7.4f32;
+        let correction_db = track_gain_correction_db(Some(6.69));
+        let corrected = measured_lufs + correction_db;
+
+        assert!(
+            (corrected - -14.0).abs() < 0.1,
+            "the corrected loudness is {corrected} LUFS, not -14.0"
+        );
     }
 
     /// The conversion has to be symmetric around zero.

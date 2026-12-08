@@ -361,7 +361,6 @@ fn wire__crate__api__FoucaBridge_open_stream_impl(
                 flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FoucaBridge>,
             >>::sse_decode(&mut deserializer);
             let api_video_id = <String>::sse_decode(&mut deserializer);
-            let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
             let api_cache_path = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
@@ -387,7 +386,6 @@ fn wire__crate__api__FoucaBridge_open_stream_impl(
                         let output_ok = crate::api::FoucaBridge::open_stream(
                             &*api_that_guard,
                             api_video_id,
-                            api_prefer_high_quality,
                             api_cache_path,
                         )
                         .await?;
@@ -1130,18 +1128,13 @@ fn wire__crate__api__download_to_file_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_video_id = <String>::sse_decode(&mut deserializer);
-            let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
             let api_output_path = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = crate::api::download_to_file(
-                            api_video_id,
-                            api_prefer_high_quality,
-                            api_output_path,
-                        )
-                        .await?;
+                        let output_ok =
+                            crate::api::download_to_file(api_video_id, api_output_path).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1173,18 +1166,14 @@ fn wire__crate__api__open_progressive_stream_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_video_id = <String>::sse_decode(&mut deserializer);
-            let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
             let api_cache_path = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = crate::api::open_progressive_stream(
-                            api_video_id,
-                            api_prefer_high_quality,
-                            api_cache_path,
-                        )
-                        .await?;
+                        let output_ok =
+                            crate::api::open_progressive_stream(api_video_id, api_cache_path)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,

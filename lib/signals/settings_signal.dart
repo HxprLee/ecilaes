@@ -124,8 +124,6 @@ class SettingsSignal {
   final reverbMix = signal<double>(0.3);
   final reverbRoomSize = signal<double>(0.5);
   final reverbDamping = signal<double>(0.5);
-  /// Whether the native resolver should ask for the highest bitrate.
-  final preferHighQualityStream = signal<bool>(false);
 
   // Last.fm integration
   final lastFmSessionKey = signal<String?>(null);
@@ -294,8 +292,6 @@ class SettingsSignal {
     reverbMix.value = prefs.getDouble('reverbMix') ?? 0.3;
     reverbRoomSize.value = prefs.getDouble('reverbRoomSize') ?? 0.5;
     reverbDamping.value = prefs.getDouble('reverbDamping') ?? 0.5;
-    preferHighQualityStream.value =
-        prefs.getBool('preferHighQualityStream') ?? false;
 
     final eqGains = prefs.getStringList('eqGainsDb');
     if (eqGains != null) {
@@ -716,13 +712,6 @@ class SettingsSignal {
     reverbDamping.value = value.clamp(0.0, 1.0);
     final prefs = await _getPrefs();
     await prefs.setDouble('reverbDamping', reverbDamping.value);
-  }
-
-  /// Sets whether the native resolver asks for the highest bitrate.
-  Future<void> updatePreferHighQualityStream(bool value) async {
-    preferHighQualityStream.value = value;
-    final prefs = await _getPrefs();
-    await prefs.setBool('preferHighQualityStream', value);
   }
 
   Future<void> updateDiscordListenButton(bool value) async {

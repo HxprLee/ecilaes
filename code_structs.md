@@ -230,7 +230,6 @@ extension StringExt on String {
 | `reverbMix` | `Signal<double>` | `reverbMix` |
 | `reverbRoomSize` | `Signal<double>` | `reverbRoomSize` |
 | `reverbDamping` | `Signal<double>` | `reverbDamping` |
-| `preferHighQualityStream` | `Signal<bool>` | `preferHighQualityStream` |
 | `playbackSpeed` | `Signal<double>` | `playbackSpeed` |
 | `playbackPitch` | `Signal<double>` | `playbackPitch` |
 | `syncPitchWithSpeed` | `Signal<bool>` | `syncPitchWithSpeed` |
@@ -240,6 +239,11 @@ engine before the first track loads.
 
 > There is **no `playbackEngine` setting** — the engine is not selectable.
 > fouca is the only one, and every capability is always honoured.
+
+> There is **no `preferHighQualityStream` setting** — it was retired. The
+> native resolver always takes the highest-bitrate AAC the decoder can
+> play, so there was nothing left to toggle. It defaulted to `false` and
+> had no UI anywhere.
 
 An `effect()` in `audio_signal.dart` pushes the crossfade and the
 DSP settings into the handler whenever they change. There is no UI for
@@ -333,7 +337,6 @@ abstract class StreamingStreamService {
   // caller falls back to the full download.
   Future<ProgressiveStream?> openStream(
     String id, {
-    required bool preferHighQuality,
     String cachePath = '',
   }) async => null;
 }
@@ -343,10 +346,16 @@ abstract class StreamingStreamService {
 plays it. `YoutubeStreamService` implements it through the native
 InnerTube client.
 
+> There is **no quality argument**. The provider always resolves its best
+> *playable* format — for YouTube that is the highest-bitrate AAC, because
+> the 48 kbps HE-AAC stream is decoded without SBR and loses everything
+> above ~11 kHz.
+
 ### 4.4 `AudioCacheService` cache paths
 
 ```
 <appSupport>/ecilaes_cache/songs/<SongSource.name>/<providerId>.audio
+<appSupport>/ecilaes_cache/songs/<SongSource.name>/<providerId>.loudness
 ```
 
 - `songs/youtubeMusic/` — YouTube Music cached streams
@@ -354,6 +363,14 @@ InnerTube client.
 The progressive path writes to the same location. The Rust downloader
 writes a `<providerId>.part` file first and renames it once the track is
 complete, so a half-written file is never mistaken for a cached one.
+
+The **`.loudness` sidecar** holds the boost YouTube applied to the encoded
+audio (one number, in dB). A cached track arrives through the *file*
+path, where the player answer is long gone, so the sidecar is what lets
+the engine undo that boost — without it the same track would play ~6 dB
+louder from the cache than it does while it is downloading. The sidecar is
+written by the Rust `CacheWriter`. `clearAudioCache` removes the whole
+`songs` directory, so the sidecars go with it.
 
 > The `songs/soundcloud/` folder may still exist on users' disks from
 > older versions. `clearAll` no longer touches it — a one-off cleanup is
@@ -369,12 +386,10 @@ class FoucaEngine {
   static Future<FoucaEngine?> create();          // null when the native lib is missing
   static Future<int> openStream({                // progressive stream handle
     required String videoId,
-    required bool preferHighQuality,
     String cachePath = '',
   });
   static Future<void> downloadToFile({           // straight to disk
     required String videoId,
-    required bool preferHighQuality,
     required String outputPath,
   });
 
@@ -438,8 +453,8 @@ The Dart facade over the Rust engine, built on `flutter_rust_bridge`.
 | `setCrossfade(duration)` | Sets the crossfade length. Zero means gapless. |
 | `loadStream(handle)` | Plays a progressive stream by its handle. |
 | `queueNext(path)` | Pre-loads the next track so the engine can crossfade into it. |
-| `FoucaEngine.openStream(videoId, preferHighQuality, cachePath)` (static) | Opens a progressive stream and returns its handle. The resolution is awaited, so a refused track throws with the native reason. `cachePath` is where the finished file is written. |
-| `FoucaEngine.downloadToFile(videoId, preferHighQuality, outputPath)` (static) | Downloads a track straight to disk. Replaces the old `yt-dlp` path. |
+| `FoucaEngine.openStream(videoId, cachePath)` (static) | Opens a progressive stream and returns its handle. The resolution is awaited, so a refused track throws with the native reason. `cachePath` is where the finished file is written. |
+| `FoucaEngine.downloadToFile(videoId, outputPath)` (static) | Downloads a track straight to disk. Replaces the old `yt-dlp` path. |
 | `readTags(path)` (static) | Reads tags without loading the track. |
 | `readCover(path)` (static) | Reads embedded cover art bytes. |
 | `stateStream` / `positionStream` / `durationStream` / `completedStream` / `metadataStream` / `errorStream` | Native event streams. `errorStream` carries the native reason. |
@@ -453,11 +468,11 @@ there is none.
 
 | Module | Responsibility |
 |---|---|
-| `core.rs` | The engine worker, the decode session, the cpal output (multi-format: f32/i16/u16), the lock-free ring, the crossfade mixer, the device recovery. Also `resolve_channels` (asks the decoder when the container does not state the channel count), `remap_channels` (converts the track's layout to the device's), `resolve_sample_rate` (prefers the decoder's `SignalSpec` rate over the container's) and `ensure_resampler` (reads `rubato`'s real chunk size back instead of assuming it). |
+| `core.rs` | The engine worker, the decode session, the cpal output (multi-format: f32/i16/u16), the lock-free ring, the crossfade mixer, the device recovery. Also `resolve_channels` (asks the decoder when the container does not state the channel count), `remap_channels` (converts the track's layout to the device's), `resolve_sample_rate` (prefers the decoder's `SignalSpec` rate over the container's) and `ensure_resampler` (reads `rubato`'s real chunk size back instead of assuming it). Also `soft_clip` (the last stage before the device — it keeps the signal inside full scale without the hard edge a clamp would give it) and `track_gain_correction_db` (negates YouTube's `loudnessDb`, which is a boost that was *already applied* to the encoded audio). |
 | `android.rs` | Android-only: captures the `JavaVM` in `JNI_OnLoad` and initializes `ndk_context` before the output is opened. |
-| `stream.rs` | `StreamBuffer` (growing buffer, carries the failure reason) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
-| `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. Also the process-wide singleton (`innertube::shared()`). |
-| `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. |
+| `stream.rs` | `StreamBuffer` (growing buffer, carries the failure reason and the track's loudness) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
+| `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. Also the process-wide singleton (`innertube::shared()`). The picker always takes the **highest-bitrate** `audio/mp4` — the 48 kbps HE-AAC stream is decoded without SBR and loses everything above ~11 kHz. |
+| `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
 | `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |
 | `wsola.rs` | The WSOLA pitch shifter. Time-stretches by the pitch ratio, then reads the stretched signal back at that ratio. The stretch belongs in the *analysis* hop, so consecutive windows always overlap by half and the crossfade has something to work with. The output is always exactly as long as the input. |
@@ -825,9 +840,13 @@ removed, and what a reader needs to know about the current shape:
   screen, routes, settings, the `sc:` path prefix, and the
   `SongSource.soundcloud` enum value. `isStreaming` is now `isYt`.
 - **Errors are reported, not swallowed.** The reason travels from Rust
-  to the user's toast. See `AGENTS.md` §6.6.
+  to the user's toast. See `AGENTS.md` §6.7.
 - **The output format is picked explicitly.** See `AGENTS.md` §6.3.
 - **Android needs `ndk_context`.** See `AGENTS.md` §6.4.
+- **YouTube's loudness is corrected, not applied.** `loudnessDb` is a gain
+  that was already applied to the encoded audio, so the engine undoes it.
+  The resolver also always takes the highest-bitrate AAC, and a soft clip
+  guards the device edge. See `AGENTS.md` §6.6.
 - **Leftover cache folders.** `songs/soundcloud/` and `mpv/` may still
   exist on users' disks. `clearAll` no longer touches them. A one-off
   cleanup is a follow-up.

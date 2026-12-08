@@ -50,13 +50,9 @@ abstract class StreamingStreamService {
   ///
   /// Returns the downloaded [File] on success, null on failure.
   ///
-  /// [preferHighQuality] asks the provider for its best available format
-  /// instead of the smallest one.
-  Future<File?> downloadAudioToFile(
-    String id,
-    String outputPath, {
-    bool preferHighQuality = false,
-  });
+  /// The provider picks its best playable format; there is no quality
+  /// toggle, because the smallest format is never the right answer.
+  Future<File?> downloadAudioToFile(String id, String outputPath);
 
   /// Opens a progressive stream for [id] instead of downloading it whole.
   ///
@@ -67,7 +63,6 @@ abstract class StreamingStreamService {
   /// keeps working. Pass an empty string to skip the cache.
   Future<ProgressiveStream?> openStream(
     String id, {
-    required bool preferHighQuality,
     String cachePath = '',
   }) async =>
       null;

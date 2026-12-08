@@ -465,13 +465,15 @@ fn decodes_while_the_stream_is_still_arriving() {
     assert!(total > 0);
 }
 
-/// A track that reports its loudness has to be turned up or down.
+/// A track that reports its loudness has to be turned down.
 ///
-/// This is the loudness evening the InnerTube client makes possible: the
-/// player answer says how loud the track is, and the engine applies the
-/// difference so a quiet track is not quieter than a loud one.
+/// YouTube's `loudnessDb` is the boost it *already applied* to the encoded
+/// audio, so the stream arrives louder than the target and the engine has
+/// to undo that boost. Applying it the other way round added the boost a
+/// second time, which drove the signal past full scale and hard-clipped
+/// it — the distortion on bass-heavy tracks.
 #[test]
-fn the_track_loudness_is_applied() {
+fn the_track_loudness_boost_is_undone() {
     let Some(path) = asset("test.mp3") else {
         eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
         return;
@@ -480,7 +482,7 @@ fn the_track_loudness_is_applied() {
     let bytes = std::fs::read(&path).expect("the test file should read");
 
     // The same file, once without a loudness report and once with a
-    // 6 dB gain, decoded through the streaming path.
+    // 6 dB boost, decoded through the streaming path.
     let decode_with_loudness = |loudness: Option<f64>| -> f32 {
         let buffer = fouca::stream::StreamBuffer::new();
         buffer.set_total(bytes.len() as u64);
@@ -500,14 +502,112 @@ fn the_track_loudness_is_applied() {
     };
 
     let flat = decode_with_loudness(None);
-    let loud = decode_with_loudness(Some(6.0));
+    let corrected = decode_with_loudness(Some(6.0));
 
-    // 6 dB is twice the amplitude.
-    let ratio = loud / flat;
+    // 6 dB is half the amplitude: the boost is undone, not repeated.
+    let ratio = corrected / flat;
     assert!(
-        (1.8..=2.2).contains(&ratio),
-        "a 6 dB gain should double the amplitude, got {ratio}"
+        (0.45..=0.55).contains(&ratio),
+        "a 6 dB boost must be undone to half the amplitude, got {ratio}"
     );
+}
+
+/// A stream that reports its loudness must not be turned up.
+///
+/// This is the regression test for the clipping: the engine used to add
+/// YouTube's `loudnessDb` on top of audio that already carried it, so a
+/// track reported at +6.69 dB came out 2.7x over full scale and every
+/// sample past 1.0 was hard-clipped by the device conversion.
+#[test]
+fn a_reported_loudness_never_boosts_the_signal() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    let bytes = std::fs::read(&path).expect("the test file should read");
+
+    let peak_with = |loudness: Option<f64>| -> f32 {
+        let buffer = fouca::stream::StreamBuffer::new();
+        buffer.set_total(bytes.len() as u64);
+        buffer.set_loudness_db(loudness);
+        buffer.push(&bytes);
+        buffer.finish(true);
+
+        let handle = fouca::stream::register(buffer.clone());
+        let mut session =
+            fouca::core::DecodeSession::open_source(&fouca::core::SourceKind::Stream(handle))
+                .expect("the stream should open");
+
+        let channels = session.channels as usize;
+        let mut out = vec![0.0f32; 4096 * channels];
+        let decoded = session.decode_next(&mut out).expect("the stream should decode");
+        out[..decoded].iter().fold(0.0f32, |acc, v| acc.max(v.abs()))
+    };
+
+    let flat = peak_with(None);
+    let boosted = peak_with(Some(12.0));
+
+    assert!(
+        boosted <= flat,
+        "a reported loudness must never raise the peak: {boosted} > {flat}"
+    );
+}
+
+/// A cached track has to play at the same level as the downloaded one.
+///
+/// The cached file arrives through the file path, where the player answer
+/// is long gone, so the boost YouTube applied travels next to the file in
+/// a sidecar. Without it the same track would play 6 dB louder from the
+/// cache than it does while it is downloading — the loudness would jump
+/// between the first and the second play of a song.
+#[test]
+fn a_cached_track_gets_the_same_correction_as_a_downloading_one() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    // The peak of the first decoded block, decoded through a path.
+    let peak_through = |source: fouca::core::SourceKind| -> f32 {
+        let mut session = fouca::core::DecodeSession::open_source(&source)
+            .expect("the source should open");
+        let channels = session.channels as usize;
+        let mut out = vec![0.0f32; 4096 * channels];
+        let decoded = session.decode_next(&mut out).expect("the source should decode");
+        out[..decoded].iter().fold(0.0f32, |acc, v| acc.max(v.abs()))
+    };
+
+    // The progressive path: the loudness travels with the stream.
+    let bytes = std::fs::read(&path).expect("the test file should read");
+    let buffer = fouca::stream::StreamBuffer::new();
+    buffer.set_total(bytes.len() as u64);
+    buffer.set_loudness_db(Some(6.0));
+    buffer.push(&bytes);
+    buffer.finish(true);
+    let handle = fouca::stream::register(buffer.clone());
+    let streaming = peak_through(fouca::core::SourceKind::Stream(handle));
+
+    // The cached path: the same file, with the loudness in the sidecar.
+    let dir = std::env::temp_dir().join("fouca_cached_loudness_test");
+    std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+    let cached = dir.join("track.audio");
+    std::fs::copy(&path, &cached).expect("the file should copy");
+    std::fs::write(
+        fouca::download::loudness_sidecar_path(&cached),
+        "6.0\n",
+    )
+    .expect("the sidecar should write");
+    let from_cache = peak_through(fouca::core::SourceKind::File(
+        cached.to_string_lossy().into_owned(),
+    ));
+
+    assert!(
+        (streaming - from_cache).abs() < 1e-4,
+        "the cached track plays at {from_cache}, the downloading one at {streaming}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The decoded audio must not repeat itself.

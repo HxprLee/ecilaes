@@ -46,15 +46,10 @@ class YoutubeStreamService implements StreamingStreamService {
   /// picks the extension, so the caller passes a path without one and the
   /// file lands exactly there.
   @override
-  Future<File?> downloadAudioToFile(
-    String videoId,
-    String outputPath, {
-    bool preferHighQuality = false,
-  }) async {
+  Future<File?> downloadAudioToFile(String videoId, String outputPath) async {
     try {
       await FoucaEngine.downloadToFile(
         videoId: videoId,
-        preferHighQuality: preferHighQuality,
         outputPath: outputPath,
       );
     } catch (e) {
@@ -85,12 +80,10 @@ class YoutubeStreamService implements StreamingStreamService {
   @override
   Future<ProgressiveStream?> openStream(
     String videoId, {
-    required bool preferHighQuality,
     String cachePath = '',
   }) async {
     final handle = await FoucaEngine.openStream(
       videoId: videoId,
-      preferHighQuality: preferHighQuality,
       cachePath: cachePath,
     );
 

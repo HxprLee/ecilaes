@@ -22,15 +22,8 @@ part 'api.freezed.dart';
 ///
 /// `cache_path` is where the finished file is written, so the disk cache
 /// keeps working. Pass an empty string to skip the cache.
-Future<BigInt> openProgressiveStream({
-  required String videoId,
-  required bool preferHighQuality,
-  required String cachePath,
-}) => FoucaCore.instance.api.crateApiOpenProgressiveStream(
-  videoId: videoId,
-  preferHighQuality: preferHighQuality,
-  cachePath: cachePath,
-);
+Future<BigInt> openProgressiveStream({required String videoId, required String cachePath}) =>
+    FoucaCore.instance.api.crateApiOpenProgressiveStream(videoId: videoId, cachePath: cachePath);
 
 /// Downloads a YouTube track straight to a file.
 ///
@@ -40,15 +33,8 @@ Future<BigInt> openProgressiveStream({
 ///
 /// The resolution is awaited, so a refused track comes back as an error
 /// with YouTube's own reason.
-Future<void> downloadToFile({
-  required String videoId,
-  required bool preferHighQuality,
-  required String outputPath,
-}) => FoucaCore.instance.api.crateApiDownloadToFile(
-  videoId: videoId,
-  preferHighQuality: preferHighQuality,
-  outputPath: outputPath,
-);
+Future<void> downloadToFile({required String videoId, required String outputPath}) =>
+    FoucaCore.instance.api.crateApiDownloadToFile(videoId: videoId, outputPath: outputPath);
 
 /// Reads tags from `path`. Returns `None` when the file has no tags.
 Future<TagInfo?> readTags({required String path}) =>
@@ -93,11 +79,7 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   ///
   /// `cache_path` is where the finished file is written, so the disk cache
   /// keeps working. Pass an empty string to skip the cache.
-  Future<BigInt> openStream({
-    required String videoId,
-    required bool preferHighQuality,
-    required String cachePath,
-  });
+  Future<BigInt> openStream({required String videoId, required String cachePath});
 
   /// Pauses playback.
   Future<void> pause();

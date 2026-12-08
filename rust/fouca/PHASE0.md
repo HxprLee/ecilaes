@@ -127,13 +127,20 @@ that fallback too).
   `music.youtube.com/sw.js_data` (the answer starts with a five byte XSSI
   prefix, which is stripped).
 - `post` builds the `context` block and the `X-Goog-*` headers.
-- `pick_stream` prefers AAC in an MP4 over Opus in a WebM, and reads the
-  bitrate, the loudness and the content length.
+- `pick_stream` always takes the **highest-bitrate** AAC in an MP4 over
+  Opus in a WebM, and reads the bitrate, the loudness and the content
+  length. The lowest AAC is the 48 kbps HE-AAC stream, which `symphonia`
+  decodes without SBR — everything above ~11 kHz is thrown away — so
+  picking it was the "low quality" the user heard.
 - `stream` tries `VISION_OS` then `IPAD_OS`, resetting the visitor data
   once when a bot check comes back.
 
-The `loudnessDb` from the player answer feeds the engine's gain, so a
-streaming track is evened out against the others.
+The `loudnessDb` from the player answer describes the boost YouTube
+*already applied* to the encoded audio, so the engine **undoes** it
+rather than applying it again. The relation is exact:
+`loudnessDb == perceptualLoudnessDb - loudnessTargetLkfs`. Applying it
+a second time drove the peak of a loud bass track to +8.7 dBFS, and the
+device clamp flattened those samples into a shelf — the distortion.
 
 **Keeping it alive:** the fingerprints rot. That is why they all live in
 one struct — and, since Phase 2, why a breakage surfaces as a clear
@@ -202,9 +209,12 @@ in Phase 2 — fouca is the only engine now):
 
 `settingsSignal` gained the matching fields (`crossfadeSeconds`,
 `eqEnabled`, `eqGainsDb`, `eqPreampDb`, `reverbEnabled`, `reverbMix`,
-`reverbRoomSize`, `reverbDamping`, `preferHighQualityStream`), all with the
+`reverbRoomSize`, `reverbDamping`), all with the
 standard setter + `shared_preferences` persistence. An `effect()` in
 `audio_signal.dart` pushes them into the handler.
+
+> `preferHighQualityStream` was later retired. It defaulted to `false`,
+> had no UI, and the resolver now always takes the highest-bitrate AAC.
 
 ## Test coverage
 
@@ -216,13 +226,18 @@ standard setter + `shared_preferences` persistence. An `effect()` in
 | `a_failed_download_reports_the_failure` | A failed download surfaces as a read error. |
 | `the_client_context_has_the_shape_youtube_expects` | The InnerTube context JSON has the right shape (no network). |
 | `the_stream_picker_prefers_aac` | AAC wins over Opus. |
+| `the_stream_picker_takes_the_highest_aac_bitrate` | The 48 kbps HE-AAC stream is never picked. |
 | `a_changed_total_stops_the_download` | The size guard stops a swapped file. |
 | `the_overlap_keeps_the_power_constant` | The equal-power overlap never dips. |
 | `a_gapless_transition_adds_up` | Gapless produces the sum of both tracks. |
 | `a_changed_device_is_noticed` | The device comparison the recovery relies on. |
 | `the_position_survives_a_rebuild` | The playhead survives the output being rebuilt. |
 | `decodes_while_the_stream_is_still_arriving` | The decoder produces samples before the download ends. |
-| `the_track_loudness_is_applied` | The reported loudness reaches the output. |
+| `the_track_loudness_boost_is_undone` | YouTube's boost is turned down, not repeated. |
+| `a_reported_loudness_never_boosts_the_signal` | A reported loudness can never raise the peak. |
+| `a_cached_track_gets_the_same_correction_as_a_downloading_one` | The `.loudness` sidecar carries the boost to the cached file. |
+| `the_soft_clip_keeps_the_signal_inside_full_scale` | The soft clip never lets a sample past full scale. |
+| `the_soft_clip_removes_the_shelf_a_hard_clamp_creates` | The soft clip does not flatten the peak the way a clamp does. |
 | `a_dsp_push_keeps_the_volume` | A DSP push does not reset the master volume. |
 
 ## Known limitations after Phase 1
@@ -394,8 +409,12 @@ The FRB surface changed accordingly:
 
 | Rust | Dart | Change |
 |---|---|---|
-| `open_progressive_stream(video_id, prefer_high_quality, cache_path) -> anyhow::Result<u64>` | `Future<BigInt> openProgressiveStream(...)` | The resolution is **awaited** — a refused track is an error, not a handle that never plays. The download still runs on its own task, so playback still starts before the track is fully fetched. |
-| `download_to_file(video_id, prefer_high_quality, output_path) -> anyhow::Result<()>` | `Future<void> downloadToFile(...)` | New. Replaces `yt-dlp`. |
+| `open_progressive_stream(video_id, cache_path) -> anyhow::Result<u64>` | `Future<BigInt> openProgressiveStream(...)` | The resolution is **awaited** — a refused track is an error, not a handle that never plays. The download still runs on its own task, so playback still starts before the track is fully fetched. |
+| `download_to_file(video_id, output_path) -> anyhow::Result<()>` | `Future<void> downloadToFile(...)` | New. Replaces `yt-dlp`. |
+
+> The `prefer_high_quality` parameter was removed from both: the picker
+> now always takes the highest-bitrate AAC, so there was nothing left to
+> toggle. The setting was retired at the same time.
 
 `FoucaBridge::open_stream` also forwards `cache_path` now (it used to
 pass `String::new()`, silently dropping the cache write-through).

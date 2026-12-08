@@ -279,7 +279,6 @@ class FoucaEngine {
   /// caller can tell the user *why* the track will not play.
   static Future<int> openStream({
     required String videoId,
-    required bool preferHighQuality,
     String cachePath = '',
   }) async {
     if (!await _ensureBridgeInitialized()) {
@@ -290,7 +289,6 @@ class FoucaEngine {
 
     final handle = await api.openProgressiveStream(
       videoId: videoId,
-      preferHighQuality: preferHighQuality,
       cachePath: cachePath,
     );
     return handle.toInt();
@@ -305,7 +303,6 @@ class FoucaEngine {
   /// failed.
   static Future<void> downloadToFile({
     required String videoId,
-    required bool preferHighQuality,
     required String outputPath,
   }) async {
     if (!await _ensureBridgeInitialized()) {
@@ -316,7 +313,6 @@ class FoucaEngine {
 
     await api.downloadToFile(
       videoId: videoId,
-      preferHighQuality: preferHighQuality,
       outputPath: outputPath,
     );
   }
