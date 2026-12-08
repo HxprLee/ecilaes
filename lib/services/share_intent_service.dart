@@ -41,7 +41,7 @@ class SharedPayload {
 }
 
 /// Bridge for Android share-in / share-out via platform channels.
-/// Desktop platforms have no implementation; calls become silent no-ops.
+/// Incoming shares are Android-only; outgoing shares use the clipboard elsewhere.
 class ShareIntentService {
   static const MethodChannel _method = MethodChannel('ecilaes/share');
   static const EventChannel _events = EventChannel('ecilaes/share/updates');
@@ -55,6 +55,7 @@ class ShareIntentService {
   /// Live stream of share payloads arriving from the host (Android).
   /// The cold-start payload is replayed once on first listen.
   Stream<SharedPayload> get incomingShares async* {
+    if (_useClipboardFallback) return;
     _ensureSubscribed();
     if (!_coldStartConsumed) {
       _coldStartConsumed = true;
@@ -160,9 +161,8 @@ class ShareIntentService {
   }
 
   /// Whether to skip the native chooser and copy the payload to the
-  /// system clipboard directly. Mirrors the platform branching the rest
-  /// of the app uses (no native share sheet on iOS/Android Emulator or
-  /// desktop targets).
+  /// system clipboard directly. Only Android implements the native share
+  /// channels; all other platforms use the clipboard.
   bool get _useClipboardFallback {
     if (kIsWeb) return true;
     if (Platform.isAndroid) return false;

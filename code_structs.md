@@ -183,7 +183,7 @@ extension StringExt on String {
 | Field | Type | Notes |
 |---|---|---|
 | `allSongs` | `ListSignal<Song>` | Local library |
-| `ytRadioSongs` | `ListSignal<Song>` | Cached YTM radio songs |
+| `ytRadioSongs` | `ListSignal<Song>` | Cached YTM radio/queue songs. `playSong` retains the supplied streaming song before radio startup and queue resolution; caching replaces stale entries and persists metadata through `QueueService` (`yt_songs_cache.json`). |
 | `streamingSongPaths` | `Computed<Set<String>>` | Union of all streaming paths |
 | `playlists`, `albums`, `artists` | `ListSignal<T>` | Local library |
 | `currentSong` | `Signal<Song?>` | Currently playing |
@@ -376,7 +376,15 @@ awaiting its own queue. Reconnect resets deduplication, and disabling RPC clears
 the connected activity. Async errors log their code and invalidate deduplication
 without automatic retry: `dart_discord_presence` 1.2.1 exposes neither command
 correlation nor activity acknowledgment, and subscription errors share the same
-stream. Socket-send completion therefore does not prove server acceptance.
+stream. Successful socket writes log `sent activity` or `sent clear`;
+socket-send completion does not prove server acceptance. External HTTP artwork
+URLs currently fall back to `app_icon`: live Equibop checks acknowledged text,
+timestamps, buttons, and asset keys but stalled on external URLs. Remote cover
+art stays disabled until image resolution can fail without blocking activity.
+`AudioSignal` refreshes
+presence on playback transitions, song/duration changes, explicit seeks, and
+RPC settings changes; position-only playback-state ticks do not trigger artwork
+lookups or RPC writes.
 
 The progressive path writes to the same location. The Rust downloader
 writes a `<providerId>.part` file first and renames it once the track is
@@ -393,6 +401,13 @@ written by the Rust `CacheWriter`. `clearAudioCache` removes the whole
 > The `songs/soundcloud/` folder may still exist on users' disks from
 > older versions. `clearAll` no longer touches it — a one-off cleanup is
 > a follow-up, not part of the fouca-only change.
+
+`shareIntentService` (`lib/services/share_intent_service.dart`) uses Flutter
+platform channels on the main isolate and does not persist state. Incoming
+shares subscribe to `ecilaes/share/updates` and fetch the cold-start payload
+through `ecilaes/share` only on Android. On other platforms the incoming stream
+completes without touching either channel. Outgoing shares use the Android
+chooser, with clipboard fallback elsewhere or when the chooser is unavailable.
 
 ### 4.5 `FoucaEngine` (`lib/services/fouca/fouca_engine.dart`)
 
@@ -836,9 +851,11 @@ because that is the directory `LoadLibrary` searches. Copying it into
 | linux | `dtolnay/rust-toolchain@stable` | `scripts/build_all.sh --skip-android` builds the host library |
 | windows | `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc`) | `cargo build --release --target x86_64-pc-windows-msvc` → copy `fouca.dll` into `build/windows/x64/runner/Release/` |
 
-The Android job runs `android-actions/setup-android@v3` before installing
-NDK `28.2.13676358`, ensuring `sdkmanager` is on `PATH` and the SDK environment
-is configured for `cargo-ndk`.
+The Android job runs `android-actions/setup-android@v3` with
+`packages: platform-tools`, overriding its default `tools platform-tools`
+request because the legacy `tools` package is unavailable. The action accepts
+SDK licenses and puts `sdkmanager` on `PATH` before the separate installation
+of NDK `28.2.13676358`, configuring the SDK environment for `cargo-ndk`.
 
 The Windows job derives its installer version from the tag, manual input, or
 `pubspec.yaml`. The file fallback uses a multiline regex because `version:`

@@ -359,6 +359,9 @@ class DiscordRpcService {
       } else {
         await _rpc!.setPresence(_buildPackagePresence(pending));
       }
+      debugPrint(
+        'DiscordRpcService: sent ${pending.isCleared ? 'clear' : 'activity'} to IPC.',
+      );
       _committed = pending;
       _consecutiveWriteFailures = 0;
       _writeFailureWindowStart = null;
@@ -425,9 +428,7 @@ class DiscordRpcService {
       timestamps: timestamps,
       largeAsset: artworkUrl != null && artworkUrl.startsWith('http')
           ? DiscordAsset.fromUrl(artworkUrl)
-          : (artworkUrl != null
-                ? DiscordAsset(key: artworkUrl)
-                : DiscordAsset(key: 'app_icon')),
+          : DiscordAsset.fromKey(artworkUrl ?? 'app_icon'),
       buttons: snapshot.buttons.isEmpty ? null : snapshot.buttons,
     );
   }

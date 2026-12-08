@@ -108,10 +108,9 @@ void main() {
       expect(activity.state, 'Test artist');
       expect(activity.timestamps?.start, 1700000000);
       expect(activity.timestamps?.end, 1700000180);
-      expect(
-        activity.largeAsset?.effectiveKey,
-        'https://example.com/cover.jpg',
-      );
+      // External URLs can stall the client's SET_ACTIVITY handler.
+      expect(activity.largeAsset?.effectiveKey, 'app_icon');
+      expect(activity.largeAsset?.url, isNull);
       await service.updatePresence(song, isPlaying: false, buttons: []);
       expect(rpc.activities.last.timestamps, isNull);
       await service.updatePresence(

@@ -421,15 +421,14 @@ class AudioSignal {
     // Listen to streams
     _subscriptions.add(
       _audioHandler.playbackState.listen((state) {
+        final playingChanged = isPlaying.value != state.playing;
         isPlaying.value = state.playing;
         repeatMode.value = state.repeatMode;
         isBuffering.value =
             state.processingState == AudioProcessingState.buffering;
-        // Refresh Discord presence when auto-advance starts a new song.
-        // The playing=true signal arrives before currentSong is updated via
-        // the mediaItem stream, so we need to force-refresh here to ensure
-        // Discord shows the new song with its timestamps.
-        if (isDesktop && state.playing) {
+        // Position ticks also emit playbackState. Only transport changes
+        // refresh presence here; mediaItem handles song/duration changes.
+        if (isDesktop && playingChanged) {
           unawaited(_updateDiscordPresence(force: true));
         }
       }),
@@ -1089,6 +1088,9 @@ class AudioSignal {
     if (fromList != null) {
       cacheRadioSongs(fromList);
     }
+    if (song.isStreaming) {
+      cacheRadioSongs([song]);
+    }
 
     // Auto-stop radio when a non-YouTube song starts playing.
     if (!song.isYt && isRadioMode.value) {
@@ -1418,14 +1420,17 @@ class AudioSignal {
   void cacheRadioSongs(List<Song> songs) {
     for (final song in songs) {
       if (song.path.isEmpty) continue;
-      if (!ytRadioSongs.value.any((s) => s.path == song.path)) {
+      final index = ytRadioSongs.value.indexWhere((s) => s.path == song.path);
+      if (index == -1) {
         ytRadioSongs.add(song);
-        // Persist so YouTube queue entries survive restarts.
-        q.queueSignal.service.cacheYtSong(
-          song.path,
-          jsonEncode(_songToJson(song)),
-        );
+      } else {
+        ytRadioSongs[index] = song;
       }
+      // Persist so YouTube queue entries survive restarts.
+      q.queueSignal.service.cacheYtSong(
+        song.path,
+        jsonEncode(_songToJson(song)),
+      );
     }
   }
 
