@@ -64,7 +64,7 @@ class FoucaCore extends BaseEntrypoint<FoucaCoreApi, FoucaCoreApiImpl, FoucaCore
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1946884625;
+  int get rustContentHash => 759320342;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'fouca',
@@ -91,6 +91,7 @@ abstract class FoucaCoreApi extends BaseApi {
     required FoucaBridge that,
     required String videoId,
     required bool preferHighQuality,
+    required String cachePath,
   });
 
   Future<void> crateApiFoucaBridgePause({required FoucaBridge that});
@@ -131,6 +132,12 @@ abstract class FoucaCoreApi extends BaseApi {
   Future<void> crateApiFoucaBridgeStop({required FoucaBridge that});
 
   Future<String?> crateApiDetectFileType({required String path});
+
+  Future<void> crateApiDownloadToFile({
+    required String videoId,
+    required bool preferHighQuality,
+    required String outputPath,
+  });
 
   Future<BigInt> crateApiOpenProgressiveStream({
     required String videoId,
@@ -302,6 +309,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     required FoucaBridge that,
     required String videoId,
     required bool preferHighQuality,
+    required String cachePath,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -313,11 +321,15 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
           );
           sse_encode_String(videoId, serializer);
           sse_encode_bool(preferHighQuality, serializer);
+          sse_encode_String(cachePath, serializer);
           pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7, port: port_);
         },
-        codec: SseCodec(decodeSuccessData: sse_decode_u_64, decodeErrorData: null),
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_64,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
         constMeta: kCrateApiFoucaBridgeOpenStreamConstMeta,
-        argValues: [that, videoId, preferHighQuality],
+        argValues: [that, videoId, preferHighQuality, cachePath],
         apiImpl: this,
       ),
     );
@@ -325,7 +337,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
 
   TaskConstMeta get kCrateApiFoucaBridgeOpenStreamConstMeta => const TaskConstMeta(
     debugName: "FoucaBridge_open_stream",
-    argNames: ["that", "videoId", "preferHighQuality"],
+    argNames: ["that", "videoId", "preferHighQuality", "cachePath"],
   );
 
   @override
@@ -674,6 +686,37 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       const TaskConstMeta(debugName: "detect_file_type", argNames: ["path"]);
 
   @override
+  Future<void> crateApiDownloadToFile({
+    required String videoId,
+    required bool preferHighQuality,
+    required String outputPath,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(videoId, serializer);
+          sse_encode_bool(preferHighQuality, serializer);
+          sse_encode_String(outputPath, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiDownloadToFileConstMeta,
+        argValues: [videoId, preferHighQuality, outputPath],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDownloadToFileConstMeta => const TaskConstMeta(
+    debugName: "download_to_file",
+    argNames: ["videoId", "preferHighQuality", "outputPath"],
+  );
+
+  @override
   Future<BigInt> crateApiOpenProgressiveStream({
     required String videoId,
     required bool preferHighQuality,
@@ -686,9 +729,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
           sse_encode_String(videoId, serializer);
           sse_encode_bool(preferHighQuality, serializer);
           sse_encode_String(cachePath, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23, port: port_);
         },
-        codec: SseCodec(decodeSuccessData: sse_decode_u_64, decodeErrorData: null),
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_64,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
         constMeta: kCrateApiOpenProgressiveStreamConstMeta,
         argValues: [videoId, preferHighQuality, cachePath],
         apiImpl: this,
@@ -708,7 +754,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
@@ -731,7 +777,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_box_autoadd_tag_info,
@@ -752,6 +798,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
 
   RustArcDecrementStrongCountFnType get rust_arc_decrement_strong_count_FoucaBridge => wire
       .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge;
+
+  @protected
+  AnyhowException dco_decode_AnyhowException(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return AnyhowException(raw as String);
+  }
 
   @protected
   FoucaBridge
@@ -1018,6 +1070,13 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   BigInt dco_decode_usize(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeU64(raw);
+  }
+
+  @protected
+  AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_String(deserializer);
+    return AnyhowException(inner);
   }
 
   @protected
@@ -1373,6 +1432,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.message, serializer);
+  }
+
+  @protected
   void
   sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge(
     FoucaBridge self,
@@ -1707,18 +1772,24 @@ class FoucaBridgeImpl extends RustOpaque implements FoucaBridge {
 
   /// Opens a progressive stream and returns its handle.
   ///
-  /// The download runs on its own task; the engine reads from the buffer
-  /// as the bytes arrive, so playback starts long before the download
-  /// ends.
+  /// The resolution is awaited, so a track YouTube refuses comes back as
+  /// an error instead of a handle that never plays anything. The
+  /// download itself runs on its own task; the engine reads from the
+  /// buffer as the bytes arrive, so playback starts long before the
+  /// download ends.
   ///
   /// `cache_path` is where the finished file is written, so the disk cache
   /// keeps working. Pass an empty string to skip the cache.
-  Future<BigInt> openStream({required String videoId, required bool preferHighQuality}) =>
-      FoucaCore.instance.api.crateApiFoucaBridgeOpenStream(
-        that: this,
-        videoId: videoId,
-        preferHighQuality: preferHighQuality,
-      );
+  Future<BigInt> openStream({
+    required String videoId,
+    required bool preferHighQuality,
+    required String cachePath,
+  }) => FoucaCore.instance.api.crateApiFoucaBridgeOpenStream(
+    that: this,
+    videoId: videoId,
+    preferHighQuality: preferHighQuality,
+    cachePath: cachePath,
+  );
 
   /// Pauses playback.
   Future<void> pause() => FoucaCore.instance.api.crateApiFoucaBridgePause(that: this);

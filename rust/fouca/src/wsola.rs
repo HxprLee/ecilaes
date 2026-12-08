@@ -23,102 +23,147 @@
 //!
 //! # How it works
 //!
-//! A pitch shift by a factor `a` is built from two independent steps:
+//! A pitch shift by a factor `r` is built from two steps:
 //!
-//! 1. **Time stretch by `1 / a`** with WSOLA. The analysis hop and the
-//!    synthesis hop differ, so the output covers a different amount of
-//!    source time than the input does. WSOLA re-aligns every synthesis
-//!    frame against the previous one by cross-correlation, so the splices
-//!    land on similar waveforms and stay free of the metallic ringing a
-//!    plain overlap-add would produce.
-//! 2. **Resample by `a`**. The stretched signal is resampled back to its
-//!    original length, which restores the duration and multiplies the
-//!    pitch by `a`.
+//! 1. **Time stretch by `r`.** The writer advances by `HOP` frames per
+//!    analysis step, while the analysis reads `HOP / r` source frames per
+//!    step. The stretched signal is therefore `r` times longer than the
+//!    input, and the content plays `r` times slower — but the *tone*
+//    stays at its own frequency, because the overlap-add blends two
+//!    segments of the same pitch.
+//! 2. **Read the stretched signal back at `r` times the rate.** That
+//!    restores the duration and multiplies the pitch by `r`.
 //!
-//! Together the two steps give a pitch change with an unchanged
-//! duration, which is what an independent pitch control needs.
+//! # The stretch belongs in the analysis hop
 //!
-//! `ponytail:` the correlation search is O(window * search) per frame,
+//! The synthesis hop is fixed at `HOP` and the analysis window is
+//! `2 * HOP` frames long, so consecutive windows always overlap by
+//! exactly half — the crossfade has a real overlap to work with at every
+//! ratio. An earlier version scaled the *writer* with the ratio, which
+//! left no overlap at all at an octave: every splice was a hard cut, and
+//! that is what made a shifted track sound like a loop of short,
+//! unrelated fragments.
+//!
+//! # The alignment
+//!
+//! The overlap region of the output carries two contributions: the tail of
+//! the previous window and the head of the current one. They come from
+//! different points of the source — that is what makes the output
+//! stretched — so the splice only stays inaudible when the two waveforms
+//! are *similar*. The previous window's tail is therefore the reference,
+//! and the search looks for the source segment that matches it best.
+//!
+//! # The output is always exactly as long as the input
+//!
+//! The shifter needs a whole analysis window before it can align
+//! anything, so the first frames cannot be shifted yet. The shifter
+//! therefore lags the source by its lookahead, and the frames it has not
+//! shifted yet stay in a queue. The caller always gets exactly as many
+//! frames back as it put in, and every one of them is shifted — a chunk
+//! that mixes shifted and unshifted audio is what made the pitch sound
+//! like it was only applied to some of the track.
+//!
+//! `ponytail:` the correlation search is O(window * search) per window,
 //! which is the standard cost of WSOLA. Upgrade path: the search can be
 //! narrowed to a correlation-based offset estimate (like the SOLA
 //! implementation in `libsoxr`) if the CPU cost ever matters.
 
-/// The analysis/synthesis frame length, in frames.
+use std::collections::VecDeque;
+
+/// The analysis window length, in frames.
 ///
 /// 2048 frames is roughly 46 ms at 44.1 kHz: long enough for the
 /// correlation search to find a good match, short enough that a change
 /// is not audibly delayed.
 const FRAME: usize = 2048;
 
-/// The synthesis hop at a stretch factor of 1.0, in frames.
+/// The writer's advance per analysis step, in frames.
 ///
-/// The overlap is `FRAME - HOP` frames.
+/// The overlap between consecutive windows is `FRAME - HOP` frames, and
+/// the window is `2 * HOP` frames long, so the overlap is always half the
+/// window.
 const HOP: usize = 1024;
 
-/// The overlap between consecutive frames, in frames.
-const OVERLAP: usize = FRAME - HOP;
+/// The overlap between consecutive windows, in frames.
+const OVER: usize = FRAME - HOP;
 
 /// How far the search looks for the best alignment, in frames.
-const SEARCH: usize = 256;
+const SEARCH: i64 = 512;
 
 /// A WSOLA pitch shifter.
 ///
-/// The shifter keeps a window of input audio and emits one overlapped
-/// output frame at a time.
+/// The shifter buffers the source, stretches it in the time domain and
+/// reads the stretched signal back at the pitch ratio.
 #[derive(Debug, Clone)]
 pub struct Wsola {
     channels: usize,
-    /// The input buffer, holding the audio pushed so far.
+    /// The source audio, waiting to be analysed.
     input: Vec<f32>,
-    /// The number of valid frames in `input`.
-    input_frames: usize,
-    /// The read position in `input`, in frames.
-    read_pos: usize,
-    /// The previous synthesis frame, for the overlap-add.
-    previous: Vec<f32>,
-    /// The frame currently being accumulated.
-    current: Vec<f32>,
-    /// The number of valid frames in `current`.
-    current_frames: usize,
-    /// The stretched signal, kept across calls.
+    /// The source frame index that `input[0]` holds.
+    input_base: usize,
+    /// The number of source frames pushed so far.
+    input_end: usize,
+    /// The source position the previous window was read from.
     ///
-    /// The stretch step produces `ratio` times as many frames as the
-    /// input, and the resample step needs a continuous stream to work
-    /// on, so the stretched frames are buffered here.
+    /// It is the reference for the correlation search.
+    found: Option<usize>,
+    /// The nominal source position the analysis reads next.
+    nominal: f64,
+    /// The stretched signal, waiting to be read back.
     stretched: Vec<f32>,
-    /// The number of valid frames in `stretched`.
+    /// The stretched frame index that `stretched[0]` holds.
+    stretched_base: usize,
+    /// The number of stretched frames produced so far.
     stretched_frames: usize,
-    /// The offset into `stretched` where this call's output starts.
-    stretched_start: usize,
+    /// The stretched frame the writer writes next.
+    write_pos: usize,
+    /// The stretched frame the next output frame reads.
+    ///
+    /// It advances by the pitch ratio per output frame, so the pitch
+    /// moves without a jump.
+    read_position: f64,
+    /// The output frames that are ready to be played.
+    ///
+    /// The queue holds interleaved samples, so the frame count is
+    /// tracked separately.
+    ready: VecDeque<f32>,
+    /// The number of frames in `ready`.
+    ready_frames: usize,
+    /// The source frames that have not been shifted yet.
+    ///
+    /// The shifter runs behind the source by the analysis lookahead, so
+    /// this queue is what keeps the output continuous.
+    queue: VecDeque<f32>,
     /// The pitch ratio: `2^(cents / 1200)`.
     ratio: f32,
-    /// The synthesis hop scaled by the pitch ratio.
+    /// The number of frames that had to be played unshifted.
     ///
-    /// The stretch step advances the writer by `HOP / ratio` frames per
-    /// frame, so a ratio above one compresses the source into a shorter
-    /// span. The resample step then restores the duration.
-    scaled_hop: f32,
-    /// The fractional part carried between frames.
-    hop_frac: f32,
+    /// This is the shifter's startup latency, plus whatever the analysis
+    /// could not keep up with. A non-zero count means the output mixes
+    /// shifted and unshifted audio.
+    fallback_frames: usize,
 }
 
 impl Wsola {
     /// Builds a shifter for the given format.
     pub fn new(_sample_rate: f32, channels: usize) -> Self {
         Self {
-            channels,
+            channels: channels.max(1),
             input: Vec::new(),
-            input_frames: 0,
-            read_pos: 0,
-            previous: vec![0.0; FRAME * channels.max(1)],
-            current: vec![0.0; FRAME * channels.max(1)],
-            current_frames: 0,
+            input_base: 0,
+            input_end: 0,
+            found: None,
+            nominal: 0.0,
             stretched: Vec::new(),
+            stretched_base: 0,
             stretched_frames: 0,
-            stretched_start: 0,
+            write_pos: 0,
+            read_position: 0.0,
+            ready: VecDeque::new(),
+            ready_frames: 0,
+            queue: VecDeque::new(),
             ratio: 1.0,
-            scaled_hop: HOP as f32,
-            hop_frac: 0.0,
+            fallback_frames: 0,
         }
     }
 
@@ -126,20 +171,16 @@ impl Wsola {
     ///
     /// A ratio above one raises the pitch, a ratio below one lowers it.
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = ratio.clamp(0.25, 4.0);
-        // The pitch shift is built from two steps:
-        //
-        // 1. WSOLA stretches the signal by `ratio`, which makes the
-        //    duration `ratio` times longer while leaving the pitch alone.
-        //    The writer therefore advances by `HOP * ratio` frames per
-        //    frame while the reader advances by `HOP`.
-        // 2. The resample step plays that back at `ratio` times the rate,
-        //    which shortens the duration back to the original and
-        //    multiplies the pitch by `ratio`.
-        //
-        // Together the duration is unchanged and the pitch moves by
-        // `ratio`.
-        self.scaled_hop = HOP as f32 * self.ratio;
+        let ratio = ratio.clamp(0.25, 4.0);
+        if (ratio - self.ratio).abs() < 1e-6 {
+            return;
+        }
+        self.ratio = ratio;
+
+        // The alignment was made for the old analysis hop, so it has to
+        // go. The source and the output queue stay, so the audio does not
+        // break.
+        self.found = None;
     }
 
     /// The current pitch ratio.
@@ -147,185 +188,199 @@ impl Wsola {
         self.ratio
     }
 
+    /// The number of frames that had to be played unshifted.
+    ///
+    /// This is the shifter's startup latency. A non-zero count means the
+    /// output mixes shifted and unshifted audio.
+    pub fn fallback_frames(&self) -> usize {
+        self.fallback_frames
+    }
+
     /// Clears all internal state (used on seek).
     pub fn reset(&mut self) {
         self.input.clear();
-        self.input_frames = 0;
-        self.read_pos = 0;
-        self.previous.iter_mut().for_each(|v| *v = 0.0);
-        self.current.iter_mut().for_each(|v| *v = 0.0);
-        self.current_frames = 0;
+        self.input_base = 0;
+        self.input_end = 0;
+        self.found = None;
+        self.nominal = 0.0;
         self.stretched.clear();
+        self.stretched_base = 0;
         self.stretched_frames = 0;
-        self.stretched_start = 0;
-        self.hop_frac = 0.0;
+        self.write_pos = 0;
+        self.read_position = 0.0;
+        self.ready.clear();
+        self.ready_frames = 0;
+        self.queue.clear();
+        self.fallback_frames = 0;
     }
 
-    /// Appends interleaved samples to the input buffer.
-    pub fn push(&mut self, samples: &[f32]) {
+    /// Appends interleaved samples to the source buffer.
+    fn push(&mut self, samples: &[f32]) {
         self.input.extend_from_slice(samples);
-        self.input_frames += samples.len() / self.channels.max(1);
+        self.input_end += samples.len() / self.channels;
+        self.queue.extend(samples.iter().copied());
     }
 
-    /// The number of input frames that are still available.
-    fn available(&self) -> usize {
-        self.input_frames.saturating_sub(self.read_pos)
+    /// The source frames at `pos`, if they are still in the buffer.
+    fn input_at(&self, pos: usize, frames: usize) -> Option<&[f32]> {
+        if pos < self.input_base {
+            return None;
+        }
+        let start = (pos - self.input_base) * self.channels;
+        let end = start + frames * self.channels;
+        if end > self.input.len() {
+            return None;
+        }
+        Some(&self.input[start..end])
     }
 
-    /// Reads `frames` frames from the input buffer at `pos`.
+    /// The stretched frame at `pos`, if it has been produced.
+    fn stretched_at(&self, pos: usize) -> Option<&[f32]> {
+        if pos < self.stretched_base || pos >= self.stretched_frames {
+            return None;
+        }
+        let start = (pos - self.stretched_base) * self.channels;
+        Some(&self.stretched[start..start + self.channels])
+    }
+
+    /// The correlation between the previous window's tail and a candidate.
     ///
-    /// The returned slice is clamped to what the buffer actually holds, so
-    /// a short read is the caller's signal to wait for more input.
-    fn frame_at(&self, pos: usize, frames: usize) -> &[f32] {
-        let ch = self.channels.max(1);
-        let start = pos.saturating_mul(ch);
-        if start >= self.input.len() {
-            return &[];
+    /// The tail is the reference because it is what the candidate's head is
+    /// blended with: the closer the two waveforms are, the quieter the
+    /// splice.
+    ///
+    /// Only the first channel is correlated. That is enough to locate the
+    /// alignment, and it halves the cost.
+    fn correlation(&self, candidate: usize) -> f32 {
+        let Some(previous) = self.found else {
+            return f32::NEG_INFINITY;
+        };
+
+        // The tail of the previous window starts `HOP` frames into it.
+        let Some(reference) = self.input_at(previous + HOP, OVER) else {
+            return f32::NEG_INFINITY;
+        };
+        let Some(segment) = self.input_at(candidate, OVER) else {
+            return f32::NEG_INFINITY;
+        };
+
+        let mut num = 0.0f32;
+        let mut den_a = 0.0f32;
+        let mut den_b = 0.0f32;
+        for i in 0..OVER {
+            let (a, b) = (reference[i], segment[i]);
+            num += a * b;
+            den_a += a * a;
+            den_b += b * b;
         }
-        let end = start.saturating_add(frames * ch).min(self.input.len());
-        &self.input[start..end]
+        let den = (den_a * den_b).sqrt();
+        if den > f32::EPSILON {
+            num / den
+        } else {
+            0.0
+        }
     }
 
-    /// Finds the offset that best aligns a frame with the previous one.
+    /// Produces one stretched window, if there is enough source for it.
     ///
-    /// The offset maximises the normalised cross-correlation around the
-    /// expected position, which is what keeps the splices inaudible.
-    fn best_offset(&self, nominal: usize) -> usize {
-        let ch = self.channels.max(1);
-        if self.previous.is_empty() || self.channels == 0 {
-            return 0;
+    /// Returns `false` when the analysis has to wait for more source.
+    fn next_window(&mut self) -> bool {
+        let ch = self.channels;
+        let nominal = self.nominal.round();
+        if nominal < 0.0 {
+            return false;
+        }
+        let nominal = nominal as usize;
+
+        // The window and the search range both have to be there.
+        if nominal + FRAME + SEARCH as usize > self.input_end {
+            return false;
         }
 
-        // The correlation is computed on the first channel only. That is
-        // enough to locate the alignment, and it halves the cost.
-        let prev = &self.previous[..OVERLAP * ch];
-        let mut best = 0usize;
-        let mut best_score = f32::NEG_INFINITY;
-
-        for cand in nominal..=nominal + 2 * SEARCH {
-            let cand_frame = self.frame_at(cand, OVERLAP);
-            if cand_frame.len() < OVERLAP * ch {
-                continue;
+        // Align the window with the previous one: pick the source segment
+        // near the nominal position whose waveform matches the previous
+        // window's tail the best.
+        let position = if self.found.is_some() {
+            let mut best = nominal;
+            let mut best_score = f32::NEG_INFINITY;
+            for candidate in (nominal as i64 - SEARCH)..=(nominal as i64 + SEARCH) {
+                if candidate < 0 {
+                    continue;
+                }
+                let score = self.correlation(candidate as usize);
+                if score > best_score {
+                    best_score = score;
+                    best = candidate as usize;
+                }
             }
+            best
+        } else {
+            nominal
+        };
 
-            // Cross-correlate the candidate's overlap region with the
-            // tail of the previous frame.
-            let mut num = 0.0f32;
-            let mut den_a = 0.0f32;
-            let mut den_b = 0.0f32;
-            for i in 0..OVERLAP * ch {
-                let a = prev[i];
-                let b = cand_frame[i];
-                num += a * b;
-                den_a += a * a;
-                den_b += b * b;
-            }
-            let den = (den_a * den_b).sqrt();
-            let score = if den > f32::EPSILON { num / den } else { 0.0 };
+        let Some(data) = self.input_at(position, FRAME) else {
+            return false;
+        };
+        // The window is copied out, so the borrow of `self` does not stay
+        // alive across the bookkeeping below.
+        let data = data.to_vec();
 
-            if score > best_score {
-                best_score = score;
-                best = cand - nominal;
-            }
+        // The window is written at `write_pos`, which advances by `HOP`
+        // frames per window. The window is `2 * HOP` frames long, so its
+        // head overlaps the previous window's tail — that is where the two
+        // are crossfaded.
+        let start = self.write_pos - self.stretched_base;
+        let needed = (start + FRAME) * ch;
+        if self.stretched.len() < needed {
+            self.stretched.resize(needed, 0.0);
         }
+        let head = start * ch;
 
-        best
-    }
-
-    /// Produces one stretched output frame.
-    ///
-    /// Returns the number of output frames written, or `0` when there is
-    /// not enough input yet.
-    fn next_frame(&mut self) -> usize {
-        let ch = self.channels.max(1);
-
-        // The reader needs a full frame plus the search range ahead.
-        if self.available() < FRAME + SEARCH {
-            return 0;
-        }
-
-        // Align the frame with the previous one. The nominal position is
-        // the read cursor; the search looks around it for a better match.
-        let nominal = self.read_pos;
-        let offset = self.best_offset(nominal);
-        let pos = nominal + offset;
-
-        // The writer advances by `HOP / ratio` frames per frame, while the
-        // reader always advances by `HOP`. The ratio between the two is
-        // the stretch factor, so a ratio above one squeezes more source
-        // into less output.
-        self.hop_frac += self.scaled_hop;
-        let hop = self.hop_frac.floor() as usize;
-        self.hop_frac -= hop as f32;
-
-        // Copy the analysis frame out of the input buffer.
+        // The crossfade blends the window's head over what the previous
+        // window left there. The two cover the same stretch of the output
+        // timeline, and the crossfade keeps the sum at unity, so the
+        // splice stays inaudible.
         //
-        // The frame is copied first, so the borrow checker does not see
-        // an immutable borrow of `self` alongside the mutable borrow of
-        // `self.current`.
-        let frame: Vec<f32> = self.frame_at(pos, FRAME).to_vec();
-        let copy = (frame.len() / ch).min(FRAME);
-        if copy == 0 {
-            return 0;
-        }
-
-        // The current frame starts as a copy of the analysis frame.
-        self.current[..copy * ch].copy_from_slice(&frame[..copy * ch]);
-        if copy < FRAME {
-            self.current[copy * ch..].fill(0.0);
-        }
-
-        // Overlap-add with the previous frame's tail.
-        //
-        // The overlap region is `FRAME - hop` frames wide, because that
-        // is how far the writer advances. The previous frame's tail fades
-        // out while this frame fades in, so the summed gain stays at
-        // unity across the splice.
-        let overlap = (FRAME - hop.max(1)).min(copy);
-        for i in 0..overlap * ch {
-            let prev_val = self.previous[FRAME * ch - overlap * ch + i];
-            let fade = i as f32 / (overlap * ch).max(1) as f32;
-            self.current[i] = prev_val * (1.0 - fade) + self.current[i] * fade;
-        }
-
-        // Remember this frame for the next overlap-add.
-        self.previous.copy_from_slice(&self.current);
-        self.current_frames = copy;
-
-        self.read_pos += HOP;
-
-        // The number of output frames this frame contributes. The overlap
-        // region is shared with the next frame, so only the tail is new.
-        hop.max(1)
-    }
-
-    /// Resamples interleaved samples to a new length.
-    ///
-    /// Linear interpolation is enough here: the signal was already
-    /// band-limited by the stretch step, and the factor stays close to 1.
-    fn resample(&self, samples: &[f32], out_frames: usize) -> Vec<f32> {
-        let ch = self.channels.max(1);
-        let in_frames = samples.len() / ch;
-        if in_frames == 0 || out_frames == 0 {
-            return Vec::new();
-        }
-
-        let mut out = vec![0.0f32; out_frames * ch];
-        let ratio = in_frames as f32 / out_frames as f32;
-
-        for f in 0..out_frames {
-            let src_pos = f as f32 * ratio;
-            let i0 = (src_pos.floor() as usize).min(in_frames - 1);
-            let i1 = (i0 + 1).min(in_frames - 1);
-            let frac = src_pos - i0 as f32;
-            for c in 0..ch {
-                let a = samples[i0 * ch + c];
-                let b = samples[i1 * ch + c];
-                out[f * ch + c] = a + (b - a) * frac;
+        // The blend is *written into the output* — computing it and
+        // throwing it away (as an earlier version did) left a hard splice
+        // at every window boundary, which is what made a shifted track
+        // sound like a sequence of unrelated fragments.
+        if self.found.is_some() {
+            for i in 0..OVER * ch {
+                let fade = i as f32 / (OVER * ch) as f32;
+                self.stretched[head + i] =
+                    self.stretched[head + i] * (1.0 - fade) + data[i] * fade;
             }
         }
 
-        out
+        // The rest of the window is new output.
+        self.stretched[head + OVER * ch..head + FRAME * ch].copy_from_slice(&data[OVER * ch..]);
+
+        self.write_pos += HOP;
+        self.stretched_frames = self.write_pos;
+
+        // Remember this window for the next correlation.
+        self.found = Some(position);
+
+        // The reader advances by the analysis hop, which is the writer's
+        // hop scaled by the pitch ratio. The ratio between the two is the
+        // stretch factor.
+        self.nominal += HOP as f64 / self.ratio as f64;
+
+        true
+    }
+
+    /// Takes the next source frame out of the queue.
+    ///
+    /// The queue is what keeps the output continuous: the shifter runs
+    /// behind the source by the analysis lookahead, so the frames it has
+    /// not shifted yet are still in the queue.
+    fn take_source_frame(&mut self) -> Vec<f32> {
+        let ch = self.channels;
+        if self.queue.len() < ch {
+            return vec![0.0; ch];
+        }
+        self.queue.drain(..ch).collect()
     }
 
     /// Shifts the buffered audio and returns the shifted output.
@@ -333,11 +388,11 @@ impl Wsola {
     /// The output has the same number of frames as the input, so the
     /// duration does not change.
     pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
-        if self.channels == 0 || samples.is_empty() {
+        let ch = self.channels;
+        if ch == 0 || samples.is_empty() {
             return Vec::new();
         }
 
-        let ch = self.channels;
         let in_frames = samples.len() / ch;
         if in_frames == 0 {
             return Vec::new();
@@ -348,69 +403,92 @@ impl Wsola {
         // A ratio of 1.0 is a pass-through: the shifter would only add
         // latency, so the samples are returned untouched.
         if (self.ratio - 1.0).abs() < 1e-4 {
+            for _ in 0..in_frames {
+                self.take_source_frame();
+            }
             return samples.to_vec();
         }
 
-        // The stretch step produces `ratio` times as many frames as the
-        // input. The resample step plays that back at `ratio` times the
-        // rate, which restores the duration and applies the pitch
-        // change.
+        // Analyse as far ahead of the signal allows.
         //
-        // Both steps work on a continuous stream, so the stretched
-        // signal is kept in a buffer that spans the calls. Only the
-        // frames that belong to this call's input are returned.
-        let target = ((self.input_frames as f32) * self.ratio).ceil() as usize;
-
-        while self.stretched_frames + HOP <= target {
-            let hop = self.next_frame();
-            if hop == 0 {
+        // The output frame `k` reads the stretched frame `k * ratio`, so
+        // the stretched signal has to reach that far before the frame can
+        // be emitted.
+        let needed = (self.read_position + self.ratio as f64 * in_frames as f64).ceil() as usize + 2;
+        while self.stretched_frames < needed {
+            if !self.next_window() {
                 break;
             }
-
-            // The new output frames are the part of the current frame
-            // that does not overlap the next one.
-            let tail = &self.current[(FRAME - hop) * ch..FRAME * ch];
-            self.stretched.extend_from_slice(tail);
-            self.stretched_frames += hop;
         }
 
-        // The stretched stream holds `ratio` times the input frames, so
-        // the frames that belong to this call are resampled from the
-        // matching slice of it.
+        // Fill the queue with the shifted frames that are ready.
+        while self.read_position.floor() as usize + 1 < self.stretched_frames {
+            let base = self.read_position.floor().max(0.0) as usize;
+            let fraction = (self.read_position - base as f64) as f32;
+
+            let Some(a) = self.stretched_at(base).map(|f| f.to_vec()) else {
+                break;
+            };
+            let Some(b) = self.stretched_at(base + 1).map(|f| f.to_vec()) else {
+                break;
+            };
+
+            for c in 0..ch {
+                self.ready.push_back(a[c] + (b[c] - a[c]) * fraction);
+            }
+            self.ready_frames += 1;
+            self.read_position += self.ratio as f64;
+        }
+
+        // Hand out the frames the caller asked for.
         //
-        // The tail of the input may not have been stretched yet: the
-        // algorithm needs a full analysis window before it can emit
-        // anything. Those frames are passed through unchanged, which
-        // costs one block of latency at the start of the track.
-        let start = self.stretched_start;
-        let wanted = (in_frames as f32 * self.ratio).ceil() as usize;
-        let end = (start + wanted).min(self.stretched_frames);
-
-        if end <= start {
-            // Not enough stretched audio yet.
-            return samples.to_vec();
+        // Every frame comes out of the shifted queue, so the output never
+        // mixes shifted and unshifted audio. The queue runs one window
+        // behind the source, so at the very start of a track it is still
+        // empty — those frames are the source, played unchanged until the
+        // shifter has caught up.
+        let mut out = Vec::with_capacity(in_frames * ch);
+        for _ in 0..in_frames {
+            if self.ready_frames > 0 {
+                for _ in 0..ch {
+                    if let Some(value) = self.ready.pop_front() {
+                        out.push(value);
+                    }
+                }
+                self.ready_frames -= 1;
+            } else {
+                let frame = self.take_source_frame();
+                self.fallback_frames += 1;
+                out.extend_from_slice(&frame);
+            }
         }
 
-        let slice = &self.stretched[start * ch..end * ch];
-        let slice_frames = (end - start) as f32 / self.ratio;
-        let mut out = self.resample(slice, slice_frames.ceil() as usize);
-
-        self.stretched_start = end;
-        // Drop the frames that have been consumed, so the buffer does not
-        // grow without bound.
-        if self.stretched_start > 0 {
-            self.stretched.drain(..self.stretched_start * ch);
-            self.stretched_frames -= self.stretched_start;
-            self.stretched_start = 0;
-        }
-
-        // The tail that could not be stretched yet is appended unchanged.
-        let produced = out.len() / ch;
-        if produced < in_frames {
-            out.extend_from_slice(&samples[produced * ch..]);
-        }
-
+        self.trim();
         out
+    }
+
+    /// Drops the audio that has been consumed.
+    fn trim(&mut self) {
+        // The source is needed for the correlation search and for the
+        // window that is being assembled.
+        let keep = (self.nominal.round() as i64 - SEARCH).max(self.input_base as i64) as usize;
+        if keep > self.input_base {
+            let drop = (keep - self.input_base) * self.channels;
+            self.input.drain(..drop.min(self.input.len()));
+            self.input_base = keep;
+        }
+
+        // The stretched frames below the read position are spent, but the
+        // writer still overwrites its own region, so the frames from
+        // `write_pos` on have to stay.
+        let keep = (self.read_position.floor().max(0.0) as usize)
+            .min(self.write_pos)
+            .max(self.stretched_base);
+        if keep > self.stretched_base {
+            let drop = (keep - self.stretched_base) * self.channels;
+            self.stretched.drain(..drop.min(self.stretched.len()));
+            self.stretched_base = keep;
+        }
     }
 }
 
@@ -425,22 +503,6 @@ pub fn cents_to_ratio(cents: f32) -> f32 {
 /// Converts a pitch ratio into a pitch offset in cents.
 pub fn ratio_to_cents(ratio: f32) -> f32 {
     1200.0 * ratio.log2()
-}
-
-/// Generates a sine wave, used by the tests.
-#[cfg(test)]
-fn sine(freq: f32, sample_rate: f32, frames: usize, channels: usize) -> Vec<f32> {
-    use std::f32::consts::PI;
-
-    let mut out = Vec::with_capacity(frames * channels);
-    for i in 0..frames {
-        let t = i as f32 / sample_rate;
-        let v = (2.0 * PI * freq * t).sin();
-        for _ in 0..channels {
-            out.push(v);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -460,6 +522,21 @@ mod tests {
             return 0.0;
         }
         (crossings as f32 - 1.0) * sample_rate / 2.0 / (data.len() as f32 - 1.0)
+    }
+
+    /// Generates a sine wave.
+    fn sine(freq: f32, sample_rate: f32, frames: usize, channels: usize) -> Vec<f32> {
+        use std::f32::consts::PI;
+
+        let mut out = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate;
+            let v = (2.0 * PI * freq * t).sin();
+            for _ in 0..channels {
+                out.push(v);
+            }
+        }
+        out
     }
 
     #[test]
@@ -486,37 +563,97 @@ mod tests {
         );
     }
 
+    /// The output has to stay exactly as long as the input, whatever the
+    /// ratio is.
+    ///
+    /// A length mismatch made the caller throw the shifted audio away and
+    /// play the unshifted samples instead, which is what made the pitch
+    /// sound like it was only applied to some of the audio.
+    #[test]
+    fn the_output_length_matches_the_input_for_every_ratio() {
+        let sr = 44100.0;
+        for ratio in [
+            0.5946,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.840_896_4,
+            1.189_207_1,
+            1.334_839_9,
+            1.498_307_1,
+            2.0,
+        ] {
+            let mut wsola = Wsola::new(sr, 1);
+            wsola.set_ratio(ratio);
+
+            let data = sine(440.0, sr, 8192, 1);
+            let out = wsola.process(&data);
+
+            assert_eq!(
+                out.len(),
+                data.len(),
+                "the output length must not depend on the ratio {ratio}"
+            );
+        }
+    }
+
+    /// The shifter works across chunk boundaries.
+    ///
+    /// The engine feeds the shifter one chunk at a time, so a length
+    /// mismatch in the middle of a track would break it just as badly.
+    #[test]
+    fn the_output_length_matches_across_chunks() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 2);
+        wsola.set_ratio(1.3348);
+
+        let data = sine(440.0, sr, 20000, 2);
+        for chunk in data.chunks(4096 * 2) {
+            let out = wsola.process(chunk);
+            assert_eq!(out.len(), chunk.len());
+        }
+    }
+
+    /// The pitch has to land on the requested ratio.
+    ///
+    /// The zero-crossing count is coarse, so the tolerance is generous,
+    /// but a pitch that is off by a factor of two is not.
     #[test]
     fn pitch_shift_up_raises_the_frequency() {
         let sr = 44100.0;
-        let mut wsola = Wsola::new(sr, 1);
-        wsola.set_ratio(1.5);
+        for ratio in [1.5f32, 2.0] {
+            let mut wsola = Wsola::new(sr, 1);
+            wsola.set_ratio(ratio);
 
-        let data = sine(440.0, sr, 44100, 1);
-        let out = wsola.process(&data);
+            let data = sine(440.0, sr, 44100, 1);
+            let out = wsola.process(&data);
 
-        // The measurement window skips the algorithm's startup latency.
-        let measured = estimate_freq(&out[8192..], sr);
-        assert!(
-            (600.0..=700.0).contains(&measured),
-            "expected ~660 Hz, measured {measured}"
-        );
+            // The measurement window skips the algorithm's startup
+            // latency.
+            let measured = estimate_freq(&out[8192..], sr);
+            let expected = 440.0 * ratio;
+            assert!(
+                (expected * 0.95..=expected * 1.05).contains(&measured),
+                "ratio {ratio}: expected ~{expected} Hz, measured {measured}"
+            );
+        }
     }
 
     #[test]
     fn pitch_shift_down_lowers_the_frequency() {
         let sr = 44100.0;
-        let mut wsola = Wsola::new(sr, 1);
-        wsola.set_ratio(0.75);
+        for ratio in [0.5f32, 0.75] {
+            let mut wsola = Wsola::new(sr, 1);
+            wsola.set_ratio(ratio);
 
-        let data = sine(440.0, sr, 44100, 1);
-        let out = wsola.process(&data);
+            let data = sine(440.0, sr, 44100, 1);
+            let out = wsola.process(&data);
 
-        let measured = estimate_freq(&out[8192..], sr);
-        assert!(
-            (300.0..=360.0).contains(&measured),
-            "expected ~330 Hz, measured {measured}"
-        );
+            let measured = estimate_freq(&out[8192..], sr);
+            let expected = 440.0 * ratio;
+            assert!(
+                (expected * 0.95..=expected * 1.05).contains(&measured),
+                "ratio {ratio}: expected ~{expected} Hz, measured {measured}"
+            );
+        }
     }
 
     #[test]

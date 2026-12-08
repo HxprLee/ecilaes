@@ -92,31 +92,6 @@ pub fn spawn_download(
     });
 }
 
-/// Resolves the track's link and then downloads it.
-///
-/// The resolution happens on the task too, so the caller does not have to
-/// wait for YouTube to answer before it gets a handle.
-pub async fn resolve_and_download(
-    inner_tube: Arc<InnerTube>,
-    video_id: String,
-    prefer_high_quality: bool,
-    buffer: Arc<StreamBuffer>,
-    cache: Option<CacheWriter>,
-) {
-    match inner_tube.stream(&video_id, prefer_high_quality).await {
-        Ok(info) => {
-            if let Some(total) = info.content_length {
-                buffer.set_total(total);
-            }
-            // The player says how loud the track is, so the engine can even
-            // the volume out.
-            buffer.set_loudness_db(info.loudness_db);
-            download(inner_tube, video_id, prefer_high_quality, info, buffer, cache).await;
-        }
-        Err(_) => buffer.finish(false),
-    }
-}
-
 /// Writes the downloaded bytes to the disk cache as they arrive.
 ///
 /// The cache file is what the app reads on the next play, so the progressive
@@ -218,7 +193,7 @@ pub async fn download(
                     }
                 }
             }
-            buffer.finish(false);
+            buffer.fail("the download stopped before the track was complete");
             if let Some(writer) = cache.as_mut() {
                 writer.abort();
             }
@@ -247,7 +222,7 @@ pub async fn download(
             // A fresh link to a different file would splice two songs
             // together, so it is better to stop.
             SizeVerdict::Changed => {
-                buffer.finish(false);
+                buffer.fail("the server started sending a different file");
                 if let Some(writer) = cache.as_mut() {
                     writer.abort();
                 }
@@ -303,7 +278,7 @@ pub async fn download(
         // up on.
         stalls = if at > before { 0 } else { stalls + 1 };
         if stalls > DOWNLOAD_TRIES {
-            buffer.finish(false);
+            buffer.fail("the download stopped making progress");
             if let Some(writer) = cache.as_mut() {
                 writer.abort();
             }

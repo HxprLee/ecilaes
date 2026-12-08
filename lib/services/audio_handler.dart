@@ -16,12 +16,10 @@
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:home_widget/home_widget.dart';
-import 'package:just_audio/just_audio.dart';
 
 import '../models/song.dart';
 import '../models/song_extensions.dart';
@@ -33,9 +31,7 @@ import 'youtube_datasource.dart';
 import 'album_art_cache.dart';
 import 'audio_cache_service.dart';
 import 'fouca/fouca_engine.dart';
-import 'playback_backend.dart';
 import 'playback_history_service.dart';
-import 'youtube_service.dart';
 import '../widgets/components/app_toast.dart';
 
 /// A monotonically increasing token used to cancel in-flight load operations
@@ -76,13 +72,16 @@ class _ResolvedSource {
 }
 
 class MyAudioHandler extends BaseAudioHandler {
-  /// The `just_audio` player, kept for the default engine path.
-  final AudioPlayer _player = AudioPlayer();
-
-  /// The active playback engine.
+  /// The one and only playback engine.
   ///
-  /// Defaults to `just_audio`; the settings screen can switch it to fouca.
-  late PlaybackBackend _backend;
+  /// It is created asynchronously, because the native bridge has to be
+  /// initialized first. Every transport method awaits [_engineReady] before
+  /// it touches the engine.
+  FoucaEngine? _engine;
+
+  /// Completes once the engine exists — or with the reason it could not
+  /// be created.
+  late final Future<FoucaEngine> _engineReady;
 
   int _currentIndex = 0;
   AudioServiceRepeatMode _repeatMode = AudioServiceRepeatMode.none;
@@ -97,20 +96,6 @@ class MyAudioHandler extends BaseAudioHandler {
 
   bool _isDisposed = false;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
-
-  /// Whether the playback engine is being swapped right now.
-  ///
-  /// While the swap runs, the outgoing engine reports `idle`. audio_service
-  /// treats an `idle` transition as "the session ended" and stops the
-  /// platform service, which tears down the MPRIS D-Bus connection on Linux.
-  /// The swap is invisible to the user, so the idle state is swallowed.
-  bool _switchingEngine = false;
-
-  /// Subscriptions to the active backend's streams.
-  ///
-  /// Kept apart from [_subscriptions] because they are replaced whenever the
-  /// playback engine changes.
-  final List<StreamSubscription<dynamic>> _backendSubscriptions = [];
 
   final AlbumArtCache _artCache = AlbumArtCache();
 
@@ -130,69 +115,36 @@ class MyAudioHandler extends BaseAudioHandler {
   double _normalizationTargetLufs = -14.0;
   final Map<String, double> _gainMap = {};
 
-  /// The current playback speed, mirrored for the media session.
-  double _playbackSpeed = 1.0;
-
   // Playback speed & pitch — applied to _player via setPlaybackSpeed/setPlaybackPitch
   // and read back through player.speed / player.pitch streams.
 
   MyAudioHandler() {
-    _backend = JustAudioBackend(_player);
+    _engineReady = _createEngine();
     _init();
   }
 
-  /// Switches the playback engine.
+  /// Creates the engine and wires its streams.
   ///
-  /// The current item is reloaded into the new engine so playback continues.
-  Future<void> setPlaybackEngine(PlaybackEngine engine) async {
-    if (_isDisposed) return;
+  /// There is no fallback engine any more: when the native library is
+  /// missing the handler says so loudly instead of silently degrading.
+  Future<FoucaEngine> _createEngine() async {
+    final engine = await FoucaEngine.create();
+    if (engine == null) {
+      throw StateError(
+        'the fouca native library is missing — run scripts/build_fouca.sh',
+      );
+    }
+    _engine = engine;
+    _attachEngineListeners(engine);
+    return engine;
+  }
 
-    final wasPlaying = _backend.isPlaying;
-    final position = _backend.position;
-    final currentPath = mediaItem.value?.id;
-
-    // Tearing the old engine down makes the backend report `idle`, and
-    // audio_service reacts to an `idle` transition by stopping the platform
-    // service — which on Linux closes the MPRIS D-Bus connection for good.
-    // The switch is transparent to the user, so the idle state is swallowed
-    // here and the media session keeps the state it already had.
-    _switchingEngine = true;
-
+  /// Awaits the engine, or throws the reason it is unavailable.
+  Future<FoucaEngine> _requireEngine() async {
     try {
-      // Silence the outgoing engine before tearing it down, so the two
-      // engines never overlap in time.
-      try {
-        await _backend.stop();
-      } catch (_) {}
-      await _backend.dispose();
-
-      switch (engine) {
-        case PlaybackEngine.justAudio:
-          _backend = JustAudioBackend(_player);
-        case PlaybackEngine.fouca:
-          final fouca = await FoucaEngine.create();
-          if (fouca == null) {
-            // The native library is unavailable; fall back to just_audio.
-            _backend = JustAudioBackend(_player);
-            break;
-          }
-          _backend = FoucaBackend(fouca);
-      }
-
-      _attachBackendListeners();
-
-      // Reload the current item into the new engine.
-      if (currentPath != null && !currentPath.isStreaming) {
-        try {
-          await _backend.setFile(currentPath);
-          await _backend.seek(position);
-          if (wasPlaying) await _backend.play();
-        } catch (e) {
-          debugPrint('MyAudioHandler: engine switch reload failed: $e');
-        }
-      }
-    } finally {
-      _switchingEngine = false;
+      return await _engineReady;
+    } catch (e) {
+      throw StateError('$e');
     }
   }
 
@@ -200,30 +152,27 @@ class MyAudioHandler extends BaseAudioHandler {
   // Public surface
   // ---------------------------------------------------------------------------
 
-  AudioPlayer get player => _player;
-
-  /// The active backend.
+  /// The active engine.
   ///
-  /// The UI and signal layers read playback state through this rather than
-  /// through [player], so they work with either engine.
-  PlaybackBackend get backend => _backend;
+  /// Null until the native library has been loaded.
+  FoucaEngine? get engine => _engine;
 
-  /// The playhead position stream, independent of the active engine.
+  /// The playhead position stream.
   ///
-  /// The backend object is replaced when the engine changes, so consumers
-  /// must not subscribe to `backend.positionStream` directly — that would
-  /// leave them listening to a disposed backend. This stream is re-bound on
-  /// every engine switch and stays valid for the handler's lifetime.
+  /// The engine is stable for the handler's lifetime, so consumers can
+  /// subscribe to it directly.
   Stream<Duration> get positionStream => _positionController.stream;
 
   final StreamController<Duration> _positionController =
       StreamController<Duration>.broadcast();
 
-  /// The playhead position, regardless of the active engine.
-  Duration get position => _backend.position;
+  /// The playhead position.
+  Duration _position = Duration.zero;
+  Duration get position => _position;
 
-  /// The loaded item's duration, regardless of the active engine.
-  Duration? get duration => _backend.duration;
+  /// The loaded item's duration.
+  Duration? _duration;
+  Duration? get duration => _duration;
 
   // ---------------------------------------------------------------------------
   // Initialization
@@ -233,80 +182,56 @@ class MyAudioHandler extends BaseAudioHandler {
     _normalizationEnabled = settingsSignal.audioNormalization.value;
     _normalizationTargetLufs = settingsSignal.normalizationTargetLufs.value;
 
-    _attachBackendListeners();
-
     _subscriptions.add(
       mediaItem.listen((item) {
         if (!_isDisposed && item != null) _updateWidget();
       }),
     );
-
-    // Restore the persisted engine choice. `settingsSignal` is loaded before
-    // the handler is built, so the value is already available here.
-    final saved = PlaybackEngine.fromStorage(
-      settingsSignal.playbackEngine.value,
-    );
-    if (saved != PlaybackEngine.justAudio) {
-      await setPlaybackEngine(saved);
-    }
   }
 
-  /// Subscribes to the active backend's streams.
-  ///
-  /// Called on init and again after an engine switch.
-  void _attachBackendListeners() {
-    // Cancel the previous backend's subscriptions first. The old backend
-    // is disposed on a switch, and a stale listener would keep pushing
-    // stale positions into the media session.
-    for (final sub in _backendSubscriptions) {
-      sub.cancel();
-    }
-    _backendSubscriptions.clear();
-
-    _backendSubscriptions.add(
-      _backend.stateStream.listen(_onBackendStateChanged),
+  /// Subscribes to the engine's streams.
+  void _attachEngineListeners(FoucaEngine engine) {
+    _subscriptions.add(
+      engine.stateStream.listen(_onEngineStateChanged),
     );
-    _backendSubscriptions.add(
-      _backend.positionStream.listen((position) {
+    _subscriptions.add(
+      engine.positionStream.listen((position) {
         if (_isDisposed) return;
+        _position = position;
         playbackState.add(
           playbackState.value.copyWith(updatePosition: position),
         );
-        // Re-broadcast on the engine-agnostic stream.
         _positionController.add(position);
       }),
     );
-    _backendSubscriptions.add(
-      _backend.durationStream.listen(_onDurationChanged),
+    _subscriptions.add(
+      engine.durationStream.listen(_onDurationChanged),
     );
-    _backendSubscriptions.add(
-      _backend.completedStream.listen((_) => _onPlaybackCompleted()),
+    _subscriptions.add(
+      engine.completedStream.listen((_) => _onPlaybackCompleted()),
+    );
+    _subscriptions.add(
+      engine.errorStream.listen(_onEngineError),
     );
   }
 
-  /// Maps a backend state onto the media session state.
-  static AudioProcessingState _mapBackendState(EnginePlaybackState state) {
+  /// Maps an engine state onto the media session state.
+  static AudioProcessingState _mapEngineState(FoucaEngineState state) {
     return switch (state) {
-      EnginePlaybackState.idle => AudioProcessingState.idle,
-      EnginePlaybackState.loading => AudioProcessingState.loading,
-      EnginePlaybackState.ready => AudioProcessingState.ready,
-      EnginePlaybackState.playing => AudioProcessingState.ready,
-      EnginePlaybackState.paused => AudioProcessingState.ready,
-      EnginePlaybackState.completed => AudioProcessingState.completed,
-      EnginePlaybackState.error => AudioProcessingState.error,
+      FoucaEngineState.idle => AudioProcessingState.idle,
+      FoucaEngineState.loading => AudioProcessingState.loading,
+      FoucaEngineState.ready => AudioProcessingState.ready,
+      FoucaEngineState.playing => AudioProcessingState.ready,
+      FoucaEngineState.paused => AudioProcessingState.ready,
+      FoucaEngineState.completed => AudioProcessingState.completed,
+      FoucaEngineState.error => AudioProcessingState.error,
     };
   }
 
-  void _onBackendStateChanged(EnginePlaybackState state) {
+  void _onEngineStateChanged(FoucaEngineState state) {
     if (_isDisposed) return;
 
-    // An engine swap makes the outgoing backend report `idle`. Publishing
-    // that would make audio_service stop the platform service, which closes
-    // the MPRIS D-Bus connection. The swap reloads the item into the new
-    // backend right after, so the idle state is dropped.
-    if (_switchingEngine && state == EnginePlaybackState.idle) return;
-
-    final playing = state == EnginePlaybackState.playing;
+    final playing = state == FoucaEngineState.playing;
 
     playbackState.add(
       playbackState.value.copyWith(
@@ -322,10 +247,10 @@ class MyAudioHandler extends BaseAudioHandler {
           MediaAction.seekBackward,
         },
         androidCompactActionIndices: const [0, 1, 3],
-        processingState: _mapBackendState(state),
+        processingState: _mapEngineState(state),
         playing: playing,
-        updatePosition: _backend.position,
-        speed: _playbackSpeed,
+        updatePosition: _position,
+        speed: settingsSignal.playbackSpeed.value,
         queueIndex: _currentIndex,
         shuffleMode: AudioServiceShuffleMode.none,
         repeatMode: _repeatMode,
@@ -333,6 +258,22 @@ class MyAudioHandler extends BaseAudioHandler {
     );
     _updateWidget();
     _handleHistoryTracking(playing);
+  }
+
+  /// Surfaces an engine error to the user.
+  ///
+  /// The reason comes from the native side, so a refused track says what
+  /// YouTube said instead of "playback failed".
+  void _onEngineError(String reason) {
+    if (_isDisposed) return;
+
+    audioSignal.lastPlaybackError.value = reason;
+    ToastService.show(reason, variant: AppToastVariant.error);
+    playbackState.add(
+      playbackState.value.copyWith(
+        processingState: AudioProcessingState.error,
+      ),
+    );
   }
 
   /// Handles the end of the current item.
@@ -348,8 +289,11 @@ class MyAudioHandler extends BaseAudioHandler {
     }
 
     if (_repeatMode == AudioServiceRepeatMode.one) {
-      _backend.seek(Duration.zero);
-      _backend.play();
+      final engine = _engine;
+      if (engine != null) {
+        engine.seek(Duration.zero);
+        engine.play();
+      }
     } else if (_repeatMode == AudioServiceRepeatMode.none && _isAtEnd) {
       stop();
     } else {
@@ -359,6 +303,7 @@ class MyAudioHandler extends BaseAudioHandler {
 
   void _onDurationChanged(Duration? duration) {
     if (_isDisposed || duration == null) return;
+    _duration = duration;
     final index = _currentIndex;
     if (index < 0 || index >= queue.value.length) return;
 
@@ -581,25 +526,33 @@ class MyAudioHandler extends BaseAudioHandler {
 
   @override
   Future<void> stop() async {
-    await _backend.stop();
+    final engine = await _requireEngine();
+    await engine.stop();
     await super.stop();
     _updateWidget();
   }
 
   @override
   Future<void> play() async {
-    if (_backend.state == EnginePlaybackState.idle) {
+    final engine = await _requireEngine();
+    if (engine.state == FoucaEngineState.idle) {
       await _playCurrent();
     } else {
-      await _backend.play();
+      await engine.play();
     }
   }
 
   @override
-  Future<void> pause() => _backend.pause();
+  Future<void> pause() async {
+    final engine = await _requireEngine();
+    await engine.pause();
+  }
 
   @override
-  Future<void> seek(Duration position) => _backend.seek(position);
+  Future<void> seek(Duration position) async {
+    final engine = await _requireEngine();
+    await engine.seek(position);
+  }
 
   @override
   Future<void> skipToNext() async {
@@ -615,8 +568,9 @@ class MyAudioHandler extends BaseAudioHandler {
   @override
   Future<void> skipToPrevious() async {
     if (queue.value.isEmpty) return;
-    if (_backend.position.inSeconds > 3) {
-      await _backend.seek(Duration.zero);
+    if (_position.inSeconds > 3) {
+      final engine = await _requireEngine();
+      await engine.seek(Duration.zero);
       return;
     }
     _currentIndex = _getPreviousIndex();
@@ -669,27 +623,32 @@ class MyAudioHandler extends BaseAudioHandler {
   }
 
   Future<void> setPlaybackSpeed(double speed) async {
-    _playbackSpeed = speed;
     try {
-      await _backend.setPlaybackParams(
+      final engine = await _requireEngine();
+      await engine.setPlaybackParams(
         speed: speed,
-        pitch: settingsSignal.playbackPitch.value,
+        pitchCents: (settingsSignal.playbackPitch.value - 1.0) * 1200.0,
         syncPitch: settingsSignal.syncPitchWithSpeed.value,
       );
     } catch (_) {
-      // setSpeed is supported on every backend we ship with, but stay safe.
+      // The engine may not be up yet; the settings effect re-applies it.
     }
   }
 
   Future<void> setPlaybackPitch(double pitch) async {
     try {
-      await _backend.setPlaybackParams(
-        speed: _playbackSpeed,
-        pitch: pitch,
+      final engine = await _requireEngine();
+      await engine.setPlaybackParams(
+        // The live speed, not the mirror: the mirror is only updated by
+        // `setPlaybackSpeed`, so it goes stale after a restart or an
+        // external change — and a stale speed makes the engine compute
+        // the wrong pitch offset.
+        speed: settingsSignal.playbackSpeed.value,
+        pitchCents: (pitch - 1.0) * 1200.0,
         syncPitch: settingsSignal.syncPitchWithSpeed.value,
       );
     } catch (_) {
-      // setPitch is unsupported on some platforms; no-op.
+      // The engine may not be up yet; the settings effect re-applies it.
     }
   }
 
@@ -698,18 +657,20 @@ class MyAudioHandler extends BaseAudioHandler {
   /// Zero means gapless.
   Future<void> setCrossfade(Duration duration) async {
     try {
-      await _backend.setCrossfade(duration);
+      final engine = await _requireEngine();
+      await engine.setCrossfade(duration);
     } catch (_) {
-      // The MPV engine has no crossfade; no-op.
+      // The engine may not be up yet; the settings effect re-applies it.
     }
   }
 
   /// Pushes the DSP parameters (EQ, reverb, gain) into the engine.
   Future<void> setDsp(DspSettings settings) async {
     try {
-      await _backend.setDsp(settings);
+      final engine = await _requireEngine();
+      await engine.setDspSettings(settings);
     } catch (_) {
-      // The MPV engine has no EQ; no-op.
+      // The engine may not be up yet; the settings effect re-applies it.
     }
   }
 
@@ -736,7 +697,7 @@ class MyAudioHandler extends BaseAudioHandler {
       reverbMix: settingsSignal.reverbMix.value,
       reverbRoomSize: settingsSignal.reverbRoomSize.value,
       reverbDamping: settingsSignal.reverbDamping.value,
-      speed: _playbackSpeed,
+      speed: settingsSignal.playbackSpeed.value,
       pitchCents: (settingsSignal.playbackPitch.value - 1.0) * 1200.0,
       syncPitch: settingsSignal.syncPitchWithSpeed.value,
     );
@@ -758,22 +719,9 @@ class MyAudioHandler extends BaseAudioHandler {
   }
 
   void _applyNormalization(String trackId) {
-    // The fouca engine applies the gain in its DSP chain, so the volume
-    // stays at unity there.
-    if (_backend.supportsDsp) {
-      pushDspSettings();
-      return;
-    }
-
-    if (!_normalizationEnabled) {
-      _backend.setVolume(1.0);
-      return;
-    }
-    var gainDb = _gainMap[trackId] ?? 0.0;
-    if (gainDb.isNaN || gainDb.isInfinite) gainDb = 0;
-    final adjusted = gainDb + (_normalizationTargetLufs + 14.0);
-    final volume = pow(10.0, adjusted / 20.0).clamp(0.1, 2.0).toDouble();
-    _backend.setVolume(volume);
+    // The engine applies the gain in its DSP chain, so the volume stays at
+    // unity.
+    pushDspSettings();
   }
 
   // ---------------------------------------------------------------------------
@@ -902,9 +850,11 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> _playCurrent() async {
     if (_isDisposed || queue.value.isEmpty) return;
 
-    // Pause the underlying player immediately so the previous track doesn't
-    // keep playing while we resolve a new source.
-    if (_backend.isPlaying) await _backend.pause();
+    final engine = await _requireEngine();
+
+    // Pause the engine immediately so the previous track doesn't keep
+    // playing while we resolve a new source.
+    if (engine.state == FoucaEngineState.playing) await engine.pause();
 
     final token = _LoadToken(++_loadGeneration);
     _activeToken = token;
@@ -932,25 +882,25 @@ class MyAudioHandler extends BaseAudioHandler {
       // so the first samples come out long before the track is fully
       // fetched.
       if (source.isStream) {
-        await _backend.loadStream(source.streamHandle!);
+        await engine.loadStream(source.streamHandle!);
         _throwIfCancelled(token);
 
-        await _backend.play();
+        await engine.play();
         _consecutiveErrors = 0;
         return;
       }
 
-      // The backend loads local files by path. Streaming sources are
-      // resolved to a cached file first, so both engines see a plain path.
+      // The engine loads local files by path. Streaming sources are
+      // resolved to a cached file first, so it sees a plain path.
       final localPath = source.localPath;
       if (localPath == null) {
         throw StateError('no playable source for this track');
       }
 
-      await _backend.setFile(localPath);
+      await engine.setFile(localPath);
       _throwIfCancelled(token);
 
-      await _backend.play();
+      await engine.play();
       _consecutiveErrors = 0;
 
       // The engine crossfades into the next track, so it has to be told
@@ -958,8 +908,6 @@ class MyAudioHandler extends BaseAudioHandler {
       await _queueNextTrack();
     } on _LoadCancelled {
       // Normal control flow; no logging.
-    } on PlayerInterruptedException {
-      // Already handled by the player; no-op.
     } catch (e) {
       if (e.toString().contains('Loading interrupted')) return;
       // Only surface errors for the still-active load.
@@ -1055,11 +1003,8 @@ class MyAudioHandler extends BaseAudioHandler {
   ) async {
     if (item.id.isStreaming) {
       final id = item.id;
-      final source = id.isYt
-          ? SongSource.youtubeMusic
-          : id.isSc
-              ? SongSource.soundcloud
-              : SongSource.youtubeMusic;
+      // Every streaming source is YouTube Music now — SoundCloud is gone.
+      const source = SongSource.youtubeMusic;
       final providerId = id.substring(id.indexOf(':') + 1);
 
       // Cache hit → play cached file directly.
@@ -1086,69 +1031,50 @@ class MyAudioHandler extends BaseAudioHandler {
       }
       _throwIfCancelled(token);
 
-      // The fouca engine can play a track straight from the download
-      // buffer, so the first samples come out long before the whole track
-      // was fetched. The MPV engine keeps the file-first path.
-      if (_backend.supportsProgressiveStreaming) {
-        final progressive = await _openProgressive(
-          source,
-          providerId,
-          useCache ? downloadBase : '',
-        );
-        _throwIfCancelled(token);
-        if (progressive != null) {
-          debugPrint(
-            'MyAudioHandler: streaming $providerId progressively '
-            '(handle ${progressive.handle})',
-          );
-          return _ResolvedSource.stream(progressive.handle);
-        }
-        // The native resolver could not handle it, so the file-first path
-        // takes over.
+      // The engine plays a track straight from the download buffer, so the
+      // first samples come out long before the whole track was fetched.
+      final progressive = await _openProgressive(
+        source,
+        providerId,
+        useCache ? downloadBase : '',
+      );
+      _throwIfCancelled(token);
+      if (progressive != null) {
         debugPrint(
-          'MyAudioHandler: progressive streaming unavailable for $providerId, '
-          'falling back to a full download',
+          'MyAudioHandler: streaming $providerId progressively '
+          '(handle ${progressive.handle})',
         );
+        return _ResolvedSource.stream(progressive.handle);
       }
+      // The native resolver could not handle it, so the file-first path
+      // takes over.
+      debugPrint(
+        'MyAudioHandler: progressive streaming unavailable for $providerId, '
+        'falling back to a full download',
+      );
 
-      File? file;
-      if (item.id.isYt) {
-        // YouTube Music: yt-dlp (handles PoToken/VISIONOS client).
-        debugPrint('MyAudioHandler: cache miss for $providerId, downloading via yt-dlp');
-        if (useCache) {
-          file = await audioCacheService.cacheStream(source, providerId);
-        } else {
-          file = await youtubeService.downloadAudioToFile(providerId, downloadBase);
-        }
-        _throwIfCancelled(token);
-        if (file == null) {
-          audioSignal.lastPlaybackError.value =
-              'yt-dlp failed to download $providerId';
-          throw Exception('yt-dlp download failed for $providerId');
-        }
-        audioSignal.lastPlaybackError.value = null;
-      } else if (item.id.isSc) {
-        // SoundCloud: use the registered stream service.
-        debugPrint('MyAudioHandler: downloading $providerId via SC stream service');
-        if (useCache) {
-          file = await audioCacheService.cacheStream(source, providerId);
-        } else {
-          final streamService = providerRegistry.streamService(source);
-          file = await streamService.downloadAudioToFile(providerId, downloadBase);
-        }
-        _throwIfCancelled(token);
-        if (file == null) {
-          audioSignal.lastPlaybackError.value =
-              'Failed to download $providerId';
-          throw Exception('SC download failed for $providerId');
-        }
-        audioSignal.lastPlaybackError.value = null;
-      } else {
+      // No provider is registered for this prefix.
+      if (!providerRegistry.has(source)) {
         throw UnimplementedError(
           'Streaming provider for ${item.id} is not registered. '
           'Register it in main.dart with providerRegistry.register().',
         );
       }
+
+      final file = await providerRegistry
+          .streamService(source)
+          .downloadAudioToFile(
+            providerId,
+            downloadBase,
+            preferHighQuality: settingsSignal.preferHighQualityStream.value,
+          );
+      _throwIfCancelled(token);
+      if (file == null) {
+        audioSignal.lastPlaybackError.value =
+            'could not download $providerId';
+        throw Exception('download failed for $providerId');
+      }
+      audioSignal.lastPlaybackError.value = null;
       debugPrint(
         'MyAudioHandler: ✓ downloaded ${file.path} '
         '(${(await file.length() ~/ 1024)} KB)',
@@ -1174,7 +1100,7 @@ class MyAudioHandler extends BaseAudioHandler {
     if (next.id.isStreaming) return;
 
     try {
-      await _backend.queueNext(next.id);
+      await (await _requireEngine()).queueNext(next.id);
     } catch (e) {
       debugPrint('MyAudioHandler: queueNext failed: $e');
     }
@@ -1182,23 +1108,27 @@ class MyAudioHandler extends BaseAudioHandler {
 
   /// Opens a progressive stream for [providerId] through its provider.
   ///
-  /// Returns null when the provider has no progressive path or the native
-  /// resolver failed, so the caller can fall back to a full download.
+  /// Returns null when the provider has no progressive path, so the caller
+  /// can fall back to a full download. A resolution failure is *not*
+  /// swallowed: the reason reaches the user, because a track that silently
+  /// fails to play is the worst outcome.
   Future<ProgressiveStream?> _openProgressive(
     SongSource source,
     String providerId,
     String cachePath,
   ) async {
+    final streamService = providerRegistry.streamService(source);
     try {
-      final streamService = providerRegistry.streamService(source);
       return await streamService.openStream(
         providerId,
         preferHighQuality: settingsSignal.preferHighQualityStream.value,
         cachePath: cachePath,
       );
-    } catch (e) {
-      debugPrint('MyAudioHandler: progressive open failed for $providerId: $e');
-      return null;
+    } on Exception catch (e) {
+      // The native resolver reports *why* YouTube refused the track. That
+      // reason is the most useful thing the user can be told, so it is
+      // surfaced instead of a generic "playback failed".
+      throw Exception('could not resolve stream: $e');
     }
   }
 
@@ -1311,21 +1241,12 @@ class MyAudioHandler extends BaseAudioHandler {
     }
     _subscriptions.clear();
 
-    for (final sub in _backendSubscriptions) {
-      await sub.cancel();
-    }
-    _backendSubscriptions.clear();
-
     await _positionController.close();
 
-    // Dispose the active backend. It only silences the shared player; the
+    // Dispose the engine. It only silences the shared player; the
     // player itself is owned by the handler and disposed below.
     try {
-      await _backend.dispose();
-    } catch (_) {}
-
-    try {
-      await _player.dispose();
+      await _engine?.dispose();
     } catch (_) {}
   }
 }

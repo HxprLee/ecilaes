@@ -33,7 +33,7 @@
 # before runApp() ever runs, leaving the splash screen visible.
 -keep class org.hxprlee.ecilaes.** { *; }
 
-# audio_service / just_audio
+# audio_service
 -keep class com.ryanheise.** { *; }
 
 # file_picker
@@ -44,6 +44,3 @@
 
 # flutter_curl
 -keep class com.ajinasokan.flutter_curl.** { *; }
-
-# media_kit
--keep class com.mr.crossbow.** { *; }

@@ -41,7 +41,6 @@ class _CacheManagementScreenState extends State<CacheManagementScreen> {
   CacheStats? _artistArtStats;
   CacheStats? _lyricsStats;
   CacheStats? _audioStats;
-  CacheStats? _mpvStats;
 
   @override
   void initState() {
@@ -57,7 +56,6 @@ class _CacheManagementScreenState extends State<CacheManagementScreen> {
     final artist = await cacheService.getArtistArtStats();
     final lyrics = await cacheService.getLyricsStats();
     final audio = await cacheService.getAudioStats();
-    final mpv = await cacheService.getMpvCacheStats();
 
     if (mounted) {
       setState(() {
@@ -66,7 +64,6 @@ class _CacheManagementScreenState extends State<CacheManagementScreen> {
         _artistArtStats = artist;
         _lyricsStats = lyrics;
         _audioStats = audio;
-        _mpvStats = mpv;
         _isLoading = false;
       });
     }
@@ -246,16 +243,6 @@ class _CacheManagementScreenState extends State<CacheManagementScreen> {
                               },
                             ),
                             const SettingsDivider(indent: 16),
-                            _buildCacheItem(
-                              title: 'Player Cache',
-                              description: 'Temporary demux files written by MPV',
-                              icon: Icons.graphic_eq,
-                              stats: _mpvStats,
-                              onClear: () async {
-                                await cacheService.clearMpvCache();
-                                await _loadStats();
-                              },
-                            ),
                           ],
                         ),
                       ),

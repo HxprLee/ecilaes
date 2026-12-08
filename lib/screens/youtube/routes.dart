@@ -33,15 +33,6 @@ List<GoRoute> get youtubeRoutes => [
       return buildPageWithTransition(state, YoutubeMusicScreen(source: source));
     },
   ),
-  // SoundCloud uses the same screen — it has no detail screens, so tapping
-  // items only plays them (the `mapToSong` path handles that correctly).
-  GoRoute(
-    path: AppRoutes.soundcloud,
-    pageBuilder: (context, state) => buildPageWithTransition(
-      state,
-      YoutubeMusicScreen(source: SongSource.soundcloud),
-    ),
-  ),
   GoRoute(
     path: '${AppRoutes.youtubeMusic}/album/:id',
     pageBuilder: (context, state) {

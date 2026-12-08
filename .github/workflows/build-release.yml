@@ -41,8 +41,24 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install Android NDK
+        run: |
+          # Must match flutter.ndkVersion (see android/app/build.gradle.kts).
+          sdkmanager "ndk;28.2.13676358" "platform-tools"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
       - name: Install dependencies
         run: flutter pub get
+
+      - name: Build fouca for Android
+        run: bash scripts/build_fouca.sh --android --release
 
       - name: Setup Keystore
         env:
@@ -82,13 +98,16 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Install Linux build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             clang cmake ninja-build pkg-config \
             libgtk-3-dev liblzma-dev file \
-            libayatana-appindicator3-dev
+            libayatana-appindicator3-dev \
+            libasound2-dev
 
       - name: Install appimagetool
         run: |
@@ -123,11 +142,23 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
       - name: Install dependencies
         run: flutter pub get
 
       - name: Build Windows release
         run: flutter build windows --release
+
+      - name: Build fouca (Rust engine)
+        run: |
+          cargo build --release --manifest-path rust/fouca/Cargo.toml --target x86_64-pc-windows-msvc
+          # LoadLibrary searches the executor's directory, so the DLL has to
+          # sit next to ecilaes.exe — not in runner/lib/.
+          copy rust/fouca/target/x86_64-pc-windows-msvc/release/fouca.dll build/windows/x64/runner/Release/
+          dir build/windows/x64/runner/Release/fouca.dll
 
       - name: Derive version
         id: version

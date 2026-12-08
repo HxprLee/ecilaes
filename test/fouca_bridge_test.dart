@@ -29,7 +29,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ecilaes/services/fouca/fouca_engine.dart';
-import 'package:ecilaes/services/playback_backend.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Whether the native library is available.
@@ -231,5 +230,31 @@ void main() {
     );
 
     await engine.dispose();
+  });
+
+  test('a refused track reports the reason instead of failing silently', () async {
+    if (!_hasNativeLibrary) {
+      markTestSkipped('native library not built');
+      return;
+    }
+
+    // A video id that cannot exist. The resolver must report *why* it
+    // could not resolve the track, so the user is not left guessing.
+    Object? caught;
+    try {
+      await FoucaEngine.openStream(
+        videoId: 'ecilaes-invalid-video-id',
+        preferHighQuality: false,
+      );
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught, isNotNull, reason: 'the resolution failure must be reported');
+    expect(
+      caught.toString(),
+      isNotEmpty,
+      reason: 'the failure must carry a reason',
+    );
   });
 }

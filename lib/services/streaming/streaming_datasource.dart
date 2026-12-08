@@ -19,8 +19,8 @@ import '../../models/song.dart';
 
 /// Abstract interface for a streaming music provider's metadata layer.
 ///
-/// Implementations wrap each provider's API (YouTube Music, SoundCloud, etc.)
-/// and expose a unified surface for search, browse, and detail lookups.
+/// Implementations wrap each provider's API (YouTube Music today) and
+/// expose a unified surface for search, browse, and detail lookups.
 abstract class StreamingDatasource {
   /// The source this datasource serves.
   SongSource get source;
@@ -29,7 +29,7 @@ abstract class StreamingDatasource {
   String get displayName;
 
   /// FontAwesome icon name used in the nav bar and provider cards
-  /// (e.g., 'youtube', 'soundcloud').
+  /// (e.g., 'youtube').
   String get iconName;
 
   // -------------------------------------------------------------------------

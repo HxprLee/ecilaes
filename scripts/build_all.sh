@@ -72,6 +72,11 @@ done
 if $skip_android; then
   echo "=== Skipping Android builds ==="
 else
+  # The fouca Rust library ships inside the APK as jniLibs/<abi>/libfouca.so.
+  # FRB opens it by name on Android, so it must be built *before* the APK.
+  echo "=== Building fouca for Android (Rust engine) ==="
+  bash "$SCRIPT_DIR/build_fouca.sh" --android --release
+
   echo "=== Building Android (universal) ==="
   flutter build apk --release "${FLUTTER_ARGS[@]}"
   mkdir -p "$OUTPUT_DIR/android"
@@ -106,7 +111,7 @@ if ! $skip_linux; then
   # The fouca Rust library ships next to the executable. Build it after the
   # Flutter build so the bundle directory already exists.
   echo "=== Building fouca (Rust engine) ==="
-  bash "$SCRIPT_DIR/build_fouca.sh" release
+  bash "$SCRIPT_DIR/build_fouca.sh" --release
 
   if [[ ! -d "$RELEASE_BUNDLE" ]]; then
     echo "Error: Linux release bundle not found at $RELEASE_BUNDLE"

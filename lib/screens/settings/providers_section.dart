@@ -29,8 +29,6 @@ FaIconData _iconForProvider(String iconName) {
   switch (iconName) {
     case 'youtube':
       return FontAwesomeIcons.youtube;
-    case 'soundcloud':
-      return FontAwesomeIcons.soundcloud;
     default:
       return FontAwesomeIcons.music;
   }

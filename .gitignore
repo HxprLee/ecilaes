@@ -48,3 +48,6 @@ AGENTS.md
 
 # Rust / fouca
 rust/**/target/
+
+# fouca native library — built artifacts, not sources
+/android/app/src/main/jniLibs/

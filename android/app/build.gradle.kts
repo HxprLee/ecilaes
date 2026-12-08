@@ -17,7 +17,7 @@ plugins {
 android {
     namespace = "org.hxprlee.ecilaes"
     // compileSdk must be 37 — many plugins (file_selector, flutter_curl,
-    // media_kit, shared_preferences, sqflite, url_launcher, permission_handler,
+    // shared_preferences, sqflite, url_launcher, permission_handler,
     // etc.) require it via AAR metadata. targetSdk stays at 34: it controls
     // the Android runtime contract (MediaSession behavior, etc.) and 34 is
     // what audio_service 0.18.18 was built and tested against, so its

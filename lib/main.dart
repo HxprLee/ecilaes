@@ -24,7 +24,6 @@ import 'package:flutter/services.dart';
 import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:flutter_single_instance/flutter_single_instance.dart';
 import 'package:signals_flutter/signals_flutter.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:romanize/romanize.dart';
 import 'router.dart';
@@ -35,11 +34,9 @@ import 'services/platform_service.dart';
 import 'services/mpris_helper.dart';
 import 'services/streaming/provider_registry.dart';
 import 'services/streaming/youtube_stream_service.dart';
-import 'services/streaming/soundcloud_service.dart';
 import 'models/song.dart';
 import 'services/youtube_datasource.dart';
 import 'package:ecilaes/theme/app_theme_builder.dart';
-import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'utils/platform_utils.dart';
 
 import 'signals/audio_signal.dart';
@@ -61,15 +58,6 @@ Future<void> main() async {
   if (!kIsWeb && Platform.isAndroid) {
     SystemNavigator.setFrameworkHandlesBack(true);
   }
-
-  // Initialize JustAudioMediaKit (MPV backend)
-  //
-  // mpv's demuxer cache directory must be set before the first player is
-  // created. Left unset, mpv hands an empty path to FFmpeg's `cache:`
-  // protocol, which then fails on every file load with
-  // `MPV: [error] lavf: Failed to create file cache.`
-  JustAudioMediaKit.demuxerCacheDir = await _mpvCacheDir();
-  JustAudioMediaKit.ensureInitialized();
 
   // Initialize Navigation Listener
   initNavigationListener();
@@ -101,21 +89,12 @@ Future<void> main() async {
     youtubeDatasource,
     youtubeStreamService,
   );
-  providerRegistry.register(
-    SongSource.soundcloud,
-    soundcloudDatasource,
-    soundcloudStreamService,
-  );
 
-  // Initialize streaming providers (YTM always; SC only if enabled).
+  // Initialize the streaming provider.
   // NOT awaited: YoutubeDatasource.init() performs a network request, and
   // every public method already awaits init() itself. Awaiting it here
   // delays the first frame by the whole request.
   unawaited(youtubeDatasource.init());
-  if (settingsSignal.scEnabled.value) {
-    soundcloudDatasource.setAccessToken(settingsSignal.scAccessToken.value);
-    await soundcloudDatasource.init();
-  }
 
   debugPrint('APP_START: Initializing AudioService');
   // Register MPRIS on Linux before AudioService init so the platform is wired up
@@ -170,22 +149,6 @@ Future<void> requestAndroidPermissions() async {
     ].request();
 
     debugPrint('Android Permissions: $statuses');
-  }
-}
-
-/// The directory mpv uses for its on-disk demuxer cache.
-///
-/// Lives under the app's own cache root so the files land next to the other
-/// caches and are removed with them. mpv creates the directory when it is
-/// missing.
-Future<String?> _mpvCacheDir() async {
-  try {
-    final dir = await getApplicationDocumentsDirectory();
-    return '${dir.path}/ecilaes_cache/mpv';
-  } catch (_) {
-    // Without a cache root mpv keeps its default; the only consequence is
-    // the "Failed to create file cache" log line.
-    return null;
   }
 }
 

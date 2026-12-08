@@ -22,7 +22,6 @@ import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
 import '../../router/routes.dart';
-import '../../services/streaming/soundcloud_service.dart';
 import '../../signals/settings_signal.dart';
 import '../../theme/app_theme_tokens.dart';
 import '../../utils/navigation.dart';
@@ -157,48 +156,6 @@ class IntegrationsSection extends StatelessWidget {
                                   navigatePush(
                                       context, AppRoutes.settingsIntegrationsYoutubeLogin);
                                 },
-                        );
-                      }),
-                    ),
-
-                    const SizedBox(height: 24),
-
-                    // SoundCloud
-                    const SettingsSectionLabel('SoundCloud'),
-                    SettingsSection(
-                      child: SignalBuilder(builder: (context) {
-                        final hasToken = settingsSignal.scEnabled.value &&
-                            settingsSignal.scAccessToken.value != null &&
-                            settingsSignal.scAccessToken.value!.isNotEmpty;
-                        return SettingsTile(
-                          icon: FontAwesomeIcons.soundcloud,
-                          title: 'SoundCloud Account',
-                          subtitle: hasToken
-                              ? (settingsSignal.scUsername.value != null
-                                      ? 'Connected \u{2022} ${settingsSignal.scUsername.value}'
-                                      : 'Connected')
-                              : 'Not connected — required for search',
-                          trailing: hasToken
-                              ? TextButton(
-                                  onPressed: () {
-                                    settingsSignal.updateScCredentials(
-                                      enabled: false,
-                                      accessToken: '',
-                                    );
-                                    soundcloudDatasource.setAccessToken(null);
-                                  },
-                                  style: TextButton.styleFrom(
-                                    foregroundColor:
-                                        Theme.of(context).colorScheme.error,
-                                  ),
-                                  child: const Text('Disconnect'),
-                                )
-                              : const Icon(Icons.chevron_right, size: 20),
-                          onTap: () {
-                            if (kIsWeb) return;
-                            navigatePush(
-                                context, AppRoutes.settingsIntegrationsSoundcloudLogin);
-                          },
                         );
                       }),
                     ),

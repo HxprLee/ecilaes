@@ -149,17 +149,6 @@ class CacheService {
     await clearDirectory('$cacheDir/songs');
   }
 
-  /// The mpv demuxer cache — temporary files mpv writes while demuxing.
-  Future<CacheStats> getMpvCacheStats() async {
-    final cacheDir = await SongCache.cacheDir;
-    return getDirectoryStats('$cacheDir/mpv');
-  }
-
-  Future<void> clearMpvCache() async {
-    final cacheDir = await SongCache.cacheDir;
-    await clearDirectory('$cacheDir/mpv');
-  }
-
   Future<void> clearAll() async {
     await clearAlbumArt();
     await clearArtistArt();
@@ -167,7 +156,6 @@ class CacheService {
     await clearMetadata();
     await clearAudioCache();
     await clearYtData();
-    await clearMpvCache();
   }
 }
 

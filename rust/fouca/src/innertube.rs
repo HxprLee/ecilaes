@@ -27,7 +27,7 @@
 //! Dart side keeps the `yt-dlp` path as a fallback.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -179,6 +179,17 @@ impl StreamInfo {
             .as_secs() as i64;
         self.expires_at_unix > now
     }
+}
+
+/// The shared InnerTube client.
+///
+/// The client is process-wide on purpose. The visitor id it scrapes is
+/// expensive to obtain and is what keeps YouTube from bot-checking the
+/// requests, and the stream cache saves a round trip per track. A fresh
+/// client per track would re-scrape the visitor id every single time.
+pub fn shared() -> Arc<InnerTube> {
+    static CLIENT: OnceLock<Arc<InnerTube>> = OnceLock::new();
+    Arc::clone(CLIENT.get_or_init(|| Arc::new(InnerTube::new())))
 }
 
 /// The InnerTube client.

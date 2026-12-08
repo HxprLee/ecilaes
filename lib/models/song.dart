@@ -14,14 +14,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-/// The origin of a song — local filesystem, YouTube Music, SoundCloud, etc.
+/// The origin of a song — local filesystem, YouTube Music, etc.
 enum SongSource {
   /// Local file on the device's music directories.
   local,
   /// YouTube Music stream (`yt:<videoId>`).
   youtubeMusic,
-  /// SoundCloud stream (`sc:<trackId>`).
-  soundcloud,
 }
 
 class Song {
@@ -40,7 +38,7 @@ class Song {
   final double albumGainDb; // ReplayGain album gain in dB
   final double albumPeak; // ReplayGain album peak
   /// Cached streaming-provider artwork URL — set when the song is fetched from
-  /// a streaming API (YouTube Music, SoundCloud, etc.).
+  /// a streaming API (YouTube Music, etc.).
   final String? thumbnailUrl;
 
   Song({
@@ -65,7 +63,6 @@ class Song {
   /// Returns null for local files (use [source] extension method instead).
   SongSource? get streamingSource {
     if (path.startsWith('yt:')) return SongSource.youtubeMusic;
-    if (path.startsWith('sc:')) return SongSource.soundcloud;
     return null;
   }
 

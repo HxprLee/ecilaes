@@ -49,6 +49,98 @@ const RING_SECONDS: f32 = 0.5;
 /// or starts with a click.
 const FADE_FRAMES: f32 = 480.0;
 
+/// The sample rates the engine prefers, best first.
+///
+/// 48 kHz is what most streaming content is mastered at, so it avoids a
+/// resample on most tracks. 44.1 kHz is the CD rate and the fallback.
+const PREFERRED_SAMPLE_RATES: [u32; 2] = [48_000, 44_100];
+
+/// Picks the output configuration to open the device with.
+///
+/// `cpal`'s own default picks the *maximum* sample rate the device
+/// supports, which on some backends is 192 kHz — the engine would then
+/// resample every track up and waste CPU for no benefit. It also prefers
+/// F32, but many ALSA devices only expose S16, and with no second engine to
+/// fall back to, an S16 device has to work.
+///
+/// The pick is therefore explicit: F32 stereo at the best preferred rate,
+/// then the same at any other rate, then S16/U16 stereo, and only then the
+/// device's own default.
+fn pick_output_config(configs: &[cpal::SupportedStreamConfigRange]) -> Option<cpal::SupportedStreamConfig> {
+    fn matches(
+        range: &cpal::SupportedStreamConfigRange,
+        format: cpal::SampleFormat,
+        channels: u16,
+        rate: u32,
+    ) -> bool {
+        range.channels() == channels
+            && range.sample_format() == format
+            && range.min_sample_rate().0 <= rate
+            && rate <= range.max_sample_rate().0
+    }
+
+    fn build(
+        range: &cpal::SupportedStreamConfigRange,
+        format: cpal::SampleFormat,
+        channels: u16,
+        rate: u32,
+    ) -> cpal::SupportedStreamConfig {
+        cpal::SupportedStreamConfig::new(
+            channels,
+            cpal::SampleRate(rate),
+            range.buffer_size().clone(),
+            format,
+        )
+    }
+
+    for &format in &[cpal::SampleFormat::F32, cpal::SampleFormat::I16, cpal::SampleFormat::U16] {
+        for &rate in &PREFERRED_SAMPLE_RATES {
+            for &channels in &[2u16, 1u16] {
+                if let Some(range) = configs
+                    .iter()
+                    .find(|r| matches(r, format, channels, rate))
+                {
+                    return Some(build(range, format, channels, rate));
+                }
+            }
+        }
+
+        // No preferred rate is available for this format. Take the lowest
+        // rate the device offers, so the engine resamples as little as
+        // possible.
+        if let Some(range) = configs
+            .iter()
+            .filter(|r| r.sample_format() == format)
+            .min_by_key(|r| (r.min_sample_rate().0, r.channels()))
+        {
+            return Some(build(
+                range,
+                format,
+                range.channels(),
+                range.min_sample_rate().0,
+            ));
+        }
+    }
+
+    None
+}
+
+/// Converts an f32 sample to a signed 16-bit integer.
+///
+/// The value is clamped to [-1.0, 1.0] first, so a sample outside the range
+/// saturates instead of wrapping around into a loud click.
+fn f32_to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+}
+
+/// Converts an f32 sample to an unsigned 16-bit integer.
+///
+/// Unsigned 16-bit audio has its zero point at 32768, so the negative half
+/// of the range is offset by it.
+fn f32_to_u16(sample: f32) -> u16 {
+    (sample.clamp(-1.0, 1.0) * i16::MAX as f32 + 32768.0).clamp(0.0, 65535.0) as u16
+}
+
 /// Where the audio comes from.
 #[derive(Clone)]
 pub enum SourceKind {
@@ -164,6 +256,14 @@ impl FoucaEngine {
     /// The output device is opened lazily on the first `Load`, so creating
     /// the engine never fails because a device is missing.
     pub fn new() -> Result<Self> {
+        // On Android, `cpal`'s oboe backend needs the Android context before
+        // it can open an output device. The context has to be initialized
+        // before the output is opened, so it happens here.
+        #[cfg(target_os = "android")]
+        crate::android::init_android_context().map_err(|e| {
+            anyhow::anyhow!("could not initialize the Android context: {e}")
+        })?;
+
         let (tx, rx) = channel::<Command>();
         let state = Arc::new(Mutex::new(EngineState::Idle));
         let events = Arc::new(Mutex::new(VecDeque::new()));
@@ -422,6 +522,16 @@ fn worker_loop(
             }
             Ok(Command::Play) => {
                 wants_play = true;
+                // The state is set here as well, so a `Play` that arrives
+                // while the output is still opening is not lost. The
+                // tick below only moves `Ready` and `Paused` on to
+                // `Playing`, so a `Play` on a `Paused` engine would
+                // otherwise stay `Paused` forever — and the Dart side
+                // would keep reporting "not playing" no matter what the
+                // user pressed.
+                if mixer.current.is_some() {
+                    worker.set_state(EngineState::Playing);
+                }
             }
             Ok(Command::Pause) => {
                 wants_play = false;
@@ -551,7 +661,13 @@ fn worker_loop(
             match output.as_mut() {
                 Some(o) => {
                     o.play();
-                    if *worker.state.lock().unwrap() == EngineState::Ready {
+                    // `Playing` is reachable from `Ready` (a fresh load)
+                    // and from `Paused` (a resume). Without the `Paused`
+                    // case the engine stayed paused forever after the
+                    // first pause, and every control the user pressed
+                    // looked like it did nothing.
+                    let state = *worker.state.lock().unwrap();
+                    if state == EngineState::Ready || state == EngineState::Paused {
                         worker.set_state(EngineState::Playing);
                     }
                 }
@@ -710,16 +826,41 @@ fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
 /// Computes a valid input chunk size for the resampler.
 ///
 /// `rubato`'s `FftFixedInOut` requires the chunk size to be a multiple of
-/// `source_rate / gcd(source_rate, target_rate)`. The target rate is only
-/// known at playback time, so the chunk is computed for the worst case
-/// (the smallest rate unit) and verified against the actual target rate
-/// when the resampler is created.
+/// `source_rate / gcd(source_rate, target_rate)`, and it rounds the chunk
+/// up to a whole number of FFT blocks. For 44100 -> 48000 that is 4116
+/// frames, not the 4096 the pump asked for: a decode chunk of 4096 never
+/// satisfies `pos + chunk <= available`, so the resampler produced
+/// nothing on the first pump and only trickled afterwards. The ring ran
+/// dry and the device played silence between the bursts — the stutter.
 ///
-/// The chunk matches the decode pump's size, so one decoded chunk maps to
-/// exactly one resampler chunk.
+/// The chunk therefore has to be a multiple of whatever the resampler
+/// really wants. The device rate is only known at playback time, so the
+/// chunk is computed for the worst case (the smallest rate unit) and the
+/// real value is read back from the resampler when it is created.
 fn resample_chunk_size() -> usize {
     const CHUNK: usize = 4096;
     CHUNK
+}
+
+/// The number of source frames one resampler chunk holds.
+///
+/// `rubato` rounds the requested chunk up to a whole number of FFT
+/// blocks, so the real value is read back from the resampler instead of
+/// being assumed.
+fn resampler_input_frames(session: &mut DecodeSession, target_rate: u32) -> usize {
+    session.ensure_resampler(target_rate)
+}
+
+/// Rounds a frame count up to a multiple of `chunk`.
+///
+/// The decode buffer has to hold whole resampler chunks, so the request
+/// is rounded up. The extra frames are decoded but the resampler holds
+/// them back until the next chunk completes.
+fn round_up_to_chunk(frames: usize, chunk: usize) -> usize {
+    if chunk == 0 {
+        return frames;
+    }
+    frames.div_ceil(chunk) * chunk
 }
 
 /// Mixes two tracks on equal-power curves.
@@ -808,10 +949,20 @@ impl OutputStream {
             .default_output_device()
             .ok_or_else(|| anyhow::anyhow!("no default output device"))?;
 
-        let config = device.default_output_config()?;
+        let supported = match device.supported_output_configs() {
+            Ok(configs) => configs.collect::<Vec<_>>(),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "the output device reports no supported configurations: {e}"
+                ))
+            }
+        };
+        let chosen = pick_output_config(&supported).ok_or_else(|| {
+            anyhow::anyhow!("no supported output configuration (need f32, i16 or u16)")
+        })?;
 
-        let sample_rate = config.sample_rate().0;
-        let channels = config.channels() as u16;
+        let sample_rate = chosen.sample_rate().0;
+        let channels = chosen.channels() as u16;
 
         // Half a second of sound queued ahead of the speaker.
         let capacity = ((sample_rate as f32 * RING_SECONDS) as usize * channels as usize).max(4096);
@@ -853,90 +1004,136 @@ impl OutputStream {
             cb_lost_flag.store(true, Ordering::Release);
         };
 
-        let stream = match config.sample_format() {
+        // The callback body is shared by every sample format. It fills the
+        // output slice from the ring, applies the fade level and keeps the
+        // frame bookkeeping in frames (not samples), so the exact-frame
+        // crossfade survives the format conversion below.
+        let mut fill = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let ch = channels.max(1) as usize;
+
+            // A seek or a new track drops everything queued. The
+            // dropped frames still count as consumed, so the
+            // decoder's frame numbering stays in step with the
+            // speaker's.
+            if cb_flush_flag.load(Ordering::Acquire) {
+                let queued = consumer.slots();
+                if let Ok(chunk) = consumer.read_chunk(queued) {
+                    chunk.commit_all();
+                }
+                consumed += (queued / ch) as u64;
+                cb_played_counter.store(0, Ordering::Relaxed);
+                cb_flush_flag.store(false, Ordering::Release);
+            }
+
+            let frames = out.len() / ch;
+            let paused = cb_paused_flag.load(Ordering::Acquire);
+
+            // A speaker that already faded out takes nothing from the
+            // ring, so the song waits where it was instead of running
+            // ahead in silence.
+            if paused && level <= 0.0 {
+                out.fill(0.0);
+                return;
+            }
+
+            // The fade runs one frame at a time, so pausing and
+            // resuming never click.
+            let step_level = if paused {
+                -1.0 / FADE_FRAMES
+            } else {
+                1.0 / FADE_FRAMES
+            };
+
+            // Only whole frames are taken, so the playhead stays on a
+            // frame boundary.
+            let available = (consumer.slots() / ch) * ch;
+            let n = available.min(out.len());
+
+            if n == 0 {
+                // Nothing to play. The fade keeps moving so a paused
+                // speaker can reach silence.
+                level = (level + step_level * frames as f32).clamp(0.0, 1.0);
+                out.fill(0.0);
+                return;
+            }
+
+            if let Ok(chunk) = consumer.read_chunk(n) {
+                let (a, b) = chunk.as_slices();
+                for (i, sample) in a.iter().chain(b.iter()).enumerate() {
+                    if i % ch == 0 {
+                        level = (level + step_level).clamp(0.0, 1.0);
+                    }
+                    out[i] = sample * level;
+                }
+                chunk.commit_all();
+                out[n..].fill(0.0);
+
+                let taken = (n / ch) as u64;
+                // The next track starts at an exact output frame;
+                // from there on the playhead counts that track.
+                let switch_at = cb_switch_at_flag.load(Ordering::Acquire);
+                if switch_at != u64::MAX && consumed + taken >= switch_at {
+                    cb_switch_at_flag.store(u64::MAX, Ordering::Release);
+                    cb_played_counter
+                        .store(consumed + taken - switch_at, Ordering::Relaxed);
+                    cb_switched_flag.store(true, Ordering::Release);
+                } else {
+                    cb_played_counter.fetch_add(taken, Ordering::Relaxed);
+                }
+                consumed += taken;
+            }
+        };
+
+        let stream = match chosen.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &stream_config,
-                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let ch = channels.max(1) as usize;
-
-                    // A seek or a new track drops everything queued. The
-                    // dropped frames still count as consumed, so the
-                    // decoder's frame numbering stays in step with the
-                    // speaker's.
-                    if cb_flush_flag.load(Ordering::Acquire) {
-                        let queued = consumer.slots();
-                        if let Ok(chunk) = consumer.read_chunk(queued) {
-                            chunk.commit_all();
-                        }
-                        consumed += (queued / ch) as u64;
-                        cb_played_counter.store(0, Ordering::Relaxed);
-                        cb_flush_flag.store(false, Ordering::Release);
-                    }
-
-                    let frames = out.len() / ch;
-                    let paused = cb_paused_flag.load(Ordering::Acquire);
-
-                    // A speaker that already faded out takes nothing from the
-                    // ring, so the song waits where it was instead of running
-                    // ahead in silence.
-                    if paused && level <= 0.0 {
-                        out.fill(0.0);
-                        return;
-                    }
-
-                    // The fade runs one frame at a time, so pausing and
-                    // resuming never click.
-                    let step_level = if paused {
-                        -1.0 / FADE_FRAMES
-                    } else {
-                        1.0 / FADE_FRAMES
-                    };
-
-                    // Only whole frames are taken, so the playhead stays on a
-                    // frame boundary.
-                    let available = (consumer.slots() / ch) * ch;
-                    let n = available.min(out.len());
-
-                    if n == 0 {
-                        // Nothing to play. The fade keeps moving so a paused
-                        // speaker can reach silence.
-                        level = (level + step_level * frames as f32).clamp(0.0, 1.0);
-                        out.fill(0.0);
-                        return;
-                    }
-
-                    if let Ok(chunk) = consumer.read_chunk(n) {
-                        let (a, b) = chunk.as_slices();
-                        for (i, sample) in a.iter().chain(b.iter()).enumerate() {
-                            if i % ch == 0 {
-                                level = (level + step_level).clamp(0.0, 1.0);
-                            }
-                            out[i] = sample * level;
-                        }
-                        chunk.commit_all();
-                        out[n..].fill(0.0);
-
-                        let taken = (n / ch) as u64;
-                        // The next track starts at an exact output frame;
-                        // from there on the playhead counts that track.
-                        let switch_at = cb_switch_at_flag.load(Ordering::Acquire);
-                        if switch_at != u64::MAX && consumed + taken >= switch_at {
-                            cb_switch_at_flag.store(u64::MAX, Ordering::Release);
-                            cb_played_counter
-                                .store(consumed + taken - switch_at, Ordering::Relaxed);
-                            cb_switched_flag.store(true, Ordering::Release);
-                        } else {
-                            cb_played_counter.fetch_add(taken, Ordering::Relaxed);
-                        }
-                        consumed += taken;
-                    }
-                },
+                move |out: &mut [f32], info: &cpal::OutputCallbackInfo| fill(out, info),
                 err_fn,
                 None,
             ),
-            _ => {
+            cpal::SampleFormat::I16 => {
+                // The scratch buffer is reused across callbacks, so the
+                // audio thread only allocates when the device changes its
+                // buffer size.
+                let mut scratch: Vec<f32> = Vec::new();
+                device.build_output_stream(
+                    &stream_config,
+                    move |out: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                        // Convert at the edge. The ring stays f32 so the fade
+                        // and the crossfade math never has to know the
+                        // device's format.
+                        if scratch.len() != out.len() {
+                            scratch.resize(out.len(), 0.0);
+                        }
+                        fill(&mut scratch, info);
+                        for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                            *dst = f32_to_i16(*src);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U16 => {
+                let mut scratch: Vec<f32> = Vec::new();
+                device.build_output_stream(
+                    &stream_config,
+                    move |out: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                        if scratch.len() != out.len() {
+                            scratch.resize(out.len(), 0.0);
+                        }
+                        fill(&mut scratch, info);
+                        for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                            *dst = f32_to_u16(*src);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => {
                 return Err(anyhow::anyhow!(
-                    "unsupported output sample format (only f32 is supported)"
+                    "unsupported output sample format: {other}"
                 ))
             }
         }?;
@@ -970,7 +1167,9 @@ impl OutputStream {
         if channels == 0 || self.sample_rate == 0 {
             return;
         }
-        let frames = (position_ms * self.sample_rate as u64 * channels as u64) / 1000;
+        // The counter counts frames, not samples. The channel count does
+        // not belong in this conversion.
+        let frames = (position_ms * self.sample_rate as u64) / 1000;
         self.played_frames.store(frames, Ordering::Relaxed);
     }
 
@@ -1033,8 +1232,10 @@ impl OutputStream {
     /// Pushes samples into the ring.
     ///
     /// The whole slice is written; the caller guarantees there is room (see
-    /// the backpressure check in `pump`).
-    fn push_samples(&mut self, samples: &[f32]) {
+    /// the backpressure check in `pump`). Anything that does not fit is
+    /// reported, so a shortfall cannot pass unnoticed — a silent drop
+    /// throws away audio that was never played, which is an audible skip.
+    fn push_samples(&mut self, samples: &[f32]) -> usize {
         let mut rest = samples;
         while !rest.is_empty() {
             let (copied, remainder) = self.producer.push_partial_slice(rest);
@@ -1043,6 +1244,7 @@ impl OutputStream {
             }
             rest = remainder;
         }
+        rest.len()
     }
 
     /// How many output frames have been produced so far.
@@ -1058,18 +1260,6 @@ impl OutputStream {
     /// Returns `Ok(true)` when the source reached its end.
     fn pump(&mut self, mixer: &mut Mixer, worker: &Worker) -> Result<bool> {
         const CHUNK_FRAMES: usize = 4096;
-
-        // Backpressure: the decoder runs far ahead of realtime (one pump
-        // decodes ~93ms of audio but the loop ticks every ~20ms). Decoding
-        // unconditionally would overflow the ring, and dropping samples from
-        // the front would throw away unplayed audio, which plays as
-        // skipping + too-fast playback. Pause decoding until the device
-        // drains the ring instead.
-        let needed = CHUNK_FRAMES * self.channels as usize;
-        if self.producer.slots() < needed {
-            self.report_position(mixer, worker);
-            return Ok(false);
-        }
 
         // An overlap in progress mixes both tracks together.
         if mixer.fade.is_some() {
@@ -1090,6 +1280,42 @@ impl OutputStream {
             // alone, so a failed load keeps reporting its error.
             return Ok(false);
         };
+
+        // How many source frames one resampler chunk holds.
+        //
+        // The decode buffer has to hold whole resampler chunks, or the
+        // resampler produces nothing and the ring runs dry — the stutter.
+        let resample_chunk = if track.session.sample_rate != self.sample_rate {
+            resampler_input_frames(&mut track.session, self.sample_rate)
+        } else {
+            CHUNK_FRAMES
+        };
+
+        // The number of device frames one source chunk turns into.
+        let device_frames = if resample_chunk == 0 {
+            CHUNK_FRAMES
+        } else {
+            ((resample_chunk as u64 * self.sample_rate as u64) / track.session.sample_rate as u64)
+                as usize
+        };
+
+        // Backpressure: the decoder runs far ahead of realtime (one pump
+        // decodes ~93ms of audio but the loop ticks every ~20ms). Decoding
+        // unconditionally would overflow the ring, and dropping samples from
+        // the front would throw away unplayed audio, which plays as
+        // skipping + too-fast playback. Pause decoding until the device
+        // drains the ring instead.
+        //
+        // The reservation is in *device* frames, because that is what the
+        // resampled audio actually occupies. Reserving the source frame
+        // count instead left the ring short by the resampling overhead,
+        // and `push_samples` silently dropped the overflow — 3% of every
+        // track, which is an audible skip.
+        let needed = device_frames * self.channels as usize;
+        if self.producer.slots() < needed {
+            self.report_position(mixer, worker);
+            return Ok(false);
+        }
 
         // Close enough to the end with the next track in hand, so the
         // overlap starts now.
@@ -1113,7 +1339,10 @@ impl OutputStream {
             }
         }
 
-        let mut samples = vec![0.0f32; needed];
+        // The decode buffer holds whole resampler chunks, so the
+        // resampler always has a full chunk to work with.
+        let decode_frames = round_up_to_chunk(resample_chunk, resample_chunk).max(CHUNK_FRAMES);
+        let mut samples = vec![0.0f32; decode_frames * track.session.channels as usize];
         let decoded = track.session.decode_next(&mut samples)?;
         if decoded == 0 {
             // The source is exhausted. Flush whatever the resampler is
@@ -1123,7 +1352,11 @@ impl OutputStream {
                 if !tail.is_empty() {
                     let mut tail = tail;
                     track.session.process(&mut tail);
-                    self.push_samples(&tail);
+                    self.push_samples(&remap_channels(
+                        &tail,
+                        track.session.channels as usize,
+                        self.channels as usize,
+                    ));
                 }
             }
             return self.finish_current(mixer, worker);
@@ -1143,7 +1376,25 @@ impl OutputStream {
             samples
         };
 
-        self.push_samples(&samples);
+        // The speaker wants its own channel layout, so the track's layout
+        // is converted here. Without this a mono track would be read as
+        // stereo, which plays at half speed with the channels alternating.
+        let samples = remap_channels(
+            &samples,
+            track.session.channels as usize,
+            self.channels as usize,
+        );
+
+        // Anything that did not fit is a shortfall, and it has to be
+        // reported: a silent drop throws away audio that was never
+        // played, which is an audible skip.
+        let dropped = self.push_samples(&samples);
+        if dropped > 0 {
+            eprintln!(
+                "fouca: the output ring was too small, dropped {} samples",
+                dropped
+            );
+        }
 
         self.report_position(mixer, worker);
 
@@ -1196,6 +1447,9 @@ impl OutputStream {
             } else {
                 buf
             };
+            // The mixer works in the device's layout, so the track's layout
+            // is converted before the two tracks are mixed.
+            let buf = remap_channels(&buf, track.session.channels as usize, channels);
             fade.out.extend_from_slice(&buf);
             track.frames += frames as u64;
         }
@@ -1218,6 +1472,7 @@ impl OutputStream {
             } else {
                 buf
             };
+            let buf = remap_channels(&buf, track.channels as usize, channels);
             fade.inc.extend_from_slice(&buf);
         }
 
@@ -1286,7 +1541,10 @@ impl OutputStream {
         }
 
         let played_frames = self.played_frames.load(Ordering::Relaxed);
-        let played_ms = (played_frames * 1000) / (self.sample_rate as u64 * channels as u64);
+        // The counter counts frames, not samples, so it is divided by the
+        // sample rate alone. Dividing by the channel count as well made
+        // the readout advance at half speed for a stereo track.
+        let played_ms = (played_frames * 1000) / self.sample_rate as u64;
 
         // The decoder position is the ceiling: the device cannot have
         // consumed more audio than was decoded.
@@ -1410,10 +1668,110 @@ pub struct DecodeSession {
     track_gain_db: f32,
 }
 
-impl DecodeSession {
-    pub fn open(path: &str) -> Result<Self> {
-        Self::open_source(&SourceKind::File(path.to_string()))
+/// Converts interleaved samples from one channel layout into another.
+///
+/// The decoder produces the layout the track has; the speaker wants its
+/// own. A mono track on a stereo speaker has to be duplicated, a stereo
+/// track on a mono speaker has to be mixed down.
+fn remap_channels(samples: &[f32], src: usize, dst: usize) -> Vec<f32> {
+    if src == dst || src == 0 || dst == 0 {
+        return samples.to_vec();
     }
+
+    let frames = samples.len() / src;
+    let mut out = Vec::with_capacity(frames * dst);
+
+    for f in 0..frames {
+        let frame = &samples[f * src..(f + 1) * src];
+        if dst == 1 {
+            // A mono speaker gets the average of the channels.
+            out.push(frame.iter().sum::<f32>() / src as f32);
+        } else if src == 1 {
+            // A mono track plays on every channel.
+            let v = frame[0];
+            for _ in 0..dst {
+                out.push(v);
+            }
+        } else {
+            // Both sides have more than one channel: the matching channels
+            // are kept and the last source channel fills the extra outputs.
+            for c in 0..dst {
+                out.push(frame[c.min(src - 1)]);
+            }
+        }
+    }
+
+    out
+}
+
+/// Works out the real sample rate of a track.
+///
+/// The container and the decoder can disagree, and the decoder is right.
+///
+/// HE-AAC (`mp4a.40.5`) is the case that matters: the container says
+/// 44100 Hz, but the stream carries a 22050 Hz core that SBR would
+/// double back up. `symphonia-codec-aac` 0.5.5 reads the SBR flag and
+/// then discards the SBR payload, so it decodes the 22050 Hz core only —
+/// while still reporting 44100 Hz in the container's parameters. Feeding
+/// those samples to the engine as 44100 Hz plays the track at twice its
+/// speed with the pitch doubled.
+///
+/// The decoder's own signal spec is the authority: it is built from the
+/// AudioSpecificConfig, which is where the real rate lives.
+fn resolve_sample_rate(
+    params: &symphonia::core::codecs::CodecParameters,
+    decoder: &dyn symphonia::core::codecs::Decoder,
+) -> Result<u32> {
+    // The decoder's spec, once it has decoded something.
+    let decoded = decoder.last_decoded().spec().rate;
+    if decoded > 0 {
+        return Ok(decoded);
+    }
+
+    // The container's rate, when the decoder has not spoken yet.
+    if let Some(rate) = params.sample_rate {
+        return Ok(rate);
+    }
+
+    Err(anyhow::anyhow!("track has no sample rate"))
+}
+
+/// Works out how many channels a track has.
+///
+/// Not every container says so up front. The MP4 demuxer only fills the
+/// channel count for PCM and FLAC; for AAC the count lives in the
+/// AudioSpecificConfig, which only the decoder parses. So the decoder is
+/// asked, and the answer is cached back into the parameters so every later
+/// reader (the resampler, the DSP chain) sees the same count.
+fn resolve_channels(
+  params: &symphonia::core::codecs::CodecParameters,
+  decoder: &dyn symphonia::core::codecs::Decoder,
+) -> Result<u16> {
+  // The container already said.
+  if let Some(channels) = params.channels {
+    return Ok(channels.count() as u16);
+  }
+
+  // The decoder knows the layout but not the count.
+  if let Some(layout) = params.channel_layout {
+    return Ok(layout.into_channels().count() as u16);
+  }
+
+  // The decoder's own signal spec is the last resort. For AAC it is the
+  // AudioSpecificConfig's channel count; for the codecs that can only be
+  // known after the first frame, it is the count the header announced.
+  let channels = decoder.last_decoded().spec().channels.count();
+  if channels > 0 {
+    return Ok(channels as u16);
+  }
+
+  Err(anyhow::anyhow!("track has no channel count"))
+}
+
+impl DecodeSession {
+  pub fn open(path: &str) -> Result<Self> {
+    Self::open_source(&SourceKind::File(path.to_string()))
+  }
 
     /// Opens a source, whether it is a file on disk or a track that is still
     /// downloading.
@@ -1461,15 +1819,8 @@ impl DecodeSession {
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())?;
 
-        let sample_rate = track
-            .codec_params
-            .sample_rate
-            .ok_or_else(|| anyhow::anyhow!("track has no sample rate"))?;
-        let channels = track
-            .codec_params
-            .channels
-            .map(|c| c.count() as u16)
-            .ok_or_else(|| anyhow::anyhow!("track has no channel count"))?;
+        let sample_rate = resolve_sample_rate(&track.codec_params, decoder.as_ref())?;
+        let channels = resolve_channels(&track.codec_params, decoder.as_ref())?;
 
         let duration_ms = match (track.codec_params.time_base, track.codec_params.n_frames) {
             (Some(tb), Some(frames)) => {
@@ -1699,7 +2050,14 @@ impl DecodeSession {
             self.frames_consumed_frac -= whole as f64;
             self.packet_cursor += step;
             if self.packet_cursor >= self.packet_frames as f32 {
+                // The packet is spent. Both the cursor and the frame count
+                // have to go: leaving `packet_frames` behind makes the
+                // resume check at the top of the next call match, so the
+                // engine would replay this packet from the start. That
+                // duplicated a quarter of every FLAC and AAC track, which
+                // is the stutter.
                 have_packet = false;
+                self.packet_frames = 0;
                 self.packet_cursor = 0.0;
             }
         }
@@ -1760,6 +2118,47 @@ impl DecodeSession {
         out
     }
 
+    /// Builds the resampler for `target_rate` if it is not built yet.
+    ///
+    /// Returns the number of source frames one resampler chunk holds. The
+    /// value comes from the resampler itself, because `rubato` rounds the
+    /// requested chunk up to a whole number of FFT blocks — for
+    /// 44100 -> 48000 that is 4116 frames, not the 4096 that was asked
+    /// for.
+    pub fn ensure_resampler(&mut self, target_rate: u32) -> usize {
+        let channels = self.channels as usize;
+
+        if self.sample_rate == target_rate {
+            return self.resample_chunk;
+        }
+
+        if self.resample_target == Some(target_rate) && self.resampler.is_some() {
+            return self.resample_chunk;
+        }
+
+        match rubato::FftFixedInOut::<f32>::new(
+            self.sample_rate as usize,
+            target_rate as usize,
+            self.resample_chunk,
+            channels,
+        ) {
+            Ok(r) => {
+                // `rubato` rounds the chunk size up to a whole number of
+                // FFT blocks, so the real chunk may differ from what we
+                // asked for. Read it back instead of assuming.
+                self.resample_chunk = r.input_frames_max();
+                self.resampler = Some(r);
+                self.resample_target = Some(target_rate);
+                self.resample_pending.clear();
+            }
+            Err(e) => {
+                eprintln!("fouca: resampler init failed: {e}");
+            }
+        }
+
+        self.resample_chunk
+    }
+
     /// Resamples interleaved samples to `target_rate`.
     ///
     /// `rubato`'s `FftFixedIn` needs a fixed number of input frames per call
@@ -1785,28 +2184,7 @@ impl DecodeSession {
 
         // The resampler is built for the device rate. Rebuild it if the
         // device rate changed since the last call.
-        if self.resample_target != Some(target_rate) {
-            match rubato::FftFixedInOut::<f32>::new(
-                self.sample_rate as usize,
-                target_rate as usize,
-                self.resample_chunk,
-                channels,
-            ) {
-                Ok(r) => {
-                    // `rubato` rounds the chunk size up to a whole number of
-                    // FFT blocks, so the real chunk may differ from what we
-                    // asked for. Read it back instead of assuming.
-                    self.resample_chunk = r.input_frames_max();
-                    self.resampler = Some(r);
-                    self.resample_target = Some(target_rate);
-                    self.resample_pending.clear();
-                }
-                Err(e) => {
-                    eprintln!("fouca: resampler init failed: {e}");
-                    return samples.to_vec();
-                }
-            }
-        }
+        self.ensure_resampler(target_rate);
 
         let chunk = self.resample_chunk;
 
@@ -1918,6 +2296,151 @@ impl DecodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mono track on a stereo speaker has to be duplicated.
+    ///
+    /// Without the conversion the speaker reads a mono track as stereo,
+    /// which plays at half speed with the channels alternating.
+    #[test]
+    fn a_mono_track_is_duplicated_for_a_stereo_speaker() {
+        let mono = vec![0.25, -0.5, 1.0];
+        let out = remap_channels(&mono, 1, 2);
+
+        assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5, 1.0, 1.0]);
+    }
+
+    /// A stereo track on a mono speaker has to be mixed down.
+    #[test]
+    fn a_stereo_track_is_mixed_down_for_a_mono_speaker() {
+        let stereo = vec![0.5, 0.5, -1.0, 1.0];
+        let out = remap_channels(&stereo, 2, 1);
+
+        assert_eq!(out, vec![0.5, 0.0]);
+    }
+
+    /// The same layout has to come through untouched.
+    #[test]
+    fn the_same_layout_is_left_alone() {
+        let stereo = vec![0.5, -0.5];
+        assert_eq!(remap_channels(&stereo, 2, 2), stereo);
+    }
+
+    /// A sample outside [-1.0, 1.0] must saturate, not wrap around.
+    ///
+    /// Wrapping would turn a loud sample into a loud click of the opposite
+    /// sign.
+    #[test]
+    fn the_conversion_saturates_instead_of_wrapping() {
+        assert_eq!(f32_to_i16(2.0), i16::MAX);
+        assert_eq!(f32_to_i16(-2.0), -i16::MAX);
+        assert_eq!(f32_to_u16(2.0), 65535);
+        assert_eq!(f32_to_u16(-2.0), 1);
+    }
+
+    /// The conversion has to be symmetric around zero.
+    ///
+    /// Signed 16-bit is symmetric; unsigned 16-bit has its zero point at
+    /// 32768.
+    #[test]
+    fn the_conversion_round_trips_the_sign() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_u16(0.0), 32768);
+        assert_eq!(f32_to_i16(1.0), i16::MAX);
+        assert_eq!(f32_to_u16(1.0), 65535);
+        assert_eq!(f32_to_i16(-1.0), -i16::MAX);
+        assert_eq!(f32_to_u16(-1.0), 1);
+    }
+
+    /// The device must not be asked for its *maximum* sample rate.
+    ///
+    /// `cpal`'s own default picks the maximum, which on some backends is
+    /// 192 kHz. The engine has to ask for 48 kHz explicitly.
+    #[test]
+    fn the_output_config_picks_a_preferred_rate() {
+        let range = cpal::SupportedStreamConfigRange::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SampleRate(192_000),
+            cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4096,
+            },
+            cpal::SampleFormat::F32,
+        );
+
+        let chosen = pick_output_config(&[range]).expect("a config must be picked");
+        assert_eq!(chosen.sample_rate().0, 48_000);
+        assert_eq!(chosen.channels(), 2);
+        assert_eq!(chosen.sample_format(), cpal::SampleFormat::F32);
+    }
+
+    /// A device that only exposes S16 must still work.
+    ///
+    /// Many ALSA devices offer nothing but 16-bit, and with no second
+    /// engine to fall back to, the engine has to open them.
+    #[test]
+    fn the_output_config_falls_back_to_i16() {
+        let range = cpal::SupportedStreamConfigRange::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SampleRate(48_000),
+            cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4096,
+            },
+            cpal::SampleFormat::I16,
+        );
+
+        let chosen = pick_output_config(&[range]).expect("a config must be picked");
+        assert_eq!(chosen.sample_format(), cpal::SampleFormat::I16);
+        assert_eq!(chosen.channels(), 2);
+    }
+
+    /// A device with no F32 must not be left without a config.
+    #[test]
+    fn the_output_config_prefers_f32_over_i16() {
+        let i16_range = cpal::SupportedStreamConfigRange::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SampleRate(48_000),
+            cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4096,
+            },
+            cpal::SampleFormat::I16,
+        );
+        let f32_range = cpal::SupportedStreamConfigRange::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SampleRate(48_000),
+            cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4096,
+            },
+            cpal::SampleFormat::F32,
+        );
+
+        let chosen = pick_output_config(&[i16_range, f32_range]).expect("a config must be picked");
+        assert_eq!(chosen.sample_format(), cpal::SampleFormat::F32);
+    }
+
+    /// A device with no supported format at all must report that, rather
+    /// than opening a stream that cannot exist.
+    #[test]
+    fn the_output_config_reports_an_unsupported_device() {
+        let range = cpal::SupportedStreamConfigRange::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SampleRate(48_000),
+            cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4096,
+            },
+            cpal::SampleFormat::I64,
+        );
+
+        assert!(pick_output_config(&[range]).is_none());
+    }
 
     #[test]
     fn engine_starts_idle() {

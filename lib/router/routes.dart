@@ -40,9 +40,8 @@ abstract class AppRoutes {
 
   // Streaming providers
   /// Canonical path for the YouTube Music provider home tab. Dynamic per
-  /// provider: `<source.name>` (e.g. `/youtubeMusic`, `/soundcloud`).
+  /// provider: `<source.name>` (e.g. `/youtubeMusic`).
   static const String youtubeMusic = '/youtubeMusic';
-  static const String soundcloud = '/soundcloud';
   static const String streamingHome = '/streaming';
 
   // Back-compat: legacy path still resolves to the YouTube Music screen.
@@ -75,7 +74,5 @@ abstract class AppRoutes {
       '/settings/library/manage_cache';
   static const String settingsIntegrationsYoutubeLogin =
       '/settings/integrations/youtube-login';
-  static const String settingsIntegrationsSoundcloudLogin =
-      '/settings/integrations/soundcloud-login';
   static const String settingsProviders = '/settings/providers';
 }

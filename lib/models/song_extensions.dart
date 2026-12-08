@@ -24,24 +24,18 @@ extension SongExt on Song {
   /// True when this is a YouTube Music stream (`yt:<videoId>`).
   bool get isYt => streamingSource == SongSource.youtubeMusic;
 
-  /// True when this is a SoundCloud stream (`sc:<trackId>`).
-  bool get isSc => streamingSource == SongSource.soundcloud;
-
-  /// True when this is a streamed song (YouTube Music, SoundCloud, etc.).
+  /// True when this is a streamed song (YouTube Music, etc.).
   /// Alias for [isStreaming].
   bool get isStreamed => isStreaming;
 }
 
-/// Helpers for path [String]s that hold `yt:` / `sc:` prefixes.
+/// Helpers for path [String]s that hold `yt:` prefixes.
 /// Used in [MediaItem.id] and other contexts where only the path string
 /// is available (not a full [Song]).
 extension StringExt on String {
   /// True when this is a YouTube Music path (`yt:<videoId>`).
   bool get isYt => startsWith('yt:');
 
-  /// True when this is a SoundCloud path (`sc:<trackId>`).
-  bool get isSc => startsWith('sc:');
-
   /// True when this is any streaming-provider path.
-  bool get isStreaming => isYt || isSc;
+  bool get isStreaming => isYt;
 }

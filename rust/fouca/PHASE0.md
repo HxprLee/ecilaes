@@ -13,9 +13,9 @@
 
 | Target | Status | Notes |
 |---|---|---|
-| Linux (x86_64-unknown-linux-gnu) | builds | `cargo build` clean, 10/10 tests pass |
-| Android (aarch64, armv7, x86_64) | targets added | `rustup target add` done; NDK build pending Phase 1 |
-| Windows | target not installed | toolchain unavailable on this Linux host |
+| Linux (x86_64-unknown-linux-gnu) | builds | `cargo build` clean, tests pass |
+| Android (aarch64, armv7, x86_64) | builds | `cargo ndk` via `scripts/build_fouca.sh --android`; `ndk_context` initialized from `src/android.rs` |
+| Windows | target not installed | toolchain unavailable on this Linux host; CI builds `x86_64-pc-windows-msvc` |
 
 `cpal` 0.15.3 pulls `alsa` on Linux, `oboe`/AAudio on Android, and WASAPI on
 Windows. All three resolve from the same pure-Rust crate, so the cross-platform
@@ -116,8 +116,9 @@ still downloading therefore plays long before it is fully fetched.
 
 ## 3. The native InnerTube client
 
-`innertube.rs` replaces the `yt-dlp` dependency for *resolution* (the Dart
-side keeps yt-dlp as a fallback).
+`innertube.rs` replaces the `yt-dlp` dependency for *resolution* (in
+Phase 1 the Dart side still kept yt-dlp as a fallback; Phase 2 removed
+that fallback too).
 
 - `YouTubeClient` holds every value that rots when YouTube changes its
   API: the client name, the version, the id, the user agent and the device
@@ -135,8 +136,9 @@ The `loudnessDb` from the player answer feeds the engine's gain, so a
 streaming track is evened out against the others.
 
 **Keeping it alive:** the fingerprints rot. That is why they all live in
-one struct and why the Dart side keeps the yt-dlp path — a breakage
-degrades rather than bricks streaming.
+one struct — and, since Phase 2, why a breakage surfaces as a clear
+error message (see "The error-reporting contract" below) instead of a
+silent skip.
 
 ## 4. The progressive downloader
 
@@ -152,7 +154,7 @@ degrades rather than bricks streaming.
   the download gives up.
 
 The finished file is written to the disk cache as the bytes arrive, so the
-cache behaves exactly as it does for the MPV path. The bytes land in a
+cache behaves exactly as it does for a local file. The bytes land in a
 `.part` file that is renamed when the track is complete.
 
 ## 5. Crossfade and gapless
@@ -186,7 +188,8 @@ current track reloaded and the playhead rebased onto the saved position.
 
 ## 7. The Dart seams
 
-`PlaybackBackend` gained the engine capabilities:
+`PlaybackBackend` gained the engine capabilities (this seam was removed
+in Phase 2 — fouca is the only engine now):
 
 | Member | MPV | fouca |
 |---|---|---|
@@ -265,3 +268,158 @@ grep luajit /tmp/bind.* | grep _Unwind_RaiseException
 # -> /usr/lib/libgcc_s.so.1
 ```
 
+> MPV is gone as of Phase 2, so this specific LuaJIT crash can no longer
+> happen. The link stays anyway: the hazard is a property of the Flutter
+> engine's exported `_Unwind_*` symbols, not of MPV, and the failure mode
+> is a silent, intermittent segfault.
+
+
+---
+
+# Phase 2 — engine only
+
+`fouca` is now the **only** playback engine. `just_audio` / MPV, `yt-dlp`
+and SoundCloud were removed from the project. This phase records the
+engine-side work that made that possible — the four things that broke the
+moment the second engine was gone.
+
+## 1. Multi-format cpal output
+
+`OutputStream::open` used to hard-error on anything but `f32`:
+
+```
+unsupported output sample format (only f32 is supported)
+```
+
+That was fine while MPV was the default decoder and fouca was an
+alternative. It is fatal when fouca is the *only* decoder, because
+**Linux ALSA hardware devices commonly expose S16 only**. `cpal`'s
+default-config heuristic prefers F32 but falls back to I16, so the engine
+had to be able to use it.
+
+The ring still holds `f32` samples; the conversion happens at the edge,
+inside the callback:
+
+| Device format | Conversion |
+|---|---|
+| `F32` | passthrough |
+| `I16` | `clamp(-1.0, 1.0) * i16::MAX` |
+| `U16` | `clamp(-1.0, 1.0) * u16::MAX` (biased by `i16::MAX`) |
+
+The scratch buffer is hoisted **out** of the callback closure and only
+re-allocated when the device's buffer size changes, so the callback stays
+allocation-free.
+
+`played_frames` and `switch_at` are counted in **frames**, not samples,
+so the conversion does not disturb the exact-frame crossfade.
+
+`ponytail:` only F32/I16/U16 are converted; anything else still errors
+out. Upgrade path: a `SampleFormat` trait if a device ever needs I24.
+
+## 2. The explicit output config
+
+`cpal`'s default output config picks the **maximum** sample rate
+(`with_max_sample_rate()`), which on the oboe host enumerates 192 kHz
+regardless of what the device supports.
+
+`pick_output_config` walks `supported_output_configs()` and picks
+explicitly:
+
+| Preference | Format | Rate | Channels |
+|---|---|---|---|
+| 1 | `F32` | 48 000 Hz | 2 |
+| 2 | `F32` | 44 100 Hz | 2 |
+| 3 | `F32` | any | 2 |
+| 4 | `I16` | any | 2 |
+| 5 | `U16` | any | 2 |
+| 6 | the device default | | |
+
+## 3. The Android `ndk_context` init
+
+`cpal`'s oboe backend calls `ndk_context::android_context()` and **panics**
+if it was never initialized. `ndk-glue` does that for a native-activity
+app; Flutter does not use `ndk-glue`, so the crate does it itself.
+
+`rust/fouca/src/android.rs` (cfg `target_os = "android"`):
+
+- `JNI_OnLoad` captures the `JavaVM` — the system calls it when FRB
+  `dlopen`s `libfouca.so`.
+- `init_android_context()` attaches the current thread with `jni`, calls
+  `android.app.ActivityThread.currentApplication()`, takes a global JNI
+  reference, and hands both to `ndk_context::initialize_android_context`.
+- It is called lazily from `FoucaEngine::new()`, **before** the output is
+  opened. A late call panics *inside the audio thread*.
+
+The `jni` and `ndk-context` dependencies are target-scoped to Android and
+match `cpal`'s own versions, so there is only one `jni` in the graph.
+
+## 4. The shared InnerTube client
+
+Every `open_progressive_stream` used to build a fresh `InnerTube`, so
+every track re-scraped the visitor id. The client is now a process-wide
+singleton:
+
+```rust
+pub fn shared() -> Arc<InnerTube>
+```
+
+so the visitor-data scrape and the stream cache survive across tracks.
+
+## 5. The native download-to-file API
+
+`yt-dlp` is gone. `download_to_file` (Rust) resolves the track through
+the same InnerTube client and downloads it straight to disk through the
+existing `CacheWriter` (`.part` → atomic rename), so it lands exactly at
+the path `AudioCacheService` expects (`<id>.audio`).
+
+This also fixed an old bug: `yt-dlp` wrote `<id>.audio.webm` or
+`<id>.audio.mp4` while every cache lookup looked for `<id>.audio`, so
+**every cache lookup missed**.
+
+## 6. The error-reporting contract
+
+A failure now carries its **reason** all the way to the user:
+
+1. `innertube.rs` returns the resolver's own error string.
+2. `StreamBuffer` carries an `error: Option<String>`, so a mid-flight
+   download failure ("the server started sending a different file", "the
+   download stopped making progress") reaches the decoder's read error
+   instead of a generic "the download failed".
+3. `FoucaEvent::Error` carries the string into Dart's
+   `FoucaEngine.errorStream`.
+4. `MyAudioHandler` sets `audioSignal.lastPlaybackError` and toasts
+   `could not resolve stream: <reason>`.
+
+The FRB surface changed accordingly:
+
+| Rust | Dart | Change |
+|---|---|---|
+| `open_progressive_stream(video_id, prefer_high_quality, cache_path) -> anyhow::Result<u64>` | `Future<BigInt> openProgressiveStream(...)` | The resolution is **awaited** — a refused track is an error, not a handle that never plays. The download still runs on its own task, so playback still starts before the track is fully fetched. |
+| `download_to_file(video_id, prefer_high_quality, output_path) -> anyhow::Result<()>` | `Future<void> downloadToFile(...)` | New. Replaces `yt-dlp`. |
+
+`FoucaBridge::open_stream` also forwards `cache_path` now (it used to
+pass `String::new()`, silently dropping the cache write-through).
+
+## Test coverage added in this phase
+
+| Test | What it proves |
+|---|---|
+| `the_conversion_saturates_instead_of_wrapping` | The I16/U16 conversion clamps instead of wrapping. |
+| `the_conversion_round_trips_the_sign` | The conversion preserves the sign of a sample. |
+| `the_output_config_picks_a_preferred_rate` | The config pick follows the documented order. |
+| `the_output_config_prefers_f32_over_i16` | F32 wins when the device offers both. |
+| `the_output_config_falls_back_to_i16` | An S16-only device is usable. |
+| `the_output_config_reports_an_unsupported_device` | A device with no usable format errors out clearly. |
+| `a refused track reports the reason instead of failing silently` (Dart) | The native resolver's reason reaches the Dart side as an exception message. |
+
+## Known limitations after Phase 2
+
+- The output-format conversion covers F32/I16/U16 only (see the
+  `ponytail:` note above).
+- The crossfade is still equal-power but linear in time (see Phase 1).
+- The speed change still shifts the pitch by frame repetition.
+- The InnerTube fingerprints will rot. There is no second resolver behind
+  them any more, so a fingerprint break shows up as a clear error
+  message rather than a silent skip.
+- Bit-perfect output is still out of reach through `cpal` — see the
+  matrix at the top of this document.

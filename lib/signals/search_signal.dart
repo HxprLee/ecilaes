@@ -260,41 +260,6 @@ class SearchSignal {
         });
       }),
     );
-
-    // SoundCloud search effect
-    _effectDisposals.add(
-      effect(() {
-        final query = searchQuery.value;
-        final defaultSrc = settingsSignal.defaultStreamingProvider.value;
-        _searchDebounce?.cancel();
-        final gen = ++_searchGeneration;
-
-        if (query.isEmpty) {
-          streamingSearchResults[SongSource.soundcloud]!.value = [];
-          streamingRawResults[SongSource.soundcloud]!.value = [];
-          return;
-        }
-
-        _searchDebounce = Timer(const Duration(milliseconds: 700), () async {
-          try {
-            final trimmedQuery = query.trim();
-            if (trimmedQuery.isEmpty) return;
-            if (defaultSrc != SongSource.soundcloud) return;
-
-            final sc = providerRegistry.datasource(SongSource.soundcloud);
-            final songs = await sc.searchSongs(trimmedQuery, limit: 20);
-            if (gen != _searchGeneration) return;
-
-            streamingSearchResults[SongSource.soundcloud]!.value = songs;
-            debugPrint(
-              'SearchSignal: SoundCloud search results updated (${songs.length} items)',
-            );
-          } catch (e) {
-            debugPrint('SearchSignal: SoundCloud search error: $e');
-          }
-        });
-      }),
-    );
   }
 
   Future<void> loadMoreYtResults() async {

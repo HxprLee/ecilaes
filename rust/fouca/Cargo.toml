@@ -24,6 +24,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 
+# `cpal`'s oboe backend calls `ndk_context::android_context()`, which panics
+# when it was never initialized. `ndk-glue` does that for a native-activity
+# app, but Flutter does not use it, so the crate has to do it itself.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 [dev-dependencies]
 approx = "0.5"
 

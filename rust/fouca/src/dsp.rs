@@ -312,24 +312,25 @@ impl DspChain {
     /// rate, which shifts the pitch along with the tempo. That is the
     /// "sync" behaviour, and it is what the speed slider wants.
     ///
-    /// With sync off, the pitch has to be independent of the speed, so
-    /// the shifter first undoes the pitch the speed produced and then
-    /// applies the offset the user asked for. With sync on, the shifter
-    /// stays out of the way entirely.
+    /// The user's pitch request is a pitch control in its own right, so
+    /// it is always applied. The difference is what happens to the
+    /// speed's own pitch shift:
+    ///
+    /// - With sync off, the pitch has to be independent of the speed, so
+    ///   the shifter undoes the pitch the speed produced and applies the
+    ///   requested offset on top of the original pitch.
+    /// - With sync on, the speed's pitch shift is kept — that is what
+    ///   "sync" means — and the requested offset is applied on top of it.
+    ///
+    /// Zeroing the request when sync is on would make the pitch slider a
+    /// no-op, because sync is on by default.
     fn sync_pitch_shifter(&mut self) {
         // The pitch the speed change already produced, in cents.
         let speed_pitch = ratio_to_cents(self.params.speed);
 
         // The offset the shifter still has to apply.
-        //
-        // With sync on, the requested pitch follows the speed, so the
-        // shifter must not touch the pitch at all.
-        //
-        // With sync off, the requested pitch is independent: the speed's
-        // pitch shift is undone and the requested offset is applied on
-        // top of the original pitch.
         let offset = if self.params.sync_pitch {
-            0.0
+            self.params.pitch_cents
         } else {
             self.params.pitch_cents - speed_pitch
         };
@@ -411,8 +412,14 @@ impl DspChain {
         // shifted signal.
         if let Some(w) = self.wsola.as_mut() {
             let shifted = w.process(buffer);
-            if shifted.len() == buffer.len() {
-                buffer.copy_from_slice(&shifted);
+            // The shifter returns exactly as many frames as it was given,
+            // but a mismatch must not throw the whole chunk away: that
+            // would play the unshifted audio instead and make the pitch
+            // sound like it was only applied to part of the track.
+            let frames = (shifted.len() / self.channels).min(buffer.len() / self.channels);
+            if frames > 0 {
+                buffer[..frames * self.channels]
+                    .copy_from_slice(&shifted[..frames * self.channels]);
             }
         }
 
@@ -552,10 +559,14 @@ mod tests {
     }
 
     #[test]
-    fn sync_pitch_leaves_the_pitch_to_the_decoder() {
+    fn sync_pitch_keeps_the_users_pitch_request() {
         // With sync on, the speed multiplier shifts the pitch as well
-        // (like a turntable), and the shifter must not touch it: twice
-        // the speed is twice the pitch.
+        // (like a turntable). The user's pitch request is a pitch control
+        // in its own right, so it is applied on top of that: an octave up
+        // on top of the speed's own shift.
+        //
+        // The old behaviour threw the request away, which made the pitch
+        // slider a no-op whenever sync was on — and sync is on by default.
         let sr = 44100.0;
         let mut chain = DspChain::new(sr, 1);
         let mut params = chain.params();
@@ -576,8 +587,37 @@ mod tests {
         }
         let measured = crossings as f32 * sr / 2.0 / window.len() as f32;
 
-        // The chain itself does not shift the pitch; the decoder does.
-        // So the pitch must stay where it was before the chain ran.
+        // The chain shifts by the requested octave: 440 -> 880.
+        assert!(
+            (820.0..=940.0).contains(&measured),
+            "the chain must apply the requested pitch, measured {measured}"
+        );
+    }
+
+    #[test]
+    fn a_zero_pitch_request_leaves_the_pitch_alone_with_sync_on() {
+        // The common case: sync is on and the slider sits at 1.0, so the
+        // chain must not touch the pitch at all.
+        let sr = 44100.0;
+        let mut chain = DspChain::new(sr, 1);
+        let mut params = chain.params();
+        params.sync_pitch = true;
+        params.speed = 2.0;
+        params.pitch_cents = 0.0;
+        chain.set_params(params);
+
+        let mut data = sine(440.0, sr, 44100, 1);
+        chain.process_interleaved(&mut data);
+
+        let window = &data[8192..];
+        let mut crossings = 0usize;
+        for i in 1..window.len() {
+            if (window[i - 1] < 0.0) != (window[i] < 0.0) {
+                crossings += 1;
+            }
+        }
+        let measured = crossings as f32 * sr / 2.0 / window.len() as f32;
+
         assert!(
             (400.0..=480.0).contains(&measured),
             "the chain must not shift the pitch, measured {measured}"

@@ -64,17 +64,20 @@ class AudioCacheService {
   }
 
   /// The expected file path for a cached stream.
-  /// Extension is `.audio` (not `.m4a`) because yt-dlp picks between `.webm`
-  /// (Opus) and `.mp4` (AAC) per video. The reader finds the actual extension
-  /// by globbing the directory.
+  ///
+  /// The extension is `.audio` because the native writer picks the container
+  /// (`.webm` for Opus, `.mp4` for AAC) but the cache key stays stable, so a
+  /// cache hit never misses because of a container change.
   Future<String> _filePath(SongSource source, String providerId) async {
     final dir = await _sourceDir(source);
     return '$dir/$providerId.audio';
   }
 
   /// Returns the expected base path for a provider download.
-  /// Call this to pass the template path to the stream service, which appends
-  /// the actual extension (`.webm`, `.mp4`, etc.) before returning.
+  ///
+  /// The native writer writes exactly to this path (through a `.part` file
+  /// that is renamed when the download finishes), so the cache key and the
+  /// file on disk always agree.
   Future<String> filePathFor(SongSource source, String providerId) =>
       _filePath(source, providerId);
 

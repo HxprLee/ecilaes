@@ -24,6 +24,8 @@ mod generated_io; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be 
 // interleaved `f32` frames.
 
 pub mod api;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod core;
 pub mod crossfade;
 pub mod dsp;

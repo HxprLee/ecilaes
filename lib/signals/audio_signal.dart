@@ -508,9 +508,8 @@ class AudioSignal {
     if (_audioHandler is MyAudioHandler) {
       final myHandler = _audioHandler;
       _subscriptions.add(
-        // Use the handler's engine-agnostic stream: the backend object is
-        // replaced on an engine switch, so subscribing to the backend
-        // directly would leave this listening to a disposed one.
+        // Use the handler's stream: it is stable for the handler's lifetime,
+        // so this subscription never points at a disposed engine.
         myHandler.positionStream.listen((pos) {
           position.value = pos;
 

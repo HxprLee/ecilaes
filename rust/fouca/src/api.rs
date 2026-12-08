@@ -174,14 +174,21 @@ impl FoucaBridge {
 
     /// Opens a progressive stream and returns its handle.
     ///
-    /// The download runs on its own task; the engine reads from the buffer
-    /// as the bytes arrive, so playback starts long before the download
-    /// ends.
+    /// The resolution is awaited, so a track YouTube refuses comes back as
+    /// an error instead of a handle that never plays anything. The
+    /// download itself runs on its own task; the engine reads from the
+    /// buffer as the bytes arrive, so playback starts long before the
+    /// download ends.
     ///
     /// `cache_path` is where the finished file is written, so the disk cache
     /// keeps working. Pass an empty string to skip the cache.
-    pub fn open_stream(&self, video_id: String, prefer_high_quality: bool) -> u64 {
-        open_progressive_stream(video_id, prefer_high_quality, String::new())
+    pub async fn open_stream(
+        &self,
+        video_id: String,
+        prefer_high_quality: bool,
+        cache_path: String,
+    ) -> anyhow::Result<u64> {
+        open_progressive_stream(video_id, prefer_high_quality, cache_path).await
     }
 
     /// Plays a progressive stream by its handle.
@@ -314,36 +321,110 @@ fn network_runtime() -> &'static tokio::runtime::Runtime {
 
 /// Opens a progressive YouTube stream and returns its handle.
 ///
-/// The download runs on its own task and the bytes land in a buffer the
-/// decoder reads from, so playback starts as soon as the first chunks are
-/// there instead of after the whole track was fetched.
+/// The resolution is *awaited*, so a track YouTube refuses comes back as an
+/// error instead of a handle that never plays anything. The download itself
+/// runs on its own task, so playback still starts long before the track is
+/// fully fetched.
 ///
 /// `cache_path` is where the finished file is written, so the disk cache
 /// keeps working. Pass an empty string to skip the cache.
-pub fn open_progressive_stream(
+pub async fn open_progressive_stream(
     video_id: String,
     prefer_high_quality: bool,
     cache_path: String,
-) -> u64 {
+) -> anyhow::Result<u64> {
     let buffer = crate::stream::StreamBuffer::new();
+
+    // The resolution happens before the handle is handed out, so a refused
+    // track never reaches the engine as a handle that cannot play.
+    let info = crate::innertube::shared()
+        .stream(&video_id, prefer_high_quality)
+        .await
+        .map_err(|reason| anyhow::anyhow!(reason))?;
+
     let handle = crate::stream::register(Arc::clone(&buffer));
 
-    let inner_tube = Arc::new(crate::innertube::InnerTube::new());
-    let id = video_id.clone();
-    let high = prefer_high_quality;
-    let buf = Arc::clone(&buffer);
+    if let Some(total) = info.content_length {
+        buffer.set_total(total);
+    }
+    // The player says how loud the track is, so the engine can even the
+    // volume out.
+    buffer.set_loudness_db(info.loudness_db);
 
     let cache = if cache_path.is_empty() {
         None
     } else {
-        crate::download::CacheWriter::create(std::path::Path::new(&cache_path)).ok()
+        match crate::download::CacheWriter::create(std::path::Path::new(&cache_path)) {
+            Ok(writer) => Some(writer),
+            // The cache is an optimization; playback works without it.
+            Err(e) => {
+                eprintln!("fouca: could not open the cache file {cache_path}: {e}");
+                None
+            }
+        }
     };
 
+    let inner_tube = crate::innertube::shared();
+    let id = video_id.clone();
     network_runtime().spawn(async move {
-        crate::download::resolve_and_download(inner_tube, id, high, buf, cache).await;
+        crate::download::download(inner_tube, id, prefer_high_quality, info, buffer, cache).await;
     });
 
-    handle
+    Ok(handle)
+}
+
+/// Downloads a YouTube track straight to a file.
+///
+/// The file lands at `output_path` through the cache writer, so a
+/// half-written file is never mistaken for a complete one: the bytes go to
+/// a `.part` file first and are renamed when the download finishes.
+///
+/// The resolution is awaited, so a refused track comes back as an error
+/// with YouTube's own reason.
+pub async fn download_to_file(
+    video_id: String,
+    prefer_high_quality: bool,
+    output_path: String,
+) -> anyhow::Result<()> {
+    let info = crate::innertube::shared()
+        .stream(&video_id, prefer_high_quality)
+        .await
+        .map_err(|reason| anyhow::anyhow!(reason))?;
+
+    let path = std::path::Path::new(&output_path);
+    let cache = crate::download::CacheWriter::create(path)
+        .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
+
+    // The download writes into a buffer and into the file at the same
+    // time, so the same code path serves both the progressive and the
+    // cached path.
+    let buffer = crate::stream::StreamBuffer::new();
+    if let Some(total) = info.content_length {
+        buffer.set_total(total);
+    }
+    buffer.set_loudness_db(info.loudness_db);
+
+    let inner_tube = crate::innertube::shared();
+    crate::download::download(
+        inner_tube,
+        video_id,
+        prefer_high_quality,
+        info,
+        buffer,
+        Some(cache),
+    )
+    .await;
+
+    // The cache writer renames the `.part` file only when the download
+    // finished cleanly, so the file's presence is the success signal.
+    if std::path::Path::new(&output_path).exists() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "the download did not finish, so {} was not written",
+            output_path
+        ))
+    }
 }
 
 /// Reads tags from `path`. Returns `None` when the file has no tags.

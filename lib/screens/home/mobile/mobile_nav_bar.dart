@@ -134,8 +134,6 @@ class MobileNavBar extends StatelessWidget {
     switch (iconName) {
       case 'youtube':
         return FontAwesomeIcons.youtube;
-      case 'soundcloud':
-        return FontAwesomeIcons.soundcloud;
       default:
         return FontAwesomeIcons.music;
     }

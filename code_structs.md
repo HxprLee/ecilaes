@@ -30,7 +30,6 @@ lib/
 │   └── shell_layout_signal.dart
 ├── services/
 │   ├── audio_handler.dart
-│   ├── playback_backend.dart        ← engine abstraction (just_audio | fouca)
 │   ├── audio_cache_service.dart     ← provider-keyed audio cache
 │   ├── album_art_cache.dart
 │   ├── artist_art_cache.dart
@@ -58,15 +57,14 @@ lib/
 │   ├── discord_rpc_service.dart
 │   ├── discord_rpc_service_io.dart
 │   ├── fouca/                        ← Rust engine (fouca) Dart surface
-│   │   ├── fouca_engine.dart            ← FRB facade (FoucaEngine)
+│   │   ├── fouca_engine.dart            ← FRB facade (FoucaEngine) + DspSettings
 │   │   ├── fouca_metadata_service.dart   ← lofty-based tag reader
 │   │   └── frb_generated/                ← generated FRB bindings
 │   └── streaming/                    ← streaming provider abstractions
 │       ├── streaming_datasource.dart         ← abstract interface
 │       ├── streaming_stream_service.dart     ← abstract interface
 │       ├── provider_registry.dart           ← central singleton
-│       ├── youtube_stream_service.dart      ← YTM stream service impl
-│       └── soundcloud_service.dart         ← SC datasource + stream service
+│       ├── youtube_stream_service.dart      ← YTM stream service impl (native resolver)
 ├── screens/ …
 ├── widgets/ …
 ├── theme/ …
@@ -82,22 +80,27 @@ rust/
     │   ├── dsp.rs                   ← EQ / reverb / gain chain
     │   ├── wsola.rs                 ← WSOLA pitch shifter (independent pitch)
     │   ├── metadata.rs              ← lofty tag reader
+    │   ├── android.rs               ← Android ndk_context init
+    │   ├── stream.rs                ← growing stream buffer + handle registry
+    │   ├── innertube.rs             ← native YouTube InnerTube client
+    │   ├── download.rs              ← progressive downloader + cache write-through
+    │   ├── crossfade.rs             ← equal-power crossfade curves
     │   └── generated_io.rs          ← generated FRB Rust glue
     └── tests/
         └── decode.rs                ← integration tests (real audio files)
-packages/
-└── just_audio_media_kit/            ← vendored copy of upstream 2.1.0
-    └── PATCH.md                     ← why it is vendored + how to remove it
 ```
 
-> `packages/just_audio_media_kit/` is a vendored copy of the upstream
-> package, wired in through `dependency_overrides` in `pubspec.yaml`. It
-> exists so the app can set mpv's `demuxer-cache-dir`; upstream exposes no
-> hook for that option, and without it mpv logs
-> `lavf: Failed to create file cache.` on every file load. The app sets
-> `JustAudioMediaKit.demuxerCacheDir` in `lib/main.dart` to
-> `<documents>/ecilaes_cache/mpv` before `JustAudioMediaKit.ensureInitialized()`.
+> **The integration tests need generated assets.** They decode real files
+> from `/tmp/fouca_test/` and skip themselves when the files are absent, so
+> a missing asset silently turns the suite green. The generation commands
+> are in the file header of `rust/fouca/tests/decode.rs`.
 
+> **There is no `packages/` directory.** The vendored `just_audio_media_kit`
+> copy is gone — MPV is not part of the app any more.
+>
+> **The fouca engine is the only playback path.** A bundle without
+> `libfouca.so` / `fouca.dll` cannot play anything; see `AGENTS.md` §11 for
+> where the library has to land on each platform.
 > **`material_ui`, not `flutter/material.dart`.** Every file under `lib/`
 > imports `package:material_ui/material_ui.dart`. Flutter 3.50 deprecated
 > `package:flutter/material.dart`; Material now lives in the standalone
@@ -120,7 +123,7 @@ packages/
 
 ```dart
 class Song {
-  final String path;           // local path OR streaming prefix: 'yt:<id>', 'sc:<id>'
+  final String path;           // local path OR streaming prefix: 'yt:<id>'
   final String title;
   final String artist;
   final String? album;
@@ -138,13 +141,12 @@ class Song {
 }
 ```
 
-**Streaming helpers** (defined on the class, accessible as `song.isYt`, `song.isSc`, `song.isStreaming`, `song.streamingId`):
+**Streaming helpers** (defined on the class, accessible as `song.isYt`, `song.isStreaming`, `song.streamingId`):
 
 ```dart
 SongSource? get streamingSource   // null for local
 bool get isStreaming              // streamingSource != null
 bool get isYt                    // streamingSource == SongSource.youtubeMusic
-bool get isSc                    // streamingSource == SongSource.soundcloud
 String? get streamingId         // id after ':', e.g. 'dQw4w9WgXcQ'
 ```
 
@@ -154,7 +156,6 @@ String? get streamingId         // id after ':', e.g. 'dQw4w9WgXcQ'
 enum SongSource {
   local,           // filesystem file
   youtubeMusic,    // yt:<videoId>
-  soundcloud,      // sc:<trackId>
 }
 ```
 
@@ -163,7 +164,6 @@ enum SongSource {
 ```dart
 extension SongExt on Song {
   bool get isYt => streamingSource == SongSource.youtubeMusic;
-  bool get isSc => streamingSource == SongSource.soundcloud;
   bool get isStreamed => isStreaming;
 }
 
@@ -212,18 +212,16 @@ extension StringExt on String {
 |---|---|---|
 | `enabledStreamingProviders` | `Signal<Set<SongSource>>` | `enabledStreamingProviders` (JSON list of names) |
 | `defaultStreamingProvider` | `Signal<SongSource?>` | `defaultStreamingProvider` (name) |
-| `scEnabled` | `Signal<bool>` | `scEnabled` |
-| `scAccessToken` | `Signal<String?>` | `scAccessToken` |
-| `scRefreshToken` | `Signal<String?>` | `scRefreshToken` |
-| `scTokenExpiry` | `Signal<int?>` | `scTokenExpiry` |
-| `scUsername` | `Signal<String?>` | `scUsername` |
-| `scUserId` | `Signal<String?>` | `scUserId` |
+| `ytAuthCookie` | `Signal<String?>` | `ytAuthCookie` |
+| `ytUsername` | `Signal<String?>` | `ytUsername` |
+
+> The SoundCloud credential fields (`scEnabled`, `scAccessToken`, …) were
+> removed with the provider.
 
 ### 3.4 `settingsSignal` playback engine fields
 
 | Field | Type | Persistence key |
 |---|---|---|
-| `playbackEngine` | `Signal<String>` | `playbackEngine` (`justAudio` \| `fouca`) |
 | `crossfadeSeconds` | `Signal<double>` | `crossfadeSeconds` (0 = gapless) |
 | `eqEnabled` | `Signal<bool>` | `eqEnabled` |
 | `eqGainsDb` | `ListSignal<double>` (10 bands) | `eqGainsDb` (string list) |
@@ -233,14 +231,19 @@ extension StringExt on String {
 | `reverbRoomSize` | `Signal<double>` | `reverbRoomSize` |
 | `reverbDamping` | `Signal<double>` | `reverbDamping` |
 | `preferHighQualityStream` | `Signal<bool>` | `preferHighQualityStream` |
+| `playbackSpeed` | `Signal<double>` | `playbackSpeed` |
+| `playbackPitch` | `Signal<double>` | `playbackPitch` |
+| `syncPitchWithSpeed` | `Signal<bool>` | `syncPitchWithSpeed` |
 
-The value is restored in `MyAudioHandler._init`, which switches the active
-`PlaybackBackend` before the first track loads.
+The value is restored in `MyAudioHandler._init`, which pushes it into the
+engine before the first track loads.
 
-The engine-capability fields are only honoured by the fouca engine; the
-MPV build ignores them. An `effect()` in `audio_signal.dart` pushes the
-crossfade and the DSP settings into the handler whenever they change.
-There is no UI for them yet — that is a later phase.
+> There is **no `playbackEngine` setting** — the engine is not selectable.
+> fouca is the only one, and every capability is always honoured.
+
+An `effect()` in `audio_signal.dart` pushes the crossfade and the
+DSP settings into the handler whenever they change. There is no UI for
+them yet — that is a later phase.
 
 ---
 
@@ -264,7 +267,6 @@ class ProviderRegistry {
 Register at startup in `main.dart`:
 ```dart
 providerRegistry.register(SongSource.youtubeMusic, youtubeDatasource, youtubeStreamService);
-providerRegistry.register(SongSource.soundcloud, soundcloudDatasource, soundcloudStreamService);
 ```
 
 ### 4.2 `StreamingDatasource` interface
@@ -339,7 +341,7 @@ abstract class StreamingStreamService {
 
 `ProgressiveStream` carries the provider id and the engine handle that
 plays it. `YoutubeStreamService` implements it through the native
-InnerTube client; `SoundcloudStreamService` returns null.
+InnerTube client.
 
 ### 4.4 `AudioCacheService` cache paths
 
@@ -348,75 +350,80 @@ InnerTube client; `SoundcloudStreamService` returns null.
 ```
 
 - `songs/youtubeMusic/` — YouTube Music cached streams
-- `songs/soundcloud/` — SoundCloud cached streams
 
 The progressive path writes to the same location. The Rust downloader
 writes a `<providerId>.part` file first and renames it once the track is
 complete, so a half-written file is never mistaken for a cached one.
 
-### 4.5 `PlaybackBackend` (`lib/services/playback_backend.dart`)
+> The `songs/soundcloud/` folder may still exist on users' disks from
+> older versions. `clearAll` no longer touches it — a one-off cleanup is
+> a follow-up, not part of the fouca-only change.
 
-The engine abstraction. `MyAudioHandler` talks to this, never to
-`just_audio` directly, so the queue, media session, and UI layers are
-engine-agnostic.
+### 4.5 `FoucaEngine` (`lib/services/fouca/fouca_engine.dart`)
+
+The Dart facade over the Rust engine, built on `flutter_rust_bridge`. It
+is the **only** playback engine — `MyAudioHandler` talks to it directly.
 
 ```dart
-enum PlaybackEngine { justAudio, fouca }
+class FoucaEngine {
+  static Future<FoucaEngine?> create();          // null when the native lib is missing
+  static Future<int> openStream({                // progressive stream handle
+    required String videoId,
+    required bool preferHighQuality,
+    String cachePath = '',
+  });
+  static Future<void> downloadToFile({           // straight to disk
+    required String videoId,
+    required bool preferHighQuality,
+    required String outputPath,
+  });
 
-abstract class PlaybackBackend {
-  Duration get position;
-  Duration? get duration;
-  bool get isPlaying;
-  EnginePlaybackState get state;
-  Stream<EnginePlaybackState> get stateStream;
+  Stream<FoucaEngineState> get stateStream;
   Stream<Duration> get positionStream;
   Stream<Duration?> get durationStream;
+  Stream<FoucaTrackInfo?> get metadataStream;
   Stream<void> get completedStream;
+  Stream<String> get errorStream;                // the *native* reason
 
-  Future<void> setFile(String path);   // local file path only
+  Future<void> setFile(String path);
+  Future<void> loadStream(int handle);            // progressive stream
+  Future<void> queueNext(String path);            // crossfade target
   Future<void> play();
   Future<void> pause();
   Future<void> stop();
   Future<void> seek(Duration position);
   Future<void> setVolume(double volume);
-  Future<void> setSpeed(double speed);
-  Future<void> setPitch(double pitchCents);
   Future<void> setPlaybackParams({
     required double speed,
-    required double pitch,      // multiplier, 1.0 = original pitch
+    required double pitchCents,
     required bool syncPitch,
   });
-
-  // Engine capabilities. The MPV build exposes none of these.
-  bool get supportsDsp => false;
-  bool get supportsProgressiveStreaming => false;
-  Future<void> setCrossfade(Duration duration) async {};   // 0 = gapless
-  Future<void> setDsp(DspSettings settings) async {};
-  Future<void> loadStream(int handle) async {};             // progressive stream
-  Future<void> queueNext(String path) async {};             // crossfade target
-
+  Future<void> setCrossfade(Duration duration);   // 0 = gapless
+  Future<void> setDspSettings(DspSettings settings);
   Future<void> dispose();
 }
 ```
 
 `setPlaybackParams` pushes the speed, the pitch and the sync flag as one
 set: the engine decides how the speed and the pitch interact, so it needs
-all three at once. The default implementation falls back to the two
-separate setters.
+all three at once.
 
-| Impl | Backing | Notes |
-|---|---|---|
-| `JustAudioBackend` | `just_audio` (MPV) | Default. Wraps the shared `AudioPlayer`, which is owned by `MyAudioHandler` and outlives the backend — `dispose()` stops it so the MPV output does not overlap the incoming engine. |
-| `FoucaBackend` | Rust `fouca` crate | Experimental. Falls back to `just_audio` when the native library is missing. |
+`DspSettings` lives here (it mirrors the engine's `DspParams`), so the
+plain settings object and the bridge call need no translation step.
 
-Streaming sources resolve to a cached file before reaching the backend, so
-both engines receive a plain local path — **unless** the fouca engine is
-active. Then the handler prefers the progressive path: the native
+**There is no fallback engine.** When the native library is missing,
+`FoucaEngine.create()` returns null, the handler reports
+"the fouca native library is missing — run scripts/build_fouca.sh", and
+playback fails loudly.
+
+Streaming sources resolve to a cached file before reaching the engine, so
+the engine receives a plain local path — **unless** the progressive path
+applies. Then the handler prefers the progressive path: the native
 InnerTube client downloads the track a chunk at a time and the decoder
 reads from the growing buffer, so playback starts before the download
-ends. `supportsProgressiveStreaming` gates that choice.
+ends.
 
-### 4.6 `FoucaEngine` (`lib/services/fouca/fouca_engine.dart`)
+### 4.6 `FoucaEngine` internals
 
 The Dart facade over the Rust engine, built on `flutter_rust_bridge`.
 
@@ -431,26 +438,29 @@ The Dart facade over the Rust engine, built on `flutter_rust_bridge`.
 | `setCrossfade(duration)` | Sets the crossfade length. Zero means gapless. |
 | `loadStream(handle)` | Plays a progressive stream by its handle. |
 | `queueNext(path)` | Pre-loads the next track so the engine can crossfade into it. |
-| `FoucaEngine.openStream(videoId, preferHighQuality, cachePath)` (static) | Opens a progressive stream and returns its handle. `cachePath` is where the finished file is written. |
+| `FoucaEngine.openStream(videoId, preferHighQuality, cachePath)` (static) | Opens a progressive stream and returns its handle. The resolution is awaited, so a refused track throws with the native reason. `cachePath` is where the finished file is written. |
+| `FoucaEngine.downloadToFile(videoId, preferHighQuality, outputPath)` (static) | Downloads a track straight to disk. Replaces the old `yt-dlp` path. |
 | `readTags(path)` (static) | Reads tags without loading the track. |
 | `readCover(path)` (static) | Reads embedded cover art bytes. |
-| `stateStream` / `positionStream` / `durationStream` / `completedStream` / `metadataStream` | Native event streams. |
+| `stateStream` / `positionStream` / `durationStream` / `completedStream` / `metadataStream` / `errorStream` | Native event streams. `errorStream` carries the native reason. |
 
 `foucaNativeAvailable` is a module-level flag. It flips to false after a
 failed native load so the app stops retrying and falls back to the Dart
-metadata reader.
+metadata reader. It does **not** fall back to another playback engine —
+there is none.
 
 ### 4.6a The Rust side (`rust/fouca/src/`)
 
 | Module | Responsibility |
 |---|---|
-| `core.rs` | The engine worker, the decode session, the cpal output, the lock-free ring, the crossfade mixer, the device recovery. |
-| `stream.rs` | `StreamBuffer` (growing buffer) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
-| `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. |
+| `core.rs` | The engine worker, the decode session, the cpal output (multi-format: f32/i16/u16), the lock-free ring, the crossfade mixer, the device recovery. Also `resolve_channels` (asks the decoder when the container does not state the channel count), `remap_channels` (converts the track's layout to the device's), `resolve_sample_rate` (prefers the decoder's `SignalSpec` rate over the container's) and `ensure_resampler` (reads `rubato`'s real chunk size back instead of assuming it). |
+| `android.rs` | Android-only: captures the `JavaVM` in `JNI_OnLoad` and initializes `ndk_context` before the output is opened. |
+| `stream.rs` | `StreamBuffer` (growing buffer, carries the failure reason) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
+| `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. Also the process-wide singleton (`innertube::shared()`). |
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
-| `dsp.rs` | The 10-band EQ / reverb / gain chain. |
-| `wsola.rs` | The WSOLA pitch shifter. |
+| `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |
+| `wsola.rs` | The WSOLA pitch shifter. Time-stretches by the pitch ratio, then reads the stretched signal back at that ratio. The stretch belongs in the *analysis* hop, so consecutive windows always overlap by half and the crossfade has something to work with. The output is always exactly as long as the input. |
 | `metadata.rs` | The `lofty` tag reader. |
 
 ### 4.7 `FoucaMetadataService` (`lib/services/fouca/fouca_metadata_service.dart`)
@@ -463,11 +473,10 @@ the library scan path in `audio_signal.dart`.
 
 ## 5. Routing
 
-Provider routes are dynamic: `/<SongSource.name>`, e.g. `/youtubeMusic`, `/soundcloud`.
+Provider routes are dynamic: `/<SongSource.name>`, e.g. `/youtubeMusic`.
 
 ```dart
 AppRoutes.youtube         // → '/youtubeMusic'
-AppRoutes.soundcloud      // → '/soundcloud'
 AppRoutes.streamingHome   // → '/streaming'
 ```
 
@@ -482,41 +491,34 @@ User taps song
   → audioSignal.playSong(song)
     → MyAudioHandler._resolveSource(mediaItem)
       → audioCacheService.getCachedPath(source, providerId)?
-          YES → AudioSource.file(cachedPath)
-          NO  → audioCacheService.cacheStream(source, providerId)
-                   → providerRegistry.streamService(source)
-                     → downloadAudioToFile(providerId, basePath)
-                   → AudioSource.file(downloadedFile)
+          YES → _ResolvedSource.file(cachedPath)
+          NO  → providerRegistry.streamService(source).openStream(...)
+                   → FoucaEngine.openStream(...) → native InnerTube resolve
+                   → _ResolvedSource.stream(handle)
+                   (falls back to a full download when the provider has no
+                    progressive path)
     → MyAudioHandler._playCurrent()
-      → backend.setFile(localPath)     ← JustAudioBackend | FoucaBackend
-      → backend.play()
+      → engine.loadStream(handle)      ← progressive
+      → engine.play()
 ```
 
-Both engines receive a plain local path: streaming content is always
-resolved to a cached file first, so no engine needs URL streaming.
+The cache hit short-circuits everything. Otherwise the engine plays the
+track straight from the download buffer, so the first samples come out
+long before the whole track was fetched. The resolution is awaited, so a
+track YouTube refuses surfaces as
+`could not resolve stream: <reason>` instead of a silent skip.
 
 ### 6.1 Engine selection
 
-```
-Settings → Playback → Audio Engine → dropdown
-  → settingsSignal.updatePlaybackEngine(value)
-  → audioSignal.audioHandler.setPlaybackEngine(value)
-    → capture wasPlaying / position / currentPath
-    → stop the outgoing backend
-    → dispose the outgoing backend
-    → build the new backend
-    → reload the current track and resume playback
-```
-
-The outgoing engine is silenced *before* it is torn down. The `AudioPlayer`
-is owned by `MyAudioHandler` and reused when switching back to `just_audio`,
-so it outlives the backend that wraps it — `JustAudioBackend.dispose()`
-stops it, otherwise MPV keeps playing next to the incoming engine and both
-engines produce audio at the same time.
+**There is none.** `fouca` is the only engine — there is no dropdown, no
+`settingsSignal.playbackEngine`, and no switching path. The handler
+creates one engine for its whole lifetime.
 
 When the fouca native library is missing, `FoucaEngine.create()` returns
-null and the handler keeps `just_audio`. The setting still persists, so
-the switch happens on the next launch when the library is present.
+null, the handler reports
+"the fouca native library is missing — run scripts/build_fouca.sh", and
+playback fails loudly. It never falls back to a second engine, because
+there is none.
 
 ---
 
@@ -527,12 +529,14 @@ the switch happens on the next launch when the library is present.
 | `album_art/` | Embedded album art (JPEG) | `AlbumArtCache.clear()` |
 | `artist_art/` | Deezer artist portraits (JPEG) | `ArtistArtCache.clear()` |
 | `songs/youtubeMusic/` | YTM audio streams (`.audio`) | `AudioCacheService.getDownloadedIds(SongSource.youtubeMusic)` |
-| `songs/soundcloud/` | SC audio streams (`.audio`) | `AudioCacheService.getDownloadedIds(SongSource.soundcloud)` |
 | `yt_cache/` | YTM API response caches (JSON) | `YtCacheHelper` |
 | `lyrics/` | Fetched lyrics (LRC/TXT) | `LyricsService.clearCache()` |
 | `song_cache.json` | Scanned song metadata | `SongCache.clearCache()` |
 | `playlists/` | Playlist JSON files | `PlaylistService` |
-| `mpv/` | MPV demuxer temporary files | `CacheService.clearMpvCache()` |
+
+> The `songs/soundcloud/` and `mpv/` folders may still exist on users'
+> disks from older versions. `clearAll` no longer touches them — a one-off
+> cleanup is a follow-up, not part of the fouca-only change.
 
 ## 8. Linux build requirements
 
@@ -551,19 +555,22 @@ endif()
 **Why.** The Flutter Linux engine (`libflutter_linux_gtk.so`) statically
 links LLVM's libunwind and exports its `_Unwind_*` symbols. Because the
 engine is in `DT_NEEDED`, those symbols reach the global scope before
-`libmpv` — and LuaJIT, which mpv uses for its Lua scripts — load. LuaJIT
-then binds `_Unwind_RaiseException` to the engine's copy instead of
-`libgcc_s`'s, and any Lua error inside mpv unwinds through a foreign
-unwinder and segfaults with no Dart stack.
+any other native library in the process loads. A library that then binds
+`_Unwind_RaiseException` to the engine's copy instead of `libgcc_s`'s
+unwinds through a foreign unwinder and segfaults with no Dart stack.
 
 Linking `libgcc_s` first puts the canonical GCC unwinder in the global
 scope ahead of the engine. Verify after any link-order change:
 
 ```sh
 LD_DEBUG=bindings LD_DEBUG_OUTPUT=/tmp/bind ./ecilaes
-grep luajit /tmp/bind.* | grep _Unwind_RaiseException
+grep -r _Unwind_RaiseException /tmp/bind.*
 # must resolve to /usr/lib/libgcc_s.so.1
 ```
+
+> Do not remove the link. MPV (and its LuaJIT) was the original reason,
+> but the hazard applies to any native library the app loads, and the
+> failure mode is a silent, intermittent segfault.
 
 ### 8.2 The fouca Rust library
 
@@ -572,6 +579,9 @@ grep luajit /tmp/bind.* | grep _Unwind_RaiseException
 `RUNPATH` is `$ORIGIN/lib`, so the soname lookup finds it at runtime.
 `scripts/build_all.sh` runs the Rust build after the Flutter build, because
 the bundle directory has to exist first.
+
+**Building it is mandatory** — it is the only playback engine, so a bundle
+without it cannot play anything.
 
 ### 8.3 The Linux window transparency and the acrylic skip
 
@@ -679,6 +689,21 @@ edge and the app content during a resize.
 
 Two constraints that are invisible in the Dart code but block the Gradle build.
 
+**The fouca native library must be cross-compiled for Android.** The
+engine is the only playback path, so the APK has to carry
+`libfouca.so` for all three ABIs. `scripts/build_fouca.sh --android`
+uses `cargo-ndk` to build `arm64-v8a`, `armeabi-v7a` and `x86_64` into
+`android/app/src/main/jniLibs/<abi>/`, which Gradle packages into the APK
+automatically. The directory is gitignored — it is a build artifact.
+
+The NDK version must match `flutter.ndkVersion` (currently
+`28.2.13676358`, read from `android/app/build.gradle.kts`). The CI job
+installs that exact NDK.
+
+`rust/fouca/src/android.rs` initializes `ndk_context` before the cpal
+output is opened — `cpal`'s oboe backend panics otherwise. See
+`AGENTS.md` §6.4.
+
 **JDK ≤ 25.** The Kotlin compiler embedded in Gradle's Kotlin DSL cannot
 read class files produced by JDK 27 (class file major version 71). The
 build fails with:
@@ -729,3 +754,80 @@ package is *also* listed under `dependencies:`.
 The same override block pins `jni` 1.1.0 / `jni_flutter` 1.0.4+1 — `jni`
 1.0.0 casts the JNI env via `(void**)`, which GCC 14+ rejects, and
 `shared_preferences_android` 2.5.5 needs `jni ^1.1.1`.
+
+> The Rust crate's own `jni` dependency is target-scoped to Android and
+> pinned to the version `cpal` uses, so there is only one `jni` in the
+> graph. It is unrelated to the Dart-side `jni` override above.
+
+---
+
+## 9. Build and packaging
+
+### 9.1 The native library
+
+`scripts/build_fouca.sh` builds the engine and puts it where the app
+finds it:
+
+```sh
+scripts/build_fouca.sh                      # host, release
+scripts/build_fouca.sh --debug              # host, debug
+scripts/build_fouca.sh --target aarch64-apple-darwin
+scripts/build_fouca.sh --android            # the three Android ABIs
+```
+
+| Platform | Destination | Loaded by |
+|---|---|---|
+| Linux | `build/linux/x64/release/bundle/lib/libfouca.so` | `RUNPATH` = `$ORIGIN/lib` |
+| macOS | `build/macos/.../bundle/lib/libfouca.dylib` | `@rpath` |
+| Windows | `build/windows/x64/runner/Release/fouca.dll` | `LoadLibrary` — the executor's own directory |
+| Android | `android/app/src/main/jniLibs/<abi>/libfouca.so` | `dlopen("libfouca.so")` |
+
+**Windows is the odd one out.** The DLL must sit next to `ecilaes.exe`,
+because that is the directory `LoadLibrary` searches. Copying it into
+`runner/lib/` does not work — that was a latent bug in the old script.
+
+### 9.2 `scripts/build_all.sh`
+
+1. `scripts/build_fouca.sh --android --release` → `jniLibs/<abi>/`
+2. `flutter build apk --release` → universal APK
+3. `flutter build apk --release --split-per-abi` → split APKs
+4. `flutter build linux --release`
+5. `scripts/build_fouca.sh --release` → `bundle/lib/libfouca.so`
+6. Copy the bundle into the AppDir, package it with `appimagetool`
+
+### 9.3 CI (`.github/workflows/build-release.yml`)
+
+| Job | Toolchain | Native step |
+|---|---|---|
+| android | `dtolnay/rust-toolchain@stable` (3 android targets) + `cargo-ndk` | `bash scripts/build_fouca.sh --android --release` |
+| linux | `dtolnay/rust-toolchain@stable` | `scripts/build_all.sh --skip-android` builds the host library |
+| windows | `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc`) | `cargo build --release --target x86_64-pc-windows-msvc` → copy `fouca.dll` into `build/windows/x64/runner/Release/` |
+
+The linux job needs `libasound2-dev` for `cpal`'s ALSA backend.
+
+---
+
+## 10. The fouca-only migration notes
+
+What changed when MPV, `just_audio`, `yt-dlp` and SoundCloud were
+removed, and what a reader needs to know about the current shape:
+
+- **One engine.** `lib/services/playback_backend.dart` is gone. There is
+  no `PlaybackBackend`, no `PlaybackEngine` enum, no capability flags —
+  every capability is always true. `DspSettings` moved into
+  `lib/services/fouca/fouca_engine.dart`.
+- **One resolver.** `rust/fouca/src/innertube.rs` is the only thing that
+  talks to YouTube. Both the progressive path and the cache-write path go
+  through it. `yt-dlp` is gone; the native `download_to_file` replaced
+  it. This also fixed the old bug where `yt-dlp` wrote
+  `<id>.audio.webm` while every cache lookup looked for `<id>.audio`.
+- **One provider.** SoundCloud is gone — services, OAuth coordinator,
+  screen, routes, settings, the `sc:` path prefix, and the
+  `SongSource.soundcloud` enum value. `isStreaming` is now `isYt`.
+- **Errors are reported, not swallowed.** The reason travels from Rust
+  to the user's toast. See `AGENTS.md` §6.6.
+- **The output format is picked explicitly.** See `AGENTS.md` §6.3.
+- **Android needs `ndk_context`.** See `AGENTS.md` §6.4.
+- **Leftover cache folders.** `songs/soundcloud/` and `mpv/` may still
+  exist on users' disks. `clearAll` no longer touches them. A one-off
+  cleanup is a follow-up.

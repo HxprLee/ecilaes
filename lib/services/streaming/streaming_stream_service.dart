@@ -43,13 +43,20 @@ abstract class StreamingStreamService {
   String? get lastStreamMimeType;
 
   /// The bitrate in kbps of the most recently downloaded stream.
-  /// May be null if the backend doesn't expose bitrate.
+  /// May be null if the resolver doesn't expose bitrate.
   int? get lastStreamBitrateKbps;
 
   /// Downloads audio for [id] (provider-specific ID) to [outputPath].
+  ///
   /// Returns the downloaded [File] on success, null on failure.
-  /// Subclasses may use yt-dlp, curl, or the provider's API.
-  Future<File?> downloadAudioToFile(String id, String outputPath);
+  ///
+  /// [preferHighQuality] asks the provider for its best available format
+  /// instead of the smallest one.
+  Future<File?> downloadAudioToFile(
+    String id,
+    String outputPath, {
+    bool preferHighQuality = false,
+  });
 
   /// Opens a progressive stream for [id] instead of downloading it whole.
   ///

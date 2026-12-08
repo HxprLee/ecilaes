@@ -34,6 +34,12 @@ struct Bytes {
     total: Option<u64>,
     done: bool,
     failed: bool,
+    /// Why the download failed.
+    ///
+    /// A generic "the download failed" tells the user nothing, so the
+    /// reason travels with the buffer and ends up in the decoder's read
+    /// error.
+    error: Option<String>,
 }
 
 /// A growing buffer of audio bytes.
@@ -88,6 +94,24 @@ impl StreamBuffer {
             b.failed = !ok;
         }
         self.arrived.notify_all();
+    }
+
+    /// Marks the download as failed, with the reason.
+    ///
+    /// The reason is what the user sees, so it has to survive all the way
+    /// to the decoder's read error.
+    pub fn fail(&self, reason: impl Into<String>) {
+        if let Ok(mut b) = self.bytes.lock() {
+            b.done = true;
+            b.failed = true;
+            b.error = Some(reason.into());
+        }
+        self.arrived.notify_all();
+    }
+
+    /// Why the download failed, if it did.
+    pub fn error(&self) -> Option<String> {
+        self.bytes.lock().ok().and_then(|b| b.error.clone())
     }
 
     pub fn failed(&self) -> bool {
@@ -154,7 +178,13 @@ impl Read for StreamReader {
                 return Ok(n);
             }
             if b.failed {
-                return Err(io::Error::other("the download failed"));
+                // The reason travels with the buffer, so the user is told
+                // *why* the track could not be played.
+                let reason = b
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "the download failed".to_string());
+                return Err(io::Error::other(reason));
             }
             if b.done {
                 return Ok(0);
@@ -256,5 +286,22 @@ mod tests {
         let mut reader = StreamReader::new(buffer);
         let mut out = [0u8; 8];
         assert!(reader.read(&mut out).is_err());
+    }
+
+    /// The reason a download failed has to reach the reader.
+    ///
+    /// A generic "the download failed" tells the user nothing, so the
+    /// reason travels with the buffer.
+    #[test]
+    fn the_failure_reason_reaches_the_reader() {
+        let buffer = StreamBuffer::new();
+        buffer.fail("YouTube said this track is not available");
+        let mut reader = StreamReader::new(buffer);
+        let mut out = [0u8; 8];
+        let error = reader.read(&mut out).expect_err("the read has to fail");
+        assert_eq!(
+            error.to_string(),
+            "YouTube said this track is not available"
+        );
     }
 }

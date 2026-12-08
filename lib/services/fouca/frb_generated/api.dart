@@ -15,9 +15,10 @@ part 'api.freezed.dart';
 
 /// Opens a progressive YouTube stream and returns its handle.
 ///
-/// The download runs on its own task and the bytes land in a buffer the
-/// decoder reads from, so playback starts as soon as the first chunks are
-/// there instead of after the whole track was fetched.
+/// The resolution is *awaited*, so a track YouTube refuses comes back as an
+/// error instead of a handle that never plays anything. The download itself
+/// runs on its own task, so playback still starts long before the track is
+/// fully fetched.
 ///
 /// `cache_path` is where the finished file is written, so the disk cache
 /// keeps working. Pass an empty string to skip the cache.
@@ -29,6 +30,24 @@ Future<BigInt> openProgressiveStream({
   videoId: videoId,
   preferHighQuality: preferHighQuality,
   cachePath: cachePath,
+);
+
+/// Downloads a YouTube track straight to a file.
+///
+/// The file lands at `output_path` through the cache writer, so a
+/// half-written file is never mistaken for a complete one: the bytes go to
+/// a `.part` file first and are renamed when the download finishes.
+///
+/// The resolution is awaited, so a refused track comes back as an error
+/// with YouTube's own reason.
+Future<void> downloadToFile({
+  required String videoId,
+  required bool preferHighQuality,
+  required String outputPath,
+}) => FoucaCore.instance.api.crateApiDownloadToFile(
+  videoId: videoId,
+  preferHighQuality: preferHighQuality,
+  outputPath: outputPath,
 );
 
 /// Reads tags from `path`. Returns `None` when the file has no tags.
@@ -66,13 +85,19 @@ abstract class FoucaBridge implements RustOpaqueInterface {
 
   /// Opens a progressive stream and returns its handle.
   ///
-  /// The download runs on its own task; the engine reads from the buffer
-  /// as the bytes arrive, so playback starts long before the download
-  /// ends.
+  /// The resolution is awaited, so a track YouTube refuses comes back as
+  /// an error instead of a handle that never plays anything. The
+  /// download itself runs on its own task; the engine reads from the
+  /// buffer as the bytes arrive, so playback starts long before the
+  /// download ends.
   ///
   /// `cache_path` is where the finished file is written, so the disk cache
   /// keeps working. Pass an empty string to skip the cache.
-  Future<BigInt> openStream({required String videoId, required bool preferHighQuality});
+  Future<BigInt> openStream({
+    required String videoId,
+    required bool preferHighQuality,
+    required String cachePath,
+  });
 
   /// Pauses playback.
   Future<void> pause();

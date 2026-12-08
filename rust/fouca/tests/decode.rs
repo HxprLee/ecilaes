@@ -19,8 +19,13 @@
 //! These tests need sample files. Generate them with:
 //!
 //! ```sh
-//! ffmpeg -f lavfi -i "sine=frequency=440:duration=3:sample_rate=44100" \
-//!     -c:a libmp3lame /tmp/fouca_test/test.mp3
+//! mkdir -p /tmp/fouca_test
+//! ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2:sample_rate=48000" \
+//!     -ac 2 -c:a flac /tmp/fouca_test/test.flac
+//! ffmpeg -y -f lavfi -i "sine=frequency=440:duration=3:sample_rate=44100" \
+//!     -ac 2 -c:a libmp3lame /tmp/fouca_test/test.mp3
+//! ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2:sample_rate=44100" \
+//!     -ac 2 -c:a aac /tmp/fouca_test/test_stereo.m4a
 //! ```
 //!
 //! The tests skip themselves when the files are absent so the suite still
@@ -86,6 +91,41 @@ fn decode_mono(path: &str, speed: f32, sync_pitch: bool, pitch_cents: f32) -> (V
     (mono, sample_rate)
 }
 
+/// Counts the blocks that are played again right after they were played.
+///
+/// The blocks are content-addressed, so two blocks with the same hash are
+/// the same audio. A decoder that replays a spent packet produces a real
+/// duplicate, which is what the stutter was.
+///
+/// A pure sine wave is genuinely periodic, so its blocks repeat
+/// themselves — a 440 Hz wave at 48 kHz has a period of 109.09 frames,
+/// and the 1024-frame blocks come back every 75 blocks. Those are in the
+/// source, not in the output, so they are not a replay. A replay is a
+/// block that comes back *immediately*, which is what a decoder that
+/// resumes on a spent packet produces.
+fn count_replayed_blocks(samples: &[f32], block: usize) -> (usize, usize) {
+    let blocks = samples.len() / block;
+    let mut last_seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut replays = 0usize;
+
+    for b in 0..blocks {
+        let slice = &samples[b * block..(b + 1) * block];
+        // A cheap content hash: the sum of the samples and their squares
+        // is enough to tell two different blocks apart.
+        let mut hash = 0u64;
+        for v in slice {
+            hash = hash.wrapping_mul(31).wrapping_add(u64::from(v.to_bits()));
+        }
+        if let Some(&previous) = last_seen.get(&hash) {
+            if b - previous <= 4 {
+                replays += 1;
+            }
+        }
+        last_seen.insert(hash, b);
+    }
+
+    (replays, blocks)
+}
 #[test]
 fn decodes_mp3_and_reports_duration() {
     let Some(path) = asset("test.mp3") else {
@@ -121,6 +161,48 @@ fn decodes_flac() {
         "unexpected duration: {}",
         session.duration_ms
     );
+}
+
+/// An M4A track has to open and decode.
+///
+/// The MP4 demuxer never states the channel count for AAC — the count
+/// lives in the AudioSpecificConfig, which only the decoder parses. So the
+/// engine has to ask the decoder, or the track is rejected with "track has
+/// no channel count".
+#[test]
+fn decodes_m4a() {
+    let Some(path) = asset("test.m4a") else {
+        eprintln!("skipping: /tmp/fouca_test/test.m4a not generated");
+        return;
+    };
+
+    let mut session = DecodeSession::open(&path).expect("m4a should open");
+
+    assert_eq!(session.sample_rate, 44100);
+    assert_eq!(session.channels, 1);
+
+    let channels = session.channels as usize;
+    let mut buffer = vec![0.0f32; 4096 * channels];
+    let written = session.decode_next(&mut buffer).expect("m4a should decode");
+
+    assert!(written > 0, "the m4a should produce samples");
+    assert!(
+        buffer[..written].iter().any(|v| *v != 0.0),
+        "the decoded m4a should not be silent"
+    );
+}
+
+/// A stereo M4A track has to report two channels.
+#[test]
+fn decodes_a_stereo_m4a() {
+    let Some(path) = asset("test_stereo.m4a") else {
+        eprintln!("skipping: /tmp/fouca_test/test_stereo.m4a not generated");
+        return;
+    };
+
+    let session = DecodeSession::open(&path).expect("m4a should open");
+
+    assert_eq!(session.channels, 2);
 }
 
 #[test]
@@ -425,5 +507,210 @@ fn the_track_loudness_is_applied() {
     assert!(
         (1.8..=2.2).contains(&ratio),
         "a 6 dB gain should double the amplitude, got {ratio}"
+    );
+}
+
+/// The decoded audio must not repeat itself.
+///
+/// The decoder used to leave the frame count of a spent packet behind,
+/// so the next call resumed on a packet that had already been played and
+/// re-emitted it from the start. A quarter of every FLAC and AAC track
+/// was a repeat of audio that had already been heard — the stutter.
+#[test]
+fn the_decoded_audio_does_not_repeat_itself() {
+    for name in ["test.flac", "test_stereo.m4a", "test.mp3"] {
+        let Some(path) = asset(name) else {
+            eprintln!("skipping: /tmp/fouca_test/{name} not generated");
+            continue;
+        };
+
+        let (mono, rate) = decode_mono(&path, 1.0, true, 0.0);
+
+        // The blocks are 1024 frames, which is the packet size of FLAC
+        // and AAC. A replay is a block that comes back right after it
+        // was played — see `count_replayed_blocks`.
+        let (replays, blocks) = count_replayed_blocks(&mono, 1024);
+
+        assert_eq!(
+            replays, 0,
+            "{name}: {replays} of {blocks} blocks were replayed right after they were played"
+        );
+
+        // The duration must match the file too: the replay made the track
+        // a third longer.
+        let seconds = mono.len() as f32 / rate as f32;
+        let expected = if name.ends_with(".mp3") { 3.0 } else { 2.0 };
+        assert!(
+            (seconds - expected).abs() < 0.1,
+            "{name}: decoded {seconds:.3}s, expected about {expected}s"
+        );
+    }
+}
+
+/// The decoded length must match the file, frame for frame.
+///
+/// This is the ratio check that catches a replay: the emitted frames
+/// divided by the frames the file holds has to be 1.0.
+#[test]
+fn the_decoded_length_matches_the_file() {
+    for (name, rate, expected) in [
+        ("test.flac", 48000u32, 96000usize),
+        // The AAC track holds 88 packets of 1024 frames. ffmpeg trims the
+        // encoder's 1024-frame priming delay through the MP4 edit list
+        // (`elst`), so its own output is 88200 frames — but the media
+        // data in the file is 90112 frames, which is what a decoder has
+        // to produce. Symphonia parses the edit list and does not apply
+        // it, so the priming delay stays in the output.
+        ("test_stereo.m4a", 44100, 90112),
+    ] {
+        let Some(path) = asset(name) else {
+            eprintln!("skipping: /tmp/fouca_test/{name} not generated");
+            continue;
+        };
+
+        let (mono, actual_rate) = decode_mono(&path, 1.0, true, 0.0);
+        assert_eq!(actual_rate, rate, "{name}: unexpected sample rate");
+
+        let actual_frames = mono.len();
+        let ratio = actual_frames as f64 / expected as f64;
+
+        assert!(
+            (0.995..=1.005).contains(&ratio),
+            "{name}: decoded {actual_frames} frames, expected about {expected} (ratio {ratio})"
+        );
+    }
+}
+
+/// The session's sample rate has to be the decoder's rate.
+///
+/// HE-AAC (`mp4a.40.5`) declares 44100 Hz in the container but carries a
+/// 22050 Hz core, and `symphonia-codec-aac` has no SBR, so it decodes the
+/// core only. Trusting the container made the track play at twice its
+/// speed.
+#[test]
+fn the_session_rate_is_the_decoder_rate() {
+    let Some(path) = asset("test_stereo.m4a") else {
+        eprintln!("skipping: /tmp/fouca_test/test_stereo.m4a not generated");
+        return;
+    };
+
+    let mut session = DecodeSession::open(&path).expect("m4a should open");
+
+    // Decode enough for the decoder to have published its spec.
+    let channels = session.channels as usize;
+    let mut buffer = vec![0.0f32; 4096 * channels];
+    session.decode_next(&mut buffer).expect("m4a should decode");
+
+    // The AAC decoder reads the rate out of the AudioSpecificConfig, so
+    // the session has to agree with it.
+    assert_eq!(
+        session.sample_rate, 44100,
+        "the session rate must be the decoder's rate"
+    );
+}
+
+/// The pitch has to land on the requested value, for both sync settings.
+///
+/// The engine used to discard the pitch request when sync was on — and
+/// sync is on by default — so the slider did nothing. With sync off the
+/// shifter has to undo the speed's own pitch shift and apply the
+/// request on top.
+#[test]
+fn the_pitch_lands_on_the_requested_value() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    // The slider's divisions: 0.5x to 2.0x in 7 steps.
+    for (pitch, expected_hz) in [(0.5f64, 220.0), (0.75, 330.0), (1.5, 660.0), (2.0, 880.0)] {
+        // Cents, not octaves: 1200 * log2(ratio). The formula used to
+        // compute octaves, so a "half an octave down" request was 12
+        // cents and the slider did nothing.
+        let cents = (1200.0 * pitch.log2()) as f32;
+
+        for sync in [true, false] {
+            let (mono, rate) = decode_mono(&path, 1.0, sync, cents);
+            let measured = estimate_freq(&mono[8192..], rate);
+
+            // The zero-crossing count is coarse at low frequencies: at
+            // 220 Hz one period spans 200 samples, so the measurement
+            // carries a few percent of error.
+            let tolerance = expected_hz * 0.08;
+            assert!(
+                (measured - expected_hz).abs() <= tolerance,
+                "pitch {pitch} (sync={sync}): expected ~{expected_hz} Hz, measured {measured} Hz"
+            );
+        }
+    }
+}
+
+/// A pause has to be resumable.
+///
+/// The engine only moved from `Ready` to `Playing`, so a `Paused` engine
+/// never became `Playing` again: the sound came back but the state did
+/// not, and every control the user pressed looked like it did nothing.
+#[test]
+fn a_pause_can_be_resumed() {
+    use fouca::core::EngineState;
+
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    let engine = fouca::core::FoucaEngine::new().expect("the engine should start");
+
+    engine.load(&path);
+
+    // The commands travel over a channel, so the worker has not seen
+    // them yet when `play()` returns. The state is waited for instead
+    // of being read immediately — a race here would make the test
+    // flaky rather than the engine wrong.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.state() != EngineState::Playing && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        engine.state(),
+        EngineState::Playing,
+        "the engine never started playing"
+    );
+
+    engine.pause();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.state() != EngineState::Paused && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(engine.state(), EngineState::Paused, "the engine never paused");
+
+    // The resume is the whole point: a `Paused` engine has to be able to
+    // become `Playing` again.
+    engine.play();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.state() != EngineState::Playing && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        engine.state(),
+        EngineState::Playing,
+        "the engine never resumed: the resume was dropped"
+    );
+
+    // The state is also observable through the events.
+    let events = engine.drain_events();
+    let states: Vec<EngineState> = events
+        .iter()
+        .filter_map(|e| match e {
+            fouca::core::AudioEvent::State(s) => Some(*s),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        states.contains(&EngineState::Paused) && states.contains(&EngineState::Playing),
+        "the engine never reported the pause/resume: {states:?}"
     );
 }

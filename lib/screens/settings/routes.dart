@@ -29,7 +29,6 @@ import 'sidebar_layout_section.dart';
 import 'discord_presence_section.dart';
 import 'cache_management_screen.dart';
 import 'yt_login_webview_screen.dart';
-import 'soundcloud_login_screen.dart';
 import 'integrations_section.dart';
 import 'providers_section.dart';
 
@@ -93,11 +92,6 @@ List<GoRoute> get settingsRoutes => [
     path: AppRoutes.settingsIntegrationsYoutubeLogin,
     pageBuilder: (context, state) =>
         buildPageWithTransition(state, const YtLoginWebViewScreen()),
-  ),
-  GoRoute(
-    path: AppRoutes.settingsIntegrationsSoundcloudLogin,
-    pageBuilder: (context, state) =>
-        buildPageWithTransition(state, const SoundcloudLoginScreen()),
   ),
   GoRoute(
     path: AppRoutes.settingsProviders,

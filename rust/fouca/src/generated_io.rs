@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1946884625;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 759320342;
 
 // Section: executor
 
@@ -341,7 +341,7 @@ fn wire__crate__api__FoucaBridge_open_stream_impl(
     rust_vec_len_: i32,
     data_len_: i32,
 ) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "FoucaBridge_open_stream",
             port: Some(port_),
@@ -362,30 +362,39 @@ fn wire__crate__api__FoucaBridge_open_stream_impl(
             >>::sse_decode(&mut deserializer);
             let api_video_id = <String>::sse_decode(&mut deserializer);
             let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
+            let api_cache_path = <String>::sse_decode(&mut deserializer);
             deserializer.end();
-            move |context| {
-                transform_result_sse::<_, ()>((move || {
-                    let mut api_that_guard = None;
-                    let decode_indices_ =
-                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
-                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
-                                &api_that, 0, false,
-                            ),
-                        ]);
-                    for i in decode_indices_ {
-                        match i {
-                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
-                            _ => unreachable!(),
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
                         }
-                    }
-                    let api_that_guard = api_that_guard.unwrap();
-                    let output_ok = Ok::<_, ()>(crate::api::FoucaBridge::open_stream(
-                        &*api_that_guard,
-                        api_video_id,
-                        api_prefer_high_quality,
-                    ))?;
-                    std::result::Result::Ok(output_ok)
-                })())
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = crate::api::FoucaBridge::open_stream(
+                            &*api_that_guard,
+                            api_video_id,
+                            api_prefer_high_quality,
+                            api_cache_path,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -1098,13 +1107,56 @@ fn wire__crate__api__detect_file_type_impl(
         },
     )
 }
+fn wire__crate__api__download_to_file_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "download_to_file",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_video_id = <String>::sse_decode(&mut deserializer);
+            let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
+            let api_output_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::api::download_to_file(
+                            api_video_id,
+                            api_prefer_high_quality,
+                            api_output_path,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__open_progressive_stream_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
 ) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "open_progressive_stream",
             port: Some(port_),
@@ -1124,15 +1176,19 @@ fn wire__crate__api__open_progressive_stream_impl(
             let api_prefer_high_quality = <bool>::sse_decode(&mut deserializer);
             let api_cache_path = <String>::sse_decode(&mut deserializer);
             deserializer.end();
-            move |context| {
-                transform_result_sse::<_, ()>((move || {
-                    let output_ok = Ok::<_, ()>(crate::api::open_progressive_stream(
-                        api_video_id,
-                        api_prefer_high_quality,
-                        api_cache_path,
-                    ))?;
-                    std::result::Result::Ok(output_ok)
-                })())
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::api::open_progressive_stream(
+                            api_video_id,
+                            api_prefer_high_quality,
+                            api_cache_path,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -1211,6 +1267,14 @@ flutter_rust_bridge::frb_generated_moi_arc_impl_value!(
 );
 
 // Section: dart2rust
+
+impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return flutter_rust_bridge::for_generated::anyhow::anyhow!("{}", inner);
+    }
+}
 
 impl SseDecode for FoucaBridge {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -1588,9 +1652,10 @@ fn pde_ffi_dispatcher_primary_impl(
         19 => wire__crate__api__FoucaBridge_status_impl(port, ptr, rust_vec_len, data_len),
         20 => wire__crate__api__FoucaBridge_stop_impl(port, ptr, rust_vec_len, data_len),
         21 => wire__crate__api__detect_file_type_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__open_progressive_stream_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__read_cover_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__read_tags_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__download_to_file_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__open_progressive_stream_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__read_cover_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__read_tags_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1731,6 +1796,13 @@ impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::meta
 impl flutter_rust_bridge::IntoIntoDart<crate::metadata::TagInfo> for crate::metadata::TagInfo {
     fn into_into_dart(self) -> crate::metadata::TagInfo {
         self
+    }
+}
+
+impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(format!("{:?}", self), serializer);
     }
 }
 

@@ -26,6 +26,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
       .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge;
 
   @protected
+  AnyhowException dco_decode_AnyhowException(dynamic raw);
+
+  @protected
   FoucaBridge
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge(
     dynamic raw,
@@ -139,6 +142,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   BigInt dco_decode_usize(dynamic raw);
 
   @protected
+  AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
+
+  @protected
   FoucaBridge
   sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge(
     SseDeserializer deserializer,
@@ -250,6 +256,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
+  void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer);
 
   @protected
   void

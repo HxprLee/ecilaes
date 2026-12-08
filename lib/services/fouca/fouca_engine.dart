@@ -16,15 +16,14 @@
 
 //! The Dart facade over the fouca Rust engine.
 //!
-//! This is the only surface the rest of the app talks to. It mirrors the
-//! small subset of `just_audio`'s `AudioPlayer` API that `MyAudioHandler`
-//! uses, so switching engines is a one-line change at the call site.
+//! This is the only surface the rest of the app talks to. The handler owns
+//! one engine for its whole life, so there is no engine-switching path
+//! left to keep working.
 
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../playback_backend.dart';
 import 'frb_generated/api.dart' as api;
 import 'frb_generated/api.dart'
     show
@@ -40,6 +39,63 @@ import 'frb_generated/api.dart'
 import 'frb_generated/frb_generated.dart' show FoucaCore;
 import 'frb_generated/lib.dart' show F32Array10;
 import 'frb_generated/metadata.dart' show TagInfo;
+
+/// The DSP settings the engine exposes.
+///
+/// The shape mirrors the engine's `DspParams`, so the values can be pushed
+/// across the FFI boundary without a translation step.
+class DspSettings {
+  /// The linear volume multiplier (1.0 = unity).
+  final double volume;
+
+  /// The track's gain in dB (ReplayGain style).
+  final double gainDb;
+
+  /// Whether the EQ is active.
+  final bool eqEnabled;
+
+  /// The 10 band gains in dB, ISO octave bands from 31 Hz to 16 kHz.
+  final List<double> eqGainsDb;
+
+  /// The preamp gain in dB, applied before the EQ.
+  final double eqPreampDb;
+
+  /// Whether the reverb is active.
+  final bool reverbEnabled;
+
+  /// The reverb mix (0.0 = dry, 1.0 = fully wet).
+  final double reverbMix;
+
+  /// The reverb room size (0.0 - 1.0).
+  final double reverbRoomSize;
+
+  /// The reverb damping (0.0 - 1.0).
+  final double reverbDamping;
+
+  /// The playback speed multiplier.
+  final double speed;
+
+  /// The independent pitch offset in cents.
+  final double pitchCents;
+
+  /// Whether the speed change also shifts the pitch.
+  final bool syncPitch;
+
+  const DspSettings({
+    this.volume = 1.0,
+    this.gainDb = 0.0,
+    this.eqEnabled = false,
+    this.eqGainsDb = const [],
+    this.eqPreampDb = 0.0,
+    this.reverbEnabled = false,
+    this.reverbMix = 0.3,
+    this.reverbRoomSize = 0.5,
+    this.reverbDamping = 0.5,
+    this.speed = 1.0,
+    this.pitchCents = 0.0,
+    this.syncPitch = true,
+  });
+}
 
 /// The lifecycle state of the fouca engine.
 enum FoucaEngineState {
@@ -167,6 +223,8 @@ class FoucaEngine {
       StreamController<FoucaTrackInfo?>.broadcast();
   final StreamController<void> _completedController =
       StreamController<void>.broadcast();
+  final StreamController<String> _errorController =
+      StreamController<String>.broadcast();
 
   bool _disposed = false;
 
@@ -184,6 +242,12 @@ class FoucaEngine {
 
   /// Fires when the current item reaches its end.
   Stream<void> get completedStream => _completedController.stream;
+
+  /// Fires when the engine reports an error.
+  ///
+  /// The reason is the native one, so a refused track says what YouTube
+  /// said instead of "playback failed".
+  Stream<String> get errorStream => _errorController.stream;
 
   /// The current state.
   FoucaEngineState _state = FoucaEngineState.idle;
@@ -211,26 +275,50 @@ class FoucaEngine {
   /// `cachePath` is where the finished file is written, so the disk cache
   /// keeps working. Pass an empty string to skip the cache.
   ///
-  /// Returns null when the native library is missing or the resolution
-  /// failed.
-  static Future<int?> openStream({
+  /// Throws with the native reason when the resolution failed, so the
+  /// caller can tell the user *why* the track will not play.
+  static Future<int> openStream({
     required String videoId,
     required bool preferHighQuality,
     String cachePath = '',
   }) async {
-    if (!await _ensureBridgeInitialized()) return null;
-
-    try {
-      final handle = await api.openProgressiveStream(
-        videoId: videoId,
-        preferHighQuality: preferHighQuality,
-        cachePath: cachePath,
+    if (!await _ensureBridgeInitialized()) {
+      throw StateError(
+        'the fouca native library is missing — run scripts/build_fouca.sh',
       );
-      return handle.toInt();
-    } catch (e) {
-      debugPrint('Fouca: openStream failed for $videoId: $e');
-      return null;
     }
+
+    final handle = await api.openProgressiveStream(
+      videoId: videoId,
+      preferHighQuality: preferHighQuality,
+      cachePath: cachePath,
+    );
+    return handle.toInt();
+  }
+
+  /// Downloads a track straight to a file.
+  ///
+  /// The native side writes to a `.part` file and renames it when the
+  /// download finishes, so the file's presence means it is complete.
+  ///
+  /// Throws with the native reason when the resolution or the download
+  /// failed.
+  static Future<void> downloadToFile({
+    required String videoId,
+    required bool preferHighQuality,
+    required String outputPath,
+  }) async {
+    if (!await _ensureBridgeInitialized()) {
+      throw StateError(
+        'the fouca native library is missing — run scripts/build_fouca.sh',
+      );
+    }
+
+    await api.downloadToFile(
+      videoId: videoId,
+      preferHighQuality: preferHighQuality,
+      outputPath: outputPath,
+    );
   }
 
   /// Loads a file and starts decoding it.
@@ -339,7 +427,7 @@ class FoucaEngine {
     );
   }
 
-  /// Pushes the DSP parameters from the backend's plain settings object.
+  /// Pushes the DSP parameters from the plain settings object.
   Future<void> setDspSettings(DspSettings settings) => setDsp(
     volume: settings.volume,
     gainDb: settings.gainDb,
@@ -441,6 +529,7 @@ class FoucaEngine {
           _completedController.add(null);
         case FoucaEvent_Error(:final field0):
           debugPrint('Fouca: $field0');
+          _errorController.add(field0);
           _stateController.add(FoucaEngineState.error);
         case FoucaEvent_Metadata(:final field0):
           _metadataController.add(FoucaTrackInfo.fromGenerated(field0));
@@ -473,6 +562,7 @@ class FoucaEngine {
     await _durationController.close();
     await _metadataController.close();
     await _completedController.close();
+    await _errorController.close();
 
     try {
       await _bridge.dispose();

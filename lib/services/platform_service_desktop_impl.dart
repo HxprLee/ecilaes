@@ -19,8 +19,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_acrylic/flutter_acrylic.dart';
-import 'package:just_audio_media_kit/just_audio_media_kit.dart';
-import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 import 'package:nativeapi/nativeapi.dart' as native;
 import 'package:window_manager/window_manager.dart';
 import 'package:signals/signals_flutter.dart';
@@ -63,10 +61,6 @@ class PlatformServiceDesktopImpl implements PlatformService {
   Future<void> init() async {
     if (kIsWeb) return;
     if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
-      // Explicitly register JustAudioMediaKit on Desktop
-      JustAudioPlatform.instance = JustAudioMediaKit();
-      JustAudioMediaKit.ensureInitialized();
-
       // Initialize window effect based on transparency setting.
       //
       // Linux is excluded on purpose. flutter_acrylic's Linux backend

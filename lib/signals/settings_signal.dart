@@ -113,14 +113,6 @@ class SettingsSignal {
   final playbackPitch = signal<double>(1.0);
   final syncPitchWithSpeed = signal<bool>(true);
 
-  // Playback engine selection.
-  //
-  // `justAudio` is the default. `fouca` is the Rust engine; when the native
-  // library is unavailable the handler falls back to just_audio at runtime.
-  final playbackEngine = signal<String>('justAudio');
-
-  // Engine capabilities (fouca only; the MPV engine ignores them).
-  //
   // The crossfade is 0 = gapless by default, which is what the engine does
   // when nothing is configured.
   final crossfadeSeconds = signal<double>(0.0);
@@ -144,22 +136,15 @@ class SettingsSignal {
   final ytUsername = signal<String?>(null);
 
   // Streaming provider settings
-  /// Which streaming providers are enabled. YouTube Music starts enabled;
-  /// SoundCloud starts disabled.
+  /// Which streaming providers are enabled. YouTube Music is the only one
+  /// today; the set stays provider-agnostic so a new provider can be
+  /// plugged in without changing the setting's shape.
   final enabledStreamingProviders = signal<Set<SongSource>>({
     SongSource.youtubeMusic,
   });
 
   /// The default provider used when adding from the generic "add song" flow.
   final defaultStreamingProvider = signal<SongSource?>(SongSource.youtubeMusic);
-
-  // SoundCloud OAuth credentials
-  final scEnabled = signal<bool>(false);
-  final scAccessToken = signal<String?>(null);
-  final scRefreshToken = signal<String?>(null);
-  final scTokenExpiry = signal<int?>(null); // Unix timestamp (seconds)
-  final scUsername = signal<String?>(null);
-  final scUserId = signal<String?>(null);
 
   // Discord Rich Presence
   final enableDiscordRpc = signal<bool>(true);
@@ -298,17 +283,9 @@ class SettingsSignal {
         orElse: () => SongSource.youtubeMusic,
       );
     }
-    scEnabled.value = prefs.getBool('scEnabled') ?? false;
-    scAccessToken.value = prefs.getString('scAccessToken');
-    scRefreshToken.value = prefs.getString('scRefreshToken');
-    final expiry = prefs.getInt('scTokenExpiry');
-    if (expiry != null) scTokenExpiry.value = expiry;
-    scUsername.value = prefs.getString('scUsername');
-    scUserId.value = prefs.getString('scUserId');
 
     enableStreamCaching.value = prefs.getBool('enableStreamCaching') ?? true;
     enablePreCaching.value = prefs.getBool('enablePreCaching') ?? true;
-    playbackEngine.value = prefs.getString('playbackEngine') ?? 'justAudio';
 
     crossfadeSeconds.value = prefs.getDouble('crossfadeSeconds') ?? 0.0;
     eqEnabled.value = prefs.getBool('eqEnabled') ?? false;
@@ -672,41 +649,6 @@ class SettingsSignal {
     }
   }
 
-  Future<void> updateScCredentials({
-    bool? enabled,
-    String? accessToken,
-    String? refreshToken,
-    int? tokenExpiry,
-    String? username,
-    String? userId,
-  }) async {
-    final prefs = await _getPrefs();
-    if (enabled != null) {
-      scEnabled.value = enabled;
-      await prefs.setBool('scEnabled', enabled);
-    }
-    if (accessToken != null) {
-      scAccessToken.value = accessToken;
-      await prefs.setString('scAccessToken', accessToken);
-    }
-    if (refreshToken != null) {
-      scRefreshToken.value = refreshToken;
-      await prefs.setString('scRefreshToken', refreshToken);
-    }
-    if (tokenExpiry != null) {
-      scTokenExpiry.value = tokenExpiry;
-      await prefs.setInt('scTokenExpiry', tokenExpiry);
-    }
-    if (username != null) {
-      scUsername.value = username;
-      await prefs.setString('scUsername', username);
-    }
-    if (userId != null) {
-      scUserId.value = userId;
-      await prefs.setString('scUserId', userId);
-    }
-  }
-
   Future<void> updateStreamCaching(bool value) async {
     enableStreamCaching.value = value;
     final prefs = await _getPrefs();
@@ -717,15 +659,6 @@ class SettingsSignal {
     enablePreCaching.value = value;
     final prefs = await _getPrefs();
     await prefs.setBool('enablePreCaching', value);
-  }
-
-  /// Sets the playback engine.
-  ///
-  /// Accepts the `PlaybackEngine` storage value.
-  Future<void> updatePlaybackEngine(String value) async {
-    playbackEngine.value = value;
-    final prefs = await _getPrefs();
-    await prefs.setString('playbackEngine', value);
   }
 
   /// Sets the crossfade length, in seconds. Zero means gapless.
