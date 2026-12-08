@@ -22,6 +22,7 @@ import '../../signals/search_signal.dart';
 import '../../signals/settings_signal.dart';
 import '../../services/navigation/back_handler.dart';
 import '../../services/song_cache.dart';
+import '../../services/streaming/provider_registry.dart';
 import '../../services/youtube_datasource.dart';
 import '../../models/song.dart';
 import 'widgets/search_filter_chips.dart';
@@ -133,7 +134,11 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
                         padding: const EdgeInsets.symmetric(horizontal: 4),
                         tabs: [
                           Tab(text: 'Local'),
-                          Tab(text: settingsSignal.defaultStreamingProvider.value?.name ?? 'YouTube'),
+                          SignalBuilder(builder: (context) => Tab(
+                            text: providerRegistry.displayName(
+                              settingsSignal.defaultStreamingProvider.value ?? SongSource.youtubeMusic,
+                            ),
+                          )),
                         ],
                       ),
                     ),
@@ -172,7 +177,9 @@ class _SearchResultScreenState extends State<SearchResultScreen> with SingleTick
                         final isYtDefault = defaultSrc == SongSource.youtubeMusic;
                         return YouTubeResultsTab(
                           rawResults: isYtDefault ? searchSignal.ytSearchResults.value : [],
-                          songResults: searchSignal.streamingSearchResults[defaultSrc]!.value,
+                          songResults: isYtDefault
+                              ? searchSignal.youtubeSearchResults.value
+                              : searchSignal.streamingSearchResults[defaultSrc]!.value,
                           isSearching: searchSignal.searchQuery.value.isNotEmpty,
                           query: searchSignal.searchQuery.value,
                           artDirPath: _artDirPath,

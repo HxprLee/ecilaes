@@ -20,6 +20,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/song.dart';
 import '../models/song_extensions.dart';
+import '../signals/settings_signal.dart';
 import 'streaming/provider_registry.dart';
 
 /// Manages persistent disk caching of streaming audio.
@@ -118,7 +119,10 @@ class AudioCacheService {
   }
 
   /// Async version.
-  Future<String?> getCachedPathAsync(SongSource source, String providerId) async {
+  Future<String?> getCachedPathAsync(
+    SongSource source,
+    String providerId,
+  ) async {
     await init();
     return getCachedPath(source, providerId);
   }
@@ -133,7 +137,9 @@ class AudioCacheService {
   /// Deduplicates concurrent requests for the same key.
   /// Returns the cached [File] on success, or null on failure.
   Future<File?> cacheStream(SongSource source, String providerId) async {
+    if (!settingsSignal.enablePreCaching.value) return null;
     await init();
+    if (!settingsSignal.enablePreCaching.value) return null;
 
     final key = _makeKey(source, providerId);
 
@@ -158,8 +164,6 @@ class AudioCacheService {
 
   Future<File?> _downloadStream(SongSource source, String providerId) async {
     try {
-      debugPrint('AudioCache: Downloading $providerId via ${source.name}...');
-
       // Ensure source subdirectory exists.
       final sourceDir = Directory(await _sourceDir(source));
       if (!await sourceDir.exists()) {
@@ -169,7 +173,12 @@ class AudioCacheService {
       // Delegate to the registered stream service for this provider.
       final streamService = providerRegistry.streamService(source);
       final outputBase = await _filePath(source, providerId);
-      final file = await streamService.downloadAudioToFile(providerId, outputBase);
+      if (!settingsSignal.enablePreCaching.value) return null;
+      debugPrint('AudioCache: Downloading $providerId via ${source.name}...');
+      final file = await streamService.downloadAudioToFile(
+        providerId,
+        outputBase,
+      );
 
       if (file == null) {
         debugPrint('AudioCache: download failed for $providerId');
@@ -225,6 +234,7 @@ class AudioCacheService {
   /// songs and skips songs that are already cached or in-flight. Uses [unawaited]
   /// internally so it never blocks the caller.
   void prefetchRadioSongs(List<Song> songs, {int limit = 5}) {
+    if (!settingsSignal.enablePreCaching.value) return;
     int fetched = 0;
     for (final song in songs) {
       if (!song.isYt) continue;

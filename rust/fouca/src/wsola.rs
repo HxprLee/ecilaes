@@ -264,16 +264,16 @@ impl Wsola {
             return f32::NEG_INFINITY;
         };
 
-        let mut num = 0.0f32;
-        let mut den_a = 0.0f32;
-        let mut den_b = 0.0f32;
+            let mut num = 0.0f32;
+            let mut den_a = 0.0f32;
+            let mut den_b = 0.0f32;
         for i in 0..OVER {
             let (a, b) = (reference[i], segment[i]);
-            num += a * b;
-            den_a += a * a;
-            den_b += b * b;
-        }
-        let den = (den_a * den_b).sqrt();
+                num += a * b;
+                den_a += a * a;
+                den_b += b * b;
+            }
+            let den = (den_a * den_b).sqrt();
         if den > f32::EPSILON {
             num / den
         } else {
@@ -620,20 +620,20 @@ mod tests {
     fn pitch_shift_up_raises_the_frequency() {
         let sr = 44100.0;
         for ratio in [1.5f32, 2.0] {
-            let mut wsola = Wsola::new(sr, 1);
+        let mut wsola = Wsola::new(sr, 1);
             wsola.set_ratio(ratio);
 
-            let data = sine(440.0, sr, 44100, 1);
-            let out = wsola.process(&data);
+        let data = sine(440.0, sr, 44100, 1);
+        let out = wsola.process(&data);
 
             // The measurement window skips the algorithm's startup
             // latency.
-            let measured = estimate_freq(&out[8192..], sr);
+        let measured = estimate_freq(&out[8192..], sr);
             let expected = 440.0 * ratio;
-            assert!(
+        assert!(
                 (expected * 0.95..=expected * 1.05).contains(&measured),
                 "ratio {ratio}: expected ~{expected} Hz, measured {measured}"
-            );
+        );
         }
     }
 
@@ -641,18 +641,18 @@ mod tests {
     fn pitch_shift_down_lowers_the_frequency() {
         let sr = 44100.0;
         for ratio in [0.5f32, 0.75] {
-            let mut wsola = Wsola::new(sr, 1);
+        let mut wsola = Wsola::new(sr, 1);
             wsola.set_ratio(ratio);
 
-            let data = sine(440.0, sr, 44100, 1);
-            let out = wsola.process(&data);
+        let data = sine(440.0, sr, 44100, 1);
+        let out = wsola.process(&data);
 
-            let measured = estimate_freq(&out[8192..], sr);
+        let measured = estimate_freq(&out[8192..], sr);
             let expected = 440.0 * ratio;
-            assert!(
+        assert!(
                 (expected * 0.95..=expected * 1.05).contains(&measured),
                 "ratio {ratio}: expected ~{expected} Hz, measured {measured}"
-            );
+        );
         }
     }
 

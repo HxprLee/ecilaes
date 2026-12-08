@@ -75,18 +75,16 @@ class DiscordPresenceSnapshot {
 
   @override
   int get hashCode => Object.hash(
-        song?.path,
-        song?.title,
-        song?.artist,
-        song?.album,
-        artworkUrl,
-        isPlaying,
-        startTimeStamp,
-        endTimeStamp,
-        Object.hashAll([
-          for (final b in buttons) Object.hash(b.label, b.url),
-        ]),
-      );
+    song?.path,
+    song?.title,
+    song?.artist,
+    song?.album,
+    artworkUrl,
+    isPlaying,
+    startTimeStamp,
+    endTimeStamp,
+    Object.hashAll([for (final b in buttons) Object.hash(b.label, b.url)]),
+  );
 }
 
 /// Serializes access to the underlying `dart_discord_presence` client,
@@ -95,8 +93,13 @@ class DiscordPresenceSnapshot {
 class DiscordRpcService {
   static final DiscordRpcService _instance = DiscordRpcService._internal();
   factory DiscordRpcService() => _instance;
-  DiscordRpcService._internal();
+  DiscordRpcService._internal() : _createRpc = DiscordRPC.new;
 
+  @visibleForTesting
+  DiscordRpcService.withClient(DiscordRPC Function() createRpc)
+    : _createRpc = createRpc;
+
+  final DiscordRPC Function() _createRpc;
   DiscordRPC? _rpc;
   StreamSubscription<DiscordEvent>? _rpcEventSubscription;
   bool _initialized = false;
@@ -159,15 +162,19 @@ class DiscordRpcService {
       // Tear down any leftover client from a previous failed attempt.
       await _disposeRpc();
 
-      _rpc = DiscordRPC();
+      _rpc = _createRpc();
       _subscribeRpcEvents(_rpc!);
 
-      await _rpc!.initialize(_applicationId);
+      final rpc = _rpc!;
+      await rpc.initialize(_applicationId);
+      if (_disposed || rpc != _rpc) return;
       _initialized = true;
       _reconnectDelay = const Duration(seconds: 2);
       debugPrint('DiscordRpcService: Connected.');
       // Replay the most recent intent so reconnects restore the user's state.
-      await _flushPending();
+      // Initialization may itself be awaited by the current queued write.
+      // Enqueue replay without waiting on that same queue.
+      unawaited(_flushPending());
     } on DiscordNotRunningException {
       _initialized = false;
       debugPrint('DiscordRpcService: Discord is not running.');
@@ -261,7 +268,14 @@ class DiscordRpcService {
         debugPrint('DiscordRpcService: disconnected (${event.message}).');
         _handleDisconnect();
       case DiscordErrorEvent():
-        debugPrint('DiscordRpcService: error event (${event.message}).');
+        debugPrint(
+          'DiscordRpcService: error event (${event.errorCode}: ${event.message}).',
+        );
+        // The package exposes errors without the command/nonce. This may be
+        // an automatic subscription failure, so do not reconnect or retry it.
+        // Allow the next requested presence to be sent again instead.
+        _committed = null;
+        _writeGeneration++;
       case DiscordJoinGameEvent():
       case DiscordSpectateGameEvent():
       case DiscordJoinRequestEvent():
@@ -271,7 +285,8 @@ class DiscordRpcService {
 
   void _handleDisconnect() {
     _initialized = false;
-    _rpc = null;
+    _committed = null;
+    // Keep the client so the next init can shut its transport down.
     _rpcEventSubscription?.cancel();
     _rpcEventSubscription = null;
     // Invalidate any in-flight write so it doesn't resurrect state.
@@ -301,6 +316,8 @@ class DiscordRpcService {
     final rpc = _rpc;
     _rpc = null;
     _initialized = false;
+    _committed = null;
+    _writeGeneration++;
     await _rpcEventSubscription?.cancel();
     _rpcEventSubscription = null;
     if (rpc == null) return;
@@ -321,18 +338,8 @@ class DiscordRpcService {
     if (_disposed) return;
 
     final generation = _writeGeneration;
-    final pending = _pending;
+    final pending = _isEnabled ? _pending : DiscordPresenceSnapshot.cleared;
     if (pending == _committed) return;
-
-    // Master toggle: clear and forget rather than publishing.
-    if (!_isEnabled) {
-      if (pending.isCleared) {
-        _committed = pending;
-        return;
-      }
-      _committed = pending;
-      return;
-    }
 
     if (!_initialized || _rpc == null) {
       // Don't spin up a connection just to write a "clear" intent — leave
@@ -419,8 +426,8 @@ class DiscordRpcService {
       largeAsset: artworkUrl != null && artworkUrl.startsWith('http')
           ? DiscordAsset.fromUrl(artworkUrl)
           : (artworkUrl != null
-              ? DiscordAsset(key: artworkUrl)
-              : DiscordAsset(key: 'app_icon')),
+                ? DiscordAsset(key: artworkUrl)
+                : DiscordAsset(key: 'app_icon')),
       buttons: snapshot.buttons.isEmpty ? null : snapshot.buttons,
     );
   }
@@ -437,20 +444,21 @@ class DiscordRpcService {
           final ds = providerRegistry.datasource(song.streamingSource!);
           final url = ds.getSongShareUrl(song);
           if (url.isNotEmpty) {
-            enabledButtons.add(DiscordButton(
-              label: 'Listen on ${ds.displayName}',
-              url: url,
-            ));
+            enabledButtons.add(
+              DiscordButton(label: 'Listen on ${ds.displayName}', url: url),
+            );
           }
         } catch (_) {}
       }
     }
 
     if (projectEnabled) {
-      enabledButtons.add(DiscordButton(
-        label: 'Open Project',
-        url: 'https://github.com/HxprLee/ecilaes',
-      ));
+      enabledButtons.add(
+        DiscordButton(
+          label: 'Open Project',
+          url: 'https://github.com/HxprLee/ecilaes',
+        ),
+      );
     }
 
     return enabledButtons;

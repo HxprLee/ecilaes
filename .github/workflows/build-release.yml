@@ -45,6 +45,8 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
+      - uses: android-actions/setup-android@v3
+
       - name: Install Android NDK
         run: |
           # Must match flutter.ndkVersion (see android/app/build.gradle.kts).
@@ -171,7 +173,10 @@ jobs:
             $ver = "${{ inputs.version }}"
           } else {
             $content = Get-Content pubspec.yaml -Raw
-            $ver = [regex]::Match($content, '^version:\s*(\S+)').Groups[1].Value
+            $ver = [regex]::Match($content, '(?m)^version:\s*(\S+)').Groups[1].Value
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "Could not derive a release version. Set the version input or pubspec.yaml version."
           }
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 

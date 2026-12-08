@@ -360,6 +360,24 @@ InnerTube client.
 
 - `songs/youtubeMusic/` — YouTube Music cached streams
 
+`audioCacheService` gates radio batches and next-song background downloads on
+`settingsSignal.enablePreCaching`, including after async setup and immediately
+before calling the provider. `enableStreamCaching` independently controls
+persistence during playback in `MyAudioHandler`. Existing files remain usable
+with either toggle off. Native downloads already started may finish; clearing
+the Dart download map does not cancel them. The service uses path-provider
+platform calls during initialization, so initialize it on the main isolate.
+
+Desktop Discord presence uses `DiscordRpcService` from
+`lib/services/discord_rpc_service_io.dart`, via `PlatformServiceDesktopImpl`.
+It depends on main-isolate settings and Discord IPC and does not persist state.
+Writes serialize the latest intent; initialization schedules replay without
+awaiting its own queue. Reconnect resets deduplication, and disabling RPC clears
+the connected activity. Async errors log their code and invalidate deduplication
+without automatic retry: `dart_discord_presence` 1.2.1 exposes neither command
+correlation nor activity acknowledgment, and subscription errors share the same
+stream. Socket-send completion therefore does not prove server acceptance.
+
 The progressive path writes to the same location. The Rust downloader
 writes a `<providerId>.part` file first and renames it once the track is
 complete, so a half-written file is never mistaken for a cached one.
@@ -817,6 +835,14 @@ because that is the directory `LoadLibrary` searches. Copying it into
 | android | `dtolnay/rust-toolchain@stable` (3 android targets) + `cargo-ndk` | `bash scripts/build_fouca.sh --android --release` |
 | linux | `dtolnay/rust-toolchain@stable` | `scripts/build_all.sh --skip-android` builds the host library |
 | windows | `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc`) | `cargo build --release --target x86_64-pc-windows-msvc` → copy `fouca.dll` into `build/windows/x64/runner/Release/` |
+
+The Android job runs `android-actions/setup-android@v3` before installing
+NDK `28.2.13676358`, ensuring `sdkmanager` is on `PATH` and the SDK environment
+is configured for `cargo-ndk`.
+
+The Windows job derives its installer version from the tag, manual input, or
+`pubspec.yaml`. The file fallback uses a multiline regex because `version:`
+is not the first line; an empty result fails before Inno Setup runs.
 
 The linux job needs `libasound2-dev` for `cpal`'s ALSA backend.
 
