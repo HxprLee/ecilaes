@@ -295,6 +295,7 @@ class MyAudioHandler extends BaseAudioHandler {
         engine.play();
       }
     } else if (_repeatMode == AudioServiceRepeatMode.none && _isAtEnd) {
+      audioSignal.notifyPlaybackCompleted();
       stop();
     } else {
       skipToNext();

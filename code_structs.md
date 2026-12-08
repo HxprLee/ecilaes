@@ -55,7 +55,6 @@ lib/
 │   ├── mpris_helper_native.dart
 │   ├── mpris_helper_stub.dart
 │   ├── discord_rpc_service.dart
-│   ├── discord_rpc_service_io.dart
 │   ├── fouca/                        ← Rust engine (fouca) Dart surface
 │   │   ├── fouca_engine.dart            ← FRB facade (FoucaEngine) + DspSettings
 │   │   ├── fouca_metadata_service.dart   ← lofty-based tag reader
@@ -369,22 +368,31 @@ the Dart download map does not cancel them. The service uses path-provider
 platform calls during initialization, so initialize it on the main isolate.
 
 Desktop Discord presence uses `DiscordRpcService` from
-`lib/services/discord_rpc_service_io.dart`, via `PlatformServiceDesktopImpl`.
+`lib/services/discord_rpc_service.dart`, via `PlatformServiceDesktopImpl`.
 It depends on main-isolate settings and Discord IPC and does not persist state.
 Writes serialize the latest intent; initialization schedules replay without
-awaiting its own queue. Reconnect resets deduplication, and disabling RPC clears
-the connected activity. Async errors log their code and invalidate deduplication
-without automatic retry: `dart_discord_presence` 1.2.1 exposes neither command
-correlation nor activity acknowledgment, and subscription errors share the same
-stream. Successful socket writes log `sent activity` or `sent clear`;
-socket-send completion does not prove server acceptance. External HTTP artwork
-URLs currently fall back to `app_icon`: live Equibop checks acknowledged text,
-timestamps, buttons, and asset keys but stalled on external URLs. Remote cover
-art stays disabled until image resolution can fail without blocking activity.
-`AudioSignal` refreshes
-presence on playback transitions, song/duration changes, explicit seeks, and
-RPC settings changes; position-only playback-state ticks do not trigger artwork
-lookups or RPC writes.
+awaiting its own queue. The connect handshake and each IPC write are bounded by
+timeouts, so a hung Discord drops the client and reconnects instead of wedging
+the write queue. Reconnects use exponential backoff, and queued writes cannot
+bypass it. Reconnect resets deduplication and the failure window, so one
+transient error cannot tear down a fresh connection. Disabling RPC clears the
+activity; a lost connection tears the client down, which also removes the
+activity on Discord's side.
+
+Async errors log their code and invalidate deduplication without automatic
+retry: `dart_discord_presence` 1.2.1 exposes neither command correlation nor
+activity acknowledgment, and subscription errors share the same stream.
+Successful socket writes log `sent activity` or `sent clear`; socket-send
+completion does not prove server acceptance. The payload always uses the
+`app_icon` asset key: live Equibop checks acknowledged text, timestamps,
+buttons, and asset keys but stalled on external artwork URLs, so remote cover
+art stays disabled. Activity updates are rate-limited to Discord's five per
+twenty seconds and coalesce into a trailing write; clears bypass the limiter.
+`AudioSignal` refreshes presence on playback transitions, song/duration
+changes, RPC settings changes, and seeks (debounced 400 ms). Position-only
+playback-state ticks do not trigger RPC writes, and timestamps are quantized to
+whole seconds so unchanged playback dedupes cleanly. When the queue runs out,
+presence is cleared rather than left showing the last track as paused.
 
 The progressive path writes to the same location. The Rust downloader
 writes a `<providerId>.part` file first and renames it once the track is
@@ -862,6 +870,12 @@ The Windows job derives its installer version from the tag, manual input, or
 is not the first line; an empty result fails before Inno Setup runs.
 
 The linux job needs `libasound2-dev` for `cpal`'s ALSA backend.
+
+### 9.4 CI (`.github/workflows/ci.yml`)
+
+Push to `master` and pull requests run `flutter pub get`, `flutter analyze`,
+and `flutter test` on the stable channel. The suite skips the fouca bridge
+tests when the native library is absent, so the job does not build Rust.
 
 ---
 
