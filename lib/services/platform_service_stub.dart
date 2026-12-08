@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'package:dart_discord_presence/dart_discord_presence.dart';
+import '../models/song.dart';
 import 'platform_service.dart';
 
 PlatformService getPlatformService() => PlatformServiceStub();
@@ -27,8 +28,7 @@ class PlatformServiceStub implements PlatformService {
 
   @override
   Future<void> updatePresence(
-    dynamic song, {
-    String? artworkUrl,
+    Song song, {
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,

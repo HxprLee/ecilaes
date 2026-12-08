@@ -17,6 +17,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:dart_discord_presence/dart_discord_presence.dart';
+import '../models/song.dart';
 import 'platform_service.dart';
 import 'platform_service_desktop_impl.dart' deferred as impl;
 
@@ -38,8 +39,7 @@ class PlatformServiceProxy implements PlatformService {
 
   @override
   Future<void> updatePresence(
-    dynamic song, {
-    String? artworkUrl,
+    Song song, {
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,
@@ -48,7 +48,6 @@ class PlatformServiceProxy implements PlatformService {
     if (_delegate != null) {
       await _delegate!.updatePresence(
         song,
-        artworkUrl: artworkUrl,
         isPlaying: isPlaying,
         startTimeStamp: startTimeStamp,
         endTimeStamp: endTimeStamp,

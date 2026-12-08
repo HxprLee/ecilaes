@@ -37,7 +37,6 @@ import '../models/library_models.dart';
 import '../services/audio_handler.dart';
 import '../services/song_cache.dart';
 import '../services/platform_service.dart';
-import '../services/album_art_service.dart';
 import '../services/fouca/fouca_metadata_service.dart';
 import '../services/playlist_service.dart';
 import '../services/palette_cache_service.dart';
@@ -397,7 +396,7 @@ class AudioSignal {
     _audioHandler = handler;
 
     if (isDesktop) {
-      unawaited(_updateDiscordPresence(force: true));
+      unawaited(_updateDiscordPresence());
     }
     // Initialize album art directory
     unawaited(
@@ -415,13 +414,14 @@ class AudioSignal {
 
     // Refresh Discord presence when buttons/toggle change
     settingsSignal.onDiscordRpcChanged = () {
-      if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+      if (isDesktop) unawaited(_updateDiscordPresence());
     };
 
     // Listen to streams
     _subscriptions.add(
       _audioHandler.playbackState.listen((state) {
         final playingChanged = isPlaying.value != state.playing;
+        if (state.playing) _discordMuted = false;
         isPlaying.value = state.playing;
         repeatMode.value = state.repeatMode;
         isBuffering.value =
@@ -429,7 +429,7 @@ class AudioSignal {
         // Position ticks also emit playbackState. Only transport changes
         // refresh presence here; mediaItem handles song/duration changes.
         if (isDesktop && playingChanged) {
-          unawaited(_updateDiscordPresence(force: true));
+          unawaited(_updateDiscordPresence());
         }
       }),
     );
@@ -474,7 +474,7 @@ class AudioSignal {
                     DateTime.now().millisecondsSinceEpoch ~/ 1000;
                 _updateDynamicTheme(song);
                 _loadLyricsForSong(song);
-                if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+                if (isDesktop) unawaited(_updateDiscordPresence());
 
                 // Lazy metadata fix for untagged local songs
                 if (!song.isYt &&
@@ -495,7 +495,7 @@ class AudioSignal {
                 // probed, so the song-change write often happens before the
                 // duration is known — the next MediaItem emission restores it.
                 if (isDesktop && item.duration != null) {
-                  unawaited(_updateDiscordPresence(force: true));
+                  unawaited(_updateDiscordPresence());
                 }
               }
             }
@@ -763,50 +763,39 @@ class AudioSignal {
   }
 
   // Discord RPC
-  // Snapshot used for dedup, mirroring the keys the service coalesces on.
-  String? _lastDiscordSongPath;
-  bool? _lastDiscordIsPlaying;
-  String? _lastDiscordArtworkUrl;
-  final _LruCache<String, String> _discordArtworkCache = _LruCache(maxSize: 200);
-  int _discordGeneration = 0;
+  Timer? _discordSeekDebounce;
+  bool _discordMuted = false;
 
   /// Bumped on every song change so in-flight palette / theme work from a
   /// prior song can detect it has been superseded and bail before applying
   /// stale colors to the UI.
   int _themeGeneration = 0;
 
-  Future<void> _updateDiscordPresence({bool force = false}) async {
+  Future<void> _updateDiscordPresence() async {
     if (!isDesktop) return;
 
-    if (!settingsSignal.enableDiscordRpc.value) {
+    if (!settingsSignal.enableDiscordRpc.value || _discordMuted) {
       _clearDiscordPresence();
       return;
     }
 
-    final generation = ++_discordGeneration;
     final song = currentSong.value;
-    final playing = isPlaying.value;
-
-    // Coalesce with the most recent effective state so dedup is correct
-    // even if a previous update hasn't finished writing to Discord yet.
     if (song == null) {
-      if (!force &&
-          _lastDiscordSongPath == null &&
-          _lastDiscordIsPlaying == null) {
-        return;
-      }
       _clearDiscordPresence();
       return;
     }
 
+    final playing = isPlaying.value;
     int? start;
     int? end;
     if (playing) {
       // Read the live player position rather than the playbackState snapshot,
       // which lags by a frame and would otherwise anchor the Discord elapsed
-      // timer to a stale position after seek/pause transitions.
+      // timer to a stale position after seek/pause transitions. Quantize to
+      // whole seconds so consecutive updates produce the same snapshot and
+      // the service can coalesce them.
       final posMs = audioHandler.position.inMilliseconds;
-      start = DateTime.now().millisecondsSinceEpoch - posMs;
+      start = (DateTime.now().millisecondsSinceEpoch - posMs) ~/ 1000 * 1000;
 
       // Prefer the player's live duration, then the MediaItem, then the Song.
       // The player duration is set as soon as the source is probed, which is
@@ -818,61 +807,40 @@ class AudioSignal {
           playerDuration?.inMilliseconds ??
           currentMediaItem?.duration?.inMilliseconds ??
           song.duration?.inMilliseconds;
-      end = durationMs != null ? start + durationMs : null;
+      end = durationMs != null && durationMs > 0
+          ? start + (durationMs ~/ 1000) * 1000
+          : null;
     }
 
-    final artworkUrl = await _resolveArtworkUrl(song);
-
-    // A newer update superseded this one while we were awaiting.
-    if (generation != _discordGeneration) return;
-
-    if (!force &&
-        _lastDiscordSongPath == song.path &&
-        _lastDiscordIsPlaying == playing &&
-        _lastDiscordArtworkUrl == artworkUrl) {
-      return;
-    }
-
-    _lastDiscordSongPath = song.path;
-    _lastDiscordIsPlaying = playing;
-    _lastDiscordArtworkUrl = artworkUrl;
-
-    await PlatformService().updatePresence(
-      song,
-      artworkUrl: artworkUrl,
-      isPlaying: playing,
-      startTimeStamp: start,
-      endTimeStamp: end,
-    );
-  }
-
-  Future<String?> _resolveArtworkUrl(Song song) async {
-    final cacheKey =
-        '${song.path}|${song.title}|${song.artist}|${song.album ?? ''}';
-    final cached = _discordArtworkCache.get(cacheKey);
-    if (cached != null) return cached.isEmpty ? null : cached;
-
-    final String? url;
-    if (song.isYt) {
-      final videoId = song.path.substring(3);
-      url = YoutubeDatasource().getArtworkUrl(videoId);
-    } else {
-      url = await AlbumArtService().getAlbumArtUrl(
-        song.artist,
-        song.album ?? '',
-        song.title,
+    try {
+      await PlatformService().updatePresence(
+        song,
+        isPlaying: playing,
+        startTimeStamp: start,
+        endTimeStamp: end,
       );
+    } catch (e) {
+      debugPrint('AudioSignal: Discord presence update failed: $e');
     }
-
-    _discordArtworkCache.put(cacheKey, url ?? '');
-    return url;
   }
 
   void _clearDiscordPresence() {
-    _lastDiscordSongPath = null;
-    _lastDiscordIsPlaying = null;
-    _lastDiscordArtworkUrl = null;
     unawaited(PlatformService().clearPresence());
+  }
+
+  /// Called when the queue runs out: stop advertising the last track as
+  /// paused. The next play or skip clears the mute.
+  void notifyPlaybackCompleted() {
+    _discordMuted = true;
+    _clearDiscordPresence();
+  }
+
+  void _scheduleDiscordSeekUpdate() {
+    _discordSeekDebounce?.cancel();
+    _discordSeekDebounce = Timer(const Duration(milliseconds: 400), () {
+      _discordSeekDebounce = null;
+      if (isDesktop) unawaited(_updateDiscordPresence());
+    });
   }
 
   Future<void> _loadCacheAndScanOnly() async {
@@ -1043,28 +1011,31 @@ class AudioSignal {
 
   // Playback Control
   Future<void> play() async {
+    _discordMuted = false;
     await _audioHandler.play();
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   Future<void> pause() async {
     await _audioHandler.pause();
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   Future<void> seek(Duration pos) async {
     await _audioHandler.seek(pos);
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) _scheduleDiscordSeekUpdate();
   }
 
   Future<void> skipNext() async {
+    _discordMuted = false;
     await _audioHandler.skipToNext();
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   Future<void> skipPrevious() async {
+    _discordMuted = false;
     await _audioHandler.skipToPrevious();
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   Future<void> stop() async {
@@ -1072,7 +1043,7 @@ class AudioSignal {
     isPlaying.value = false;
     position.value = Duration.zero;
     await _audioHandler.stop();
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   Future<void> disposePlayer() async {
@@ -1083,6 +1054,7 @@ class AudioSignal {
 
   Future<void> playSong(Song song, {List<Song>? fromList}) async {
     if (_audioHandler is! MyAudioHandler) return;
+    _discordMuted = false;
     final handler = _audioHandler;
 
     if (fromList != null) {
@@ -1142,7 +1114,7 @@ class AudioSignal {
       await handler.playSong(song);
     }
     _updateDynamicTheme(song);
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   /// Play [songs] as a freshly shuffled queue. The first song is the one
@@ -1150,6 +1122,7 @@ class AudioSignal {
   /// shuffle (the song at [start] is placed at shuffle-position 0).
   Future<void> playShuffledFromList(List<Song> songs, {Song? start}) async {
     if (_audioHandler is! MyAudioHandler || songs.isEmpty) return;
+    _discordMuted = false;
     final handler = _audioHandler;
 
     cacheRadioSongs(songs);
@@ -1171,7 +1144,7 @@ class AudioSignal {
     await handler.setPlaylist(songs);
     await handler.playSong(resolveSong(playPath));
     _updateDynamicTheme(resolveSong(playPath));
-    if (isDesktop) unawaited(_updateDiscordPresence(force: true));
+    if (isDesktop) unawaited(_updateDiscordPresence());
   }
 
   // ─── Playback control ────────────────────────────────────────────────────
@@ -2026,6 +1999,9 @@ class AudioSignal {
 
     _sleepInternalTimer?.cancel();
     _sleepInternalTimer = null;
+
+    _discordSeekDebounce?.cancel();
+    _discordSeekDebounce = null;
 
     for (final sub in _subscriptions) {
       sub.cancel();

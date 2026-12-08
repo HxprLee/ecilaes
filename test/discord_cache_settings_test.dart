@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:dart_discord_presence/dart_discord_presence.dart';
 import 'package:ecilaes/models/song.dart';
 import 'package:ecilaes/services/audio_cache_service.dart';
-import 'package:ecilaes/services/discord_rpc_service_io.dart';
+import 'package:ecilaes/services/discord_rpc_service.dart';
 import 'package:ecilaes/signals/settings_signal.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -11,7 +11,17 @@ class FakeDiscord extends DiscordRPC {
   final controller = StreamController<DiscordEvent>.broadcast(sync: true);
   final activities = <DiscordPresence>[];
   int clears = 0;
+  int shutdownCalls = 0;
   bool connected = false;
+
+  /// When set, [initialize] waits on this before completing.
+  Completer<void>? initializeGate;
+
+  /// When set, [setPresence] waits on this before recording the activity.
+  Completer<void>? setPresenceGate;
+
+  /// Thrown by [initialize] when set.
+  Object? initializeError;
 
   @override
   Stream<DiscordEvent> get events => controller.stream;
@@ -20,12 +30,21 @@ class FakeDiscord extends DiscordRPC {
   bool get isInitialized => connected;
 
   @override
+  bool get isConnected => connected;
+
+  @override
   Future<void> initialize(String applicationId) async {
+    final error = initializeError;
+    if (error != null) throw error;
+    final gate = initializeGate;
+    if (gate != null) await gate.future;
     connected = true;
   }
 
   @override
   Future<void> setPresence(DiscordPresence presence) async {
+    final gate = setPresenceGate;
+    if (gate != null) await gate.future;
     activities.add(presence);
   }
 
@@ -36,6 +55,7 @@ class FakeDiscord extends DiscordRPC {
 
   @override
   Future<void> shutdown() async {
+    shutdownCalls++;
     connected = false;
     await controller.close();
   }
@@ -89,37 +109,33 @@ void main() {
     },
   );
 
-  test(
-    'activity payload follows song, artwork, playback and timestamps',
-    () async {
-      final rpc = FakeDiscord();
-      final service = DiscordRpcService.withClient(() => rpc);
-      addTearDown(service.dispose);
-      await service.init();
-      await service.updatePresence(
-        song,
-        artworkUrl: 'https://example.com/cover.jpg',
-        startTimeStamp: 1700000000000,
-        endTimeStamp: 1700000180000,
-        buttons: [],
-      );
-      final activity = rpc.activities.last;
-      expect(activity.type, DiscordActivityType.listening);
-      expect(activity.state, 'Test artist');
-      expect(activity.timestamps?.start, 1700000000);
-      expect(activity.timestamps?.end, 1700000180);
-      // External URLs can stall the client's SET_ACTIVITY handler.
-      expect(activity.largeAsset?.effectiveKey, 'app_icon');
-      expect(activity.largeAsset?.url, isNull);
-      await service.updatePresence(song, isPlaying: false, buttons: []);
-      expect(rpc.activities.last.timestamps, isNull);
-      await service.updatePresence(
-        Song(path: 'yt:next', title: 'Next song'),
-        buttons: [],
-      );
-      expect(rpc.activities.last.details, 'Next song');
-    },
-  );
+  test('activity payload follows song, playback and timestamps', () async {
+    final rpc = FakeDiscord();
+    final service = DiscordRpcService.withClient(() => rpc);
+    addTearDown(service.dispose);
+    await service.init();
+    await service.updatePresence(
+      song,
+      startTimeStamp: 1700000000000,
+      endTimeStamp: 1700000180000,
+      buttons: [],
+    );
+    final activity = rpc.activities.last;
+    expect(activity.type, DiscordActivityType.listening);
+    expect(activity.state, 'Test artist');
+    expect(activity.timestamps?.start, 1700000000);
+    expect(activity.timestamps?.end, 1700000180);
+    // External URLs can stall the client's SET_ACTIVITY handler.
+    expect(activity.largeAsset?.effectiveKey, 'app_icon');
+    expect(activity.largeAsset?.url, isNull);
+    await service.updatePresence(song, isPlaying: false, buttons: []);
+    expect(rpc.activities.last.timestamps, isNull);
+    await service.updatePresence(
+      Song(path: 'yt:next', title: 'Next song'),
+      buttons: [],
+    );
+    expect(rpc.activities.last.details, 'Next song');
+  });
 
   test('reconnect replays an unchanged song on the new client', () async {
     final clients = <FakeDiscord>[];
@@ -170,4 +186,110 @@ void main() {
     expect(rpc.activities, hasLength(2));
     expect(rpc.connected, isTrue);
   });
+
+  test('connect timeout tears the client down', () async {
+    final rpc = FakeDiscord()..initializeGate = Completer<void>();
+    final service = DiscordRpcService.withClient(
+      () => rpc,
+      connectTimeout: const Duration(milliseconds: 50),
+      reconnectBaseDelay: const Duration(minutes: 1),
+    );
+    addTearDown(service.dispose);
+
+    await service.init();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(rpc.shutdownCalls, 1);
+    expect(rpc.connected, isFalse);
+  });
+
+  test('write timeout disconnects instead of wedging the queue', () async {
+    final rpc = FakeDiscord()..setPresenceGate = Completer<void>();
+    final service = DiscordRpcService.withClient(
+      () => rpc,
+      writeTimeout: const Duration(milliseconds: 50),
+      reconnectBaseDelay: const Duration(minutes: 1),
+    );
+    addTearDown(service.dispose);
+
+    await service.init();
+    await service
+        .updatePresence(song, buttons: [])
+        .timeout(const Duration(seconds: 2));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(rpc.shutdownCalls, 1);
+    expect(rpc.connected, isFalse);
+  });
+
+  test('a lost connection is torn down so clear cannot be skipped', () async {
+    final rpc = FakeDiscord();
+    final service = DiscordRpcService.withClient(
+      () => rpc,
+      reconnectBaseDelay: const Duration(minutes: 1),
+    );
+    addTearDown(service.dispose);
+
+    await service.init();
+    rpc.controller.add(
+      const DiscordDisconnectedEvent(errorCode: 0, message: 'gone'),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(rpc.shutdownCalls, 1);
+    expect(rpc.connected, isFalse);
+
+    await service.clearPresence();
+    expect(rpc.clears, 0);
+  });
+
+  test('queued writes do not bypass reconnect backoff', () async {
+    final rpcs = <FakeDiscord>[];
+    final service = DiscordRpcService.withClient(() {
+      final rpc = FakeDiscord()
+        ..initializeError = const DiscordNotRunningException();
+      rpcs.add(rpc);
+      return rpc;
+    }, reconnectBaseDelay: const Duration(minutes: 1));
+    addTearDown(service.dispose);
+
+    await service.init();
+    expect(rpcs, hasLength(1));
+
+    await service.updatePresence(song, buttons: []);
+    expect(rpcs, hasLength(1));
+  });
+
+  test(
+    'rate-limited activity updates coalesce into a trailing write',
+    () async {
+      final rpc = FakeDiscord();
+      final service = DiscordRpcService.withClient(
+        () => rpc,
+        reconnectBaseDelay: const Duration(minutes: 1),
+        rateLimitMaxWrites: 2,
+        rateLimitWindow: const Duration(milliseconds: 150),
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      await service.updatePresence(
+        Song(path: 'yt:a', title: 'A', artist: 'X'),
+        buttons: [],
+      );
+      await service.updatePresence(
+        Song(path: 'yt:b', title: 'B', artist: 'X'),
+        buttons: [],
+      );
+      await service.updatePresence(
+        Song(path: 'yt:c', title: 'C', artist: 'X'),
+        buttons: [],
+      );
+      expect(rpc.activities, hasLength(2));
+
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(rpc.activities, hasLength(3));
+      expect(rpc.activities.last.details, 'C');
+    },
+  );
 }

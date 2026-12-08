@@ -25,8 +25,9 @@ import 'package:signals/signals_flutter.dart';
 import 'package:dart_discord_presence/dart_discord_presence.dart';
 import '../signals/audio_signal.dart';
 import '../signals/settings_signal.dart';
+import '../models/song.dart';
 import 'platform_service.dart';
-import 'discord_rpc_service_io.dart';
+import 'discord_rpc_service.dart';
 
 class _AppWindowListener extends WindowListener {
   @override
@@ -274,8 +275,7 @@ class PlatformServiceDesktopImpl implements PlatformService {
 
   @override
   Future<void> updatePresence(
-    dynamic song, {
-    String? artworkUrl,
+    Song song, {
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,
@@ -283,7 +283,6 @@ class PlatformServiceDesktopImpl implements PlatformService {
   }) async {
     await DiscordRpcService().updatePresence(
       song,
-      artworkUrl: artworkUrl,
       isPlaying: isPlaying,
       startTimeStamp: startTimeStamp,
       endTimeStamp: endTimeStamp,
