@@ -81,6 +81,9 @@ class DspSettings {
   /// Whether the speed change also shifts the pitch.
   final bool syncPitch;
 
+  /// Whether the high-frequency restoration (DSEE HX) stage runs.
+  final bool dseeEnabled;
+
   const DspSettings({
     this.volume = 1.0,
     this.gainDb = 0.0,
@@ -94,6 +97,7 @@ class DspSettings {
     this.speed = 1.0,
     this.pitchCents = 0.0,
     this.syncPitch = true,
+    this.dseeEnabled = false,
   });
 }
 
@@ -397,6 +401,7 @@ class FoucaEngine {
     double speed = 1.0,
     double pitchCents = 0.0,
     bool syncPitch = true,
+    bool dseeEnabled = false,
   }) async {
     if (_disposed) return;
 
@@ -419,6 +424,7 @@ class FoucaEngine {
         speed: speed,
         pitchCents: pitchCents,
         syncPitch: syncPitch,
+        dseeEnabled: dseeEnabled,
       ),
     );
   }
@@ -437,6 +443,7 @@ class FoucaEngine {
     speed: settings.speed,
     pitchCents: settings.pitchCents,
     syncPitch: settings.syncPitch,
+    dseeEnabled: settings.dseeEnabled,
   );
 
   /// Sets the crossfade length for the transition into the next track.

@@ -709,6 +709,7 @@ class MyAudioHandler extends BaseAudioHandler {
       speed: settingsSignal.playbackSpeed.value,
       pitchCents: (settingsSignal.playbackPitch.value - 1.0) * 1200.0,
       syncPitch: settingsSignal.syncPitchWithSpeed.value,
+      dseeEnabled: settingsSignal.dseeHxEnabled.value,
     );
   }
 

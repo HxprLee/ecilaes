@@ -581,8 +581,10 @@ fn worker_loop(
             }
             Ok(Command::SetCrossfade(seconds)) => {
                 mixer.crossfade_secs = seconds.clamp(0.0, 12.0);
+                crate::flog!(1, "crossfade: {:.2} s", mixer.crossfade_secs);
             }
             Ok(Command::Play) => {
+                crate::flog!(1, "transport: play");
                 wants_play = true;
                 // The state is set here as well, so a `Play` that arrives
                 // while the output is still opening is not lost. The
@@ -596,6 +598,7 @@ fn worker_loop(
                 }
             }
             Ok(Command::Pause) => {
+                crate::flog!(1, "transport: pause");
                 wants_play = false;
                 if mixer.current.is_some() {
                     worker.set_state(EngineState::Paused);
@@ -603,6 +606,7 @@ fn worker_loop(
                 }
             }
             Ok(Command::Stop) => {
+                crate::flog!(1, "transport: stop");
                 wants_play = false;
                 output.as_mut().map(|o| o.pause());
                 mixer = Mixer::new();
@@ -610,6 +614,7 @@ fn worker_loop(
                 worker.set_state(EngineState::Idle);
             }
             Ok(Command::Seek(ms)) => {
+                crate::flog!(1, "seek: {ms} ms");
                 if let Some(track) = mixer.current.as_mut() {
                     track.session.seek(ms);
                     worker.position_ms.store(ms, Ordering::Relaxed);
@@ -626,6 +631,15 @@ fn worker_loop(
             }
             Ok(Command::SetDsp(params)) => {
                 dsp_params = merge_dsp(dsp_params, params);
+                crate::flog!(
+                    1,
+                    "dsp: eq={} reverb={} dsee={} speed={:.2} pitch={:.0}c",
+                    dsp_params.eq_enabled,
+                    dsp_params.reverb_enabled,
+                    dsp_params.dsee_enabled,
+                    dsp_params.speed,
+                    dsp_params.pitch_cents
+                );
                 if let Some(track) = mixer.current.as_mut() {
                     track.session.set_dsp_params(dsp_params);
                 }
@@ -681,6 +695,12 @@ fn worker_loop(
         if output_needs_rebuild(output.as_ref(), &mut device_checked) {
             let position = worker.position_ms.load(Ordering::Relaxed);
             let was_playing = wants_play;
+            crate::flog!(
+                1,
+                "output: rebuilding at {} ms (playing={})",
+                position,
+                was_playing
+            );
 
             output = None;
             match OutputStream::open() {
@@ -814,6 +834,7 @@ fn load_source(
     source: SourceKind,
 ) {
     worker.set_state(EngineState::Loading);
+    crate::flog!(1, "load: opening {source:?}");
 
     if output.is_none() {
         match OutputStream::open() {
@@ -836,6 +857,13 @@ fn load_source(
             let dur = new_session.duration_ms;
             worker.duration_ms.store(dur, Ordering::Relaxed);
             worker.emit(AudioEvent::Duration(dur));
+            crate::flog!(
+                1,
+                "load: ready rate={} Hz channels={} duration={} ms",
+                new_session.sample_rate,
+                new_session.channels,
+                dur
+            );
 
             new_session.set_dsp_params(dsp_params);
             // A new track starts from zero, and anything the previous track
@@ -857,6 +885,7 @@ fn load_source(
             *wants_play = true;
         }
         Err(e) => {
+            crate::flog!(1, "load: failed: {e}");
             worker.set_state(EngineState::Error);
             worker.emit(AudioEvent::Error(format!("{e}")));
         }
@@ -882,6 +911,7 @@ fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
         speed: incoming.speed,
         pitch_cents: incoming.pitch_cents,
         sync_pitch: incoming.sync_pitch,
+        dsee_enabled: incoming.dsee_enabled,
     }
 }
 
@@ -1025,6 +1055,13 @@ impl OutputStream {
 
         let sample_rate = chosen.sample_rate().0;
         let channels = chosen.channels() as u16;
+        crate::flog!(
+            1,
+            "output: {:?} {} Hz {} ch",
+            chosen.sample_format(),
+            sample_rate,
+            channels
+        );
 
         // Half a second of sound queued ahead of the speaker.
         let capacity = ((sample_rate as f32 * RING_SECONDS) as usize * channels as usize).max(4096);
@@ -1060,7 +1097,7 @@ impl OutputStream {
         };
 
         let err_fn = move |err| {
-            eprintln!("fouca output error: {err}");
+            crate::flog!(1, "output: stream error: {err}");
             // The device went away (unplugged, switched off). The worker
             // polls this flag and rebuilds the output.
             cb_lost_flag.store(true, Ordering::Release);
@@ -1433,6 +1470,14 @@ impl OutputStream {
         let frames = decoded / track.session.channels as usize;
         samples.truncate(frames * track.session.channels as usize);
         track.frames += frames as u64;
+        crate::flog!(
+            2,
+            "decode: {} frames src={} Hz -> dev={} Hz pos={} ms",
+            frames,
+            track.session.sample_rate,
+            self.sample_rate,
+            track.session.position_ms
+        );
 
         // The DSP chain already ran inside `decode_next`, so the samples
         // are ready for the resampler.

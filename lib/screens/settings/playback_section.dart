@@ -100,6 +100,22 @@ class PlaybackSection extends StatelessWidget {
                               ],
                             );
                           }),
+                          const SettingsDivider(indent: 16),
+                          SignalBuilder(builder: (context) {
+                            return SettingsTile(
+                              title: 'High-Frequency Restoration',
+                              subtitle:
+                                  'Rebuild the high band a lossy codec discarded (DSEE HX)',
+                              showLeading: false,
+                              trailing: Switch(
+                                value: settingsSignal.dseeHxEnabled.value,
+                                onChanged: (value) {
+                                  settingsSignal.updateDseeHxEnabled(value);
+                                },
+                                activeThumbColor: Theme.of(context).colorScheme.secondary,
+                              ),
+                            );
+                          }),
                         ],
                       ),
                     ),

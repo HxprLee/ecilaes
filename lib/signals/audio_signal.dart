@@ -612,6 +612,7 @@ class AudioSignal {
         settingsSignal.reverbMix.value;
         settingsSignal.reverbRoomSize.value;
         settingsSignal.reverbDamping.value;
+        settingsSignal.dseeHxEnabled.value;
         audioHandler.pushDspSettings();
       }),
     );

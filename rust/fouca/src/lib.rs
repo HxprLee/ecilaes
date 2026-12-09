@@ -28,6 +28,7 @@ pub mod api;
 pub mod android;
 pub mod core;
 pub mod crossfade;
+pub mod dsee;
 pub mod dsp;
 pub mod download;
 pub mod innertube;
@@ -37,9 +38,39 @@ pub mod wsola;
 
 pub use api::{DspSettings, EngineStatus, FoucaBridge, FoucaEvent};
 pub use core::{AudioConfig, AudioEvent, DecodeSession, EngineState, FoucaEngine, SourceKind};
+pub use dsee::{DseeConfig, DseeHx};
 pub use dsp::{DspChain, DspParams, EQ_BAND_FREQUENCIES};
 pub use metadata::{read_tags, TagInfo};
 pub use wsola::{cents_to_ratio, ratio_to_cents, Wsola};
 
 /// Crate-wide result alias.
 pub type Result<T> = anyhow::Result<T>;
+
+/// The debug log level, read once from `FOUCA_LOG`.
+///
+/// `FOUCA_LOG=1` (or any non-empty value) prints the info lines,
+/// `FOUCA_LOG=2` also prints the per-chunk debug lines, and unset or `0`
+/// keeps the engine quiet. A plain env lookup keeps the engine free of a
+/// logging dependency.
+fn log_level() -> u8 {
+    use std::sync::OnceLock;
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("FOUCA_LOG").ok().as_deref() {
+        None | Some("") | Some("0") => 0,
+        Some("2") | Some("debug") | Some("trace") => 2,
+        Some(_) => 1,
+    })
+}
+
+/// Prints a debug line when `FOUCA_LOG` enables the given level.
+///
+/// Never call this from the real-time output callback: it formats,
+/// allocates and locks stderr. The worker thread is the right place.
+#[macro_export]
+macro_rules! flog {
+    ($level:expr, $($arg:tt)*) => {
+        if $crate::log_level() >= $level {
+            eprintln!("fouca[{}] {}", $level, format_args!($($arg)*));
+        }
+    };
+}

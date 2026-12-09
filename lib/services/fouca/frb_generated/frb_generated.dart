@@ -870,7 +870,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   DspSettings dco_decode_dsp_settings(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12) throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 13) throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
     return DspSettings(
       volume: dco_decode_f_32(arr[0]),
       gainDb: dco_decode_f_32(arr[1]),
@@ -884,6 +884,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       speed: dco_decode_f_32(arr[9]),
       pitchCents: dco_decode_f_32(arr[10]),
       syncPitch: dco_decode_bool(arr[11]),
+      dseeEnabled: dco_decode_bool(arr[12]),
     );
   }
 
@@ -1165,6 +1166,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     var var_speed = sse_decode_f_32(deserializer);
     var var_pitchCents = sse_decode_f_32(deserializer);
     var var_syncPitch = sse_decode_bool(deserializer);
+    var var_dseeEnabled = sse_decode_bool(deserializer);
     return DspSettings(
       volume: var_volume,
       gainDb: var_gainDb,
@@ -1178,6 +1180,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       speed: var_speed,
       pitchCents: var_pitchCents,
       syncPitch: var_syncPitch,
+      dseeEnabled: var_dseeEnabled,
     );
   }
 
@@ -1516,6 +1519,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     sse_encode_f_32(self.speed, serializer);
     sse_encode_f_32(self.pitchCents, serializer);
     sse_encode_bool(self.syncPitch, serializer);
+    sse_encode_bool(self.dseeEnabled, serializer);
   }
 
   @protected

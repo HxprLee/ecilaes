@@ -79,6 +79,7 @@ rust/
     │   ├── api.rs                   ← FRB boundary (FoucaBridge, DspSettings)
     │   ├── core.rs                  ← engine, DecodeSession, cpal output
     │   ├── dsp.rs                   ← EQ / reverb / gain chain
+    │   ├── dsee.rs                  ← DSEE HX high-frequency restoration stage
     │   ├── wsola.rs                 ← WSOLA pitch shifter (independent pitch)
     │   ├── metadata.rs              ← lofty tag reader
     │   ├── android.rs               ← Android ndk_context init
@@ -536,6 +537,7 @@ there is none.
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
 | `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |
+| `dsee.rs` | The high-frequency restoration stage modelled on DSEE HX, an independent pure-Rust implementation (no reference C code or tables are vendored). `DseeConfig::for_source` decides activity from the rate family (44.1 kHz → 176.4 kHz, 48 kHz → 192 kHz) and channel count. The HEQ lattice shapes the high band, then a windowed overlap-add spectral replica fills the band above `cutoff_hz` from mirrored low-band content, attenuating with distance and limiting against the low-band energy. It preserves the frame count exactly, so the playhead, resampler, seek and exact-frame crossfade see one rate. Preallocated state lives in `DspChain`, which owns it on the decode worker; the CPAL callback never touches it. |
 | `wsola.rs` | The WSOLA pitch shifter. Time-stretches by the pitch ratio, then reads the stretched signal back at that ratio. The stretch belongs in the *analysis* hop, so consecutive windows always overlap by half and the crossfade has something to work with. The output is always exactly as long as the input. |
 | `metadata.rs` | The `lofty` tag reader. |
 
