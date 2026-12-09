@@ -29,6 +29,7 @@ class PlatformServiceStub implements PlatformService {
   @override
   Future<void> updatePresence(
     Song song, {
+    String? artworkUrl,
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,

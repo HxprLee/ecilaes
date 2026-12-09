@@ -125,6 +125,10 @@ class SettingsSignal {
   final reverbRoomSize = signal<double>(0.5);
   final reverbDamping = signal<double>(0.5);
 
+  // High-frequency restoration (DSEE HX). Off by default: it changes the
+  // sound, so it is opt-in.
+  final dseeHxEnabled = signal<bool>(false);
+
   // Last.fm integration
   final lastFmSessionKey = signal<String?>(null);
   final lastFmUsername = signal<String?>(null);
@@ -292,6 +296,7 @@ class SettingsSignal {
     reverbMix.value = prefs.getDouble('reverbMix') ?? 0.3;
     reverbRoomSize.value = prefs.getDouble('reverbRoomSize') ?? 0.5;
     reverbDamping.value = prefs.getDouble('reverbDamping') ?? 0.5;
+    dseeHxEnabled.value = prefs.getBool('dseeHxEnabled') ?? false;
 
     final eqGains = prefs.getStringList('eqGainsDb');
     if (eqGains != null) {
@@ -694,6 +699,12 @@ class SettingsSignal {
     reverbEnabled.value = value;
     final prefs = await _getPrefs();
     await prefs.setBool('reverbEnabled', value);
+  }
+
+  Future<void> updateDseeHxEnabled(bool value) async {
+    dseeHxEnabled.value = value;
+    final prefs = await _getPrefs();
+    await prefs.setBool('dseeHxEnabled', value);
   }
 
   Future<void> updateReverbMix(double value) async {

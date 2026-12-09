@@ -1322,6 +1322,7 @@ impl SseDecode for crate::api::DspSettings {
         let mut var_speed = <f32>::sse_decode(deserializer);
         let mut var_pitchCents = <f32>::sse_decode(deserializer);
         let mut var_syncPitch = <bool>::sse_decode(deserializer);
+        let mut var_dseeEnabled = <bool>::sse_decode(deserializer);
         return crate::api::DspSettings {
             volume: var_volume,
             gain_db: var_gainDb,
@@ -1335,6 +1336,7 @@ impl SseDecode for crate::api::DspSettings {
             speed: var_speed,
             pitch_cents: var_pitchCents,
             sync_pitch: var_syncPitch,
+            dsee_enabled: var_dseeEnabled,
         };
     }
 }
@@ -1694,6 +1696,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::DspSettings {
             self.speed.into_into_dart().into_dart(),
             self.pitch_cents.into_into_dart().into_dart(),
             self.sync_pitch.into_into_dart().into_dart(),
+            self.dsee_enabled.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -1849,6 +1852,7 @@ impl SseEncode for crate::api::DspSettings {
         <f32>::sse_encode(self.speed, serializer);
         <f32>::sse_encode(self.pitch_cents, serializer);
         <bool>::sse_encode(self.sync_pitch, serializer);
+        <bool>::sse_encode(self.dsee_enabled, serializer);
     }
 }
 

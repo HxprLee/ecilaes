@@ -32,6 +32,8 @@ lib/
 │   ├── audio_handler.dart
 │   ├── audio_cache_service.dart     ← provider-keyed audio cache
 │   ├── album_art_cache.dart
+│   ├── album_art_service.dart       ← iTunes/Deezer/MusicBrainz cover lookup
+│   ├── discord_artwork_resolver.dart ← per-song Discord cover resolution
 │   ├── artist_art_cache.dart
 │   ├── cache_service.dart
 │   ├── lyrics_service.dart
@@ -77,6 +79,7 @@ rust/
     │   ├── api.rs                   ← FRB boundary (FoucaBridge, DspSettings)
     │   ├── core.rs                  ← engine, DecodeSession, cpal output
     │   ├── dsp.rs                   ← EQ / reverb / gain chain
+    │   ├── dsee.rs                  ← DSEE HX high-frequency restoration stage
     │   ├── wsola.rs                 ← WSOLA pitch shifter (independent pitch)
     │   ├── metadata.rs              ← lofty tag reader
     │   ├── android.rs               ← Android ndk_context init
@@ -383,13 +386,31 @@ Async errors log their code and invalidate deduplication without automatic
 retry: `dart_discord_presence` 1.2.1 exposes neither command correlation nor
 activity acknowledgment, and subscription errors share the same stream.
 Successful socket writes log `sent activity` or `sent clear`; socket-send
-completion does not prove server acceptance. The payload always uses the
-`app_icon` asset key: live Equibop checks acknowledged text, timestamps,
-buttons, and asset keys but stalled on external artwork URLs, so remote cover
-art stays disabled. Activity updates are rate-limited to Discord's five per
-twenty seconds and coalesce into a trailing write; clears bypass the limiter.
-`AudioSignal` refreshes presence on playback transitions, song/duration
-changes, RPC settings changes, and seeks (debounced 400 ms). Position-only
+completion does not prove server acceptance. The payload uses the current
+track's artwork URL when one resolves and the bundled `app_icon` otherwise.
+Both the official client and Equibop's arRPC rewrite a raw `large_image` URL
+into an `mp:external/...` proxy path, so no bot token or external-asset upload
+is needed. URLs are normalized before deduplication: a scheme-less `//host`
+becomes `https:`, and anything that is not an `http(s)` URL with a host, or
+that exceeds Discord's 313-character asset-key limit, falls back to
+`app_icon`. `DiscordArtworkResolver` (`lib/services/discord_artwork_resolver.dart`)
+owns the artwork lookup: it caches per song and metadata (not per album, so a
+single-per-file library whose album tag is just the artist still gets one cover
+per track), single-flights concurrent lookups, and caches misses for 15 minutes
+so a flaky network cannot pin the app icon for the session. Streaming tracks
+resolve synchronously through the provider datasource; local files spend up to
+three seconds on iTunes → Deezer, then ask YouTube Music for a per-track
+thumbnail, and only then fall back to MusicBrainz. Embedded-only artwork still
+falls back to `app_icon`, because Discord accepts URLs rather than image
+bytes. Presence is written in two phases: the text goes out immediately with
+whatever artwork is already cached (or none), and the cover follows when the
+lookup finishes if the track is still current — an artwork lookup never delays
+the track title. Activity updates are rate-limited to Discord's five per twenty
+seconds and coalesce into a trailing write; clears bypass the limiter.
+`AudioSignal` collapses each song change's trigger burst (`playSong`,
+`MediaItem`, duration, `playbackState`) into one write after a 200 ms debounce,
+and refreshes presence on playback transitions, song/duration changes, RPC
+settings changes, metadata refreshes, and seeks (debounced 400 ms). Position-only
 playback-state ticks do not trigger RPC writes, and timestamps are quantized to
 whole seconds so unchanged playback dedupes cleanly. When the queue runs out,
 presence is cleared rather than left showing the last track as paused.
@@ -516,6 +537,7 @@ there is none.
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
 | `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |
+| `dsee.rs` | The high-frequency restoration stage modelled on DSEE HX, an independent pure-Rust implementation (no reference C code or tables are vendored). `DseeConfig::for_source` decides activity from the rate family (44.1 kHz → 176.4 kHz, 48 kHz → 192 kHz) and channel count. The HEQ lattice shapes the high band, then a windowed overlap-add spectral replica fills the band above `cutoff_hz` from mirrored low-band content, attenuating with distance and limiting against the low-band energy. It preserves the frame count exactly, so the playhead, resampler, seek and exact-frame crossfade see one rate. Preallocated state lives in `DspChain`, which owns it on the decode worker; the CPAL callback never touches it. |
 | `wsola.rs` | The WSOLA pitch shifter. Time-stretches by the pitch ratio, then reads the stretched signal back at that ratio. The stretch belongs in the *analysis* hop, so consecutive windows always overlap by half and the crossfade has something to work with. The output is always exactly as long as the input. |
 | `metadata.rs` | The `lofty` tag reader. |
 

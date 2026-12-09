@@ -23,6 +23,7 @@
 
 use std::f32::consts::PI;
 
+use crate::dsee::DseeHx;
 use crate::wsola::{cents_to_ratio, ratio_to_cents, Wsola};
 
 /// Parameters that the Dart side can push into the chain.
@@ -58,6 +59,8 @@ pub struct DspParams {
     pub pitch_cents: f32,
     /// When true, speed changes also shift pitch (like a turntable).
     pub sync_pitch: bool,
+    /// Whether the high-frequency restoration (DSEE HX) stage runs.
+    pub dsee_enabled: bool,
 }
 
 impl Default for DspParams {
@@ -75,6 +78,7 @@ impl Default for DspParams {
             speed: 1.0,
             pitch_cents: 0.0,
             sync_pitch: true,
+            dsee_enabled: false,
         }
     }
 }
@@ -269,6 +273,14 @@ pub struct DspChain {
     wsola: Option<Wsola>,
     /// The ratio the shifter was last configured with.
     wsola_ratio: f32,
+    /// The high-frequency restoration stage.
+    ///
+    /// Built on first use and kept across chunks, because its overlap-add
+    /// and lattice state must survive chunk boundaries. `None` when it has
+    /// never been enabled, so the common case costs nothing.
+    dsee: Option<DseeHx>,
+    /// The last enabled state that was logged, so only transitions print.
+    dsee_last_enabled: bool,
     sample_rate: f32,
     channels: usize,
 }
@@ -283,6 +295,8 @@ impl DspChain {
             reverb: None,
             wsola: None,
             wsola_ratio: 1.0,
+            dsee: None,
+            dsee_last_enabled: false,
             sample_rate,
             channels,
         }
@@ -304,6 +318,32 @@ impl DspChain {
         }
 
         self.sync_pitch_shifter();
+        self.sync_dsee();
+    }
+
+    /// Builds the DSEE stage the first time it is enabled.
+    ///
+    /// The stage is kept once built, so toggling it back on does not
+    /// discard the overlap-add history it accrued. Disabling it only
+    /// bypasses the stage; `reset()` clears it on seek.
+    fn sync_dsee(&mut self) {
+        // Only a transition is worth a line: `set_params` runs for every
+        // DSP push, and logging each one would flood the output.
+        if self.params.dsee_enabled == self.dsee_last_enabled {
+            return;
+        }
+        self.dsee_last_enabled = self.params.dsee_enabled;
+        if self.params.dsee_enabled {
+            crate::flog!(1, "dsee: enabling at {:.0} Hz", self.sample_rate);
+            if self.dsee.is_none() {
+                self.dsee = Some(DseeHx::new(
+                    self.sample_rate.round() as u32,
+                    self.channels,
+                ));
+            }
+        } else {
+            crate::flog!(1, "dsee: disabled (bypassed, state kept)");
+        }
     }
 
     /// Configures the pitch shifter for the current parameters.
@@ -400,6 +440,9 @@ impl DspChain {
         if let Some(w) = self.wsola.as_mut() {
             w.reset();
         }
+        if let Some(d) = self.dsee.as_mut() {
+            d.reset();
+        }
     }
 
     /// Processes an interleaved buffer in place.
@@ -420,6 +463,14 @@ impl DspChain {
             if frames > 0 {
                 buffer[..frames * self.channels]
                     .copy_from_slice(&shifted[..frames * self.channels]);
+            }
+        }
+
+        // The high-frequency restoration runs after the pitch shift, so
+        // it extends the signal the listener actually hears.
+        if self.params.dsee_enabled {
+            if let Some(d) = self.dsee.as_mut() {
+                d.process_interleaved(buffer);
             }
         }
 
@@ -659,6 +710,34 @@ mod tests {
             (205.0..=240.0).contains(&measured),
             "expected ~220 Hz, measured {measured}"
         );
+    }
+
+    #[test]
+    fn dsee_off_is_transparent() {
+        let sr = 44100.0;
+        let mut chain = DspChain::new(sr, 2);
+        assert!(!chain.params().dsee_enabled);
+        let mut data = sine(1000.0, sr, 1024, 2);
+        let original = data.clone();
+        chain.process_interleaved(&mut data);
+        for (a, b) in data.iter().zip(original.iter()) {
+            assert!((a - b).abs() < 1e-6, "dsee off changed the signal");
+        }
+    }
+
+    #[test]
+    fn dsee_on_preserves_length_and_enables_the_stage() {
+        let sr = 44100.0;
+        let mut chain = DspChain::new(sr, 2);
+        let mut params = chain.params();
+        params.dsee_enabled = true;
+        chain.set_params(params);
+        assert!(chain.dsee.is_some(), "the stage was not built");
+
+        let mut data = sine(1000.0, sr, 4096, 2);
+        let frames = data.len() / 2;
+        chain.process_interleaved(&mut data);
+        assert_eq!(data.len() / 2, frames);
     }
 
     #[test]

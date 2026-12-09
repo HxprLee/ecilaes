@@ -26,6 +26,7 @@ abstract class PlatformService {
   Future<void> init();
   Future<void> updatePresence(
     Song song, {
+    String? artworkUrl,
     bool isPlaying = true,
     int? startTimeStamp,
     int? endTimeStamp,

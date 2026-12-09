@@ -85,6 +85,7 @@ pub struct DspSettings {
     pub speed: f32,
     pub pitch_cents: f32,
     pub sync_pitch: bool,
+    pub dsee_enabled: bool,
 }
 
 impl From<DspSettings> for DspParams {
@@ -102,6 +103,7 @@ impl From<DspSettings> for DspParams {
             speed: s.speed,
             pitch_cents: s.pitch_cents,
             sync_pitch: s.sync_pitch,
+            dsee_enabled: s.dsee_enabled,
         }
     }
 }

@@ -148,6 +148,7 @@ class DspSettings {
   final double speed;
   final double pitchCents;
   final bool syncPitch;
+  final bool dseeEnabled;
 
   const DspSettings({
     required this.volume,
@@ -162,6 +163,7 @@ class DspSettings {
     required this.speed,
     required this.pitchCents,
     required this.syncPitch,
+    required this.dseeEnabled,
   });
 
   @override
@@ -177,7 +179,8 @@ class DspSettings {
       reverbDamping.hashCode ^
       speed.hashCode ^
       pitchCents.hashCode ^
-      syncPitch.hashCode;
+      syncPitch.hashCode ^
+      dseeEnabled.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -195,7 +198,8 @@ class DspSettings {
           reverbDamping == other.reverbDamping &&
           speed == other.speed &&
           pitchCents == other.pitchCents &&
-          syncPitch == other.syncPitch;
+          syncPitch == other.syncPitch &&
+          dseeEnabled == other.dseeEnabled;
 }
 
 /// The state of the engine, mirrored into Dart as an enum.
