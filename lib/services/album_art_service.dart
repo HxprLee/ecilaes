@@ -48,10 +48,21 @@ class _LruCache<K, V> {
 class AlbumArtService {
   static final AlbumArtService _instance = AlbumArtService._internal();
   factory AlbumArtService() => _instance;
-  AlbumArtService._internal();
+
+  AlbumArtService._internal() : _client = http.Client();
+
+  @visibleForTesting
+  AlbumArtService.withClient(this._client);
+
+  final http.Client _client;
 
   /// Bounded LRU cache so the artwork URL cache cannot grow forever.
   final _LruCache<String, String> _urlCache = _LruCache(maxSize: 2000);
+
+  /// Lookups currently in flight, keyed the same way as [_urlCache]. A song
+  /// change fires several presence refreshes at once; without this they each
+  /// start their own HTTP chain and race to fill the cache.
+  final Map<String, Future<String?>> _inFlight = <String, Future<String?>>{};
 
   // MusicBrainz requires a descriptive User-Agent
   static const String _userAgent =
@@ -60,21 +71,52 @@ class AlbumArtService {
   /// Network timeout for each external artwork API call.
   static const Duration _httpTimeout = Duration(seconds: 10);
 
+  /// Cache key for one release. Album art is cached per album, so every track
+  /// on a release shares one lookup. Untagged files carry no album, and many
+  /// single-per-file libraries tag the album with the artist name; in both
+  /// cases fall back to the title — otherwise every song by the same artist
+  /// would share the first cover.
+  String _cacheKey(String artist, String album, String songTitle) {
+    final normalizedArtist = artist.trim();
+    var normalizedAlbum = album.trim();
+    if (normalizedAlbum.isEmpty ||
+        normalizedAlbum.toLowerCase() == normalizedArtist.toLowerCase()) {
+      normalizedAlbum = songTitle.trim();
+    }
+    return '${normalizedArtist.toLowerCase()} - ${normalizedAlbum.toLowerCase()}';
+  }
+
   Future<String?> getAlbumArtUrl(
     String artist,
     String album,
     String songTitle, {
     Duration timeout = _httpTimeout,
-  }) async {
-    // Album art is cached per album, so every track on a release shares one
-    // lookup. Untagged files carry no album, so fall back to the title —
-    // otherwise every song by the same artist would share the first cover.
-    final cacheAlbum = album.trim().isEmpty ? songTitle.trim() : album.trim();
-    final cacheKey = '${artist.trim()} - $cacheAlbum'.toLowerCase();
+    Future<String?> Function()? fallback,
+  }) {
+    final cacheKey = _cacheKey(artist, album, songTitle);
     final cached = _urlCache.get(cacheKey);
-    if (cached != null) {
-      return cached;
-    }
+    if (cached != null) return Future<String?>.value(cached);
+
+    final pending = _inFlight[cacheKey];
+    if (pending != null) return pending;
+
+    final future = _lookup(artist, album, songTitle, timeout, fallback);
+    _inFlight[cacheKey] = future;
+    return future.whenComplete(() {
+      if (identical(_inFlight[cacheKey], future)) {
+        _inFlight.remove(cacheKey);
+      }
+    });
+  }
+
+  Future<String?> _lookup(
+    String artist,
+    String album,
+    String songTitle,
+    Duration timeout,
+    Future<String?> Function()? fallback,
+  ) async {
+    final cacheKey = _cacheKey(artist, album, songTitle);
 
     // The strategies below chain several requests; `timeout` caps the whole
     // lookup, not each request, so a slow provider cannot starve the caller.
@@ -88,12 +130,38 @@ class AlbumArtService {
       final requestTimeout = remaining < _httpTimeout
           ? remaining
           : _httpTimeout;
-      return http.get(url, headers: headers).timeout(requestTimeout);
+      return _client.get(url, headers: headers).timeout(requestTimeout);
     }
 
     try {
-      // Strategy 1: Deezer (Fast, high coverage, no key)
-      debugPrint('AlbumArtService: Trying Deezer for $artist - $songTitle');
+      // Strategy 1: iTunes Search API (fast, per-release covers, no key)
+      debugPrint('AlbumArtService: Trying iTunes for $artist - $songTitle');
+      final iTunesQuery = Uri.encodeComponent('$artist $songTitle');
+      final iTunesUrl = Uri.parse(
+        'https://itunes.apple.com/search?term=$iTunesQuery&media=music&limit=1',
+      );
+      final iTunesResponse = await fetch(iTunesUrl);
+
+      if (iTunesResponse.statusCode == 200) {
+        final data = json.decode(iTunesResponse.body);
+        final results = data['results'] as List?;
+        if (results != null && results.isNotEmpty) {
+          final artworkUrl = results[0]['artworkUrl100']?.replaceAll(
+            '100x100',
+            '1000x1000',
+          );
+          if (artworkUrl != null) {
+            _urlCache.put(cacheKey, artworkUrl);
+            debugPrint('AlbumArtService: Found artwork on iTunes: $artworkUrl');
+            return artworkUrl;
+          }
+        }
+      }
+
+      // Strategy 2: Deezer (Alternative)
+      debugPrint(
+        'AlbumArtService: iTunes failed, trying Deezer for $artist - $songTitle',
+      );
       final deezerQuery = Uri.encodeComponent(
         'artist:"$artist" track:"$songTitle"',
       );
@@ -117,33 +185,23 @@ class AlbumArtService {
         }
       }
 
-      // Strategy 2: iTunes (Alternative)
-      debugPrint(
-        'AlbumArtService: Deezer failed, trying iTunes for $artist - $songTitle',
-      );
-      final iTunesQuery = Uri.encodeComponent('$artist $songTitle');
-      final iTunesUrl = Uri.parse(
-        'https://itunes.apple.com/search?term=$iTunesQuery&media=music&limit=1',
-      );
-      final iTunesResponse = await fetch(iTunesUrl);
-
-      if (iTunesResponse.statusCode == 200) {
-        final data = json.decode(iTunesResponse.body);
-        final results = data['results'] as List?;
-        if (results != null && results.isNotEmpty) {
-          final artworkUrl = results[0]['artworkUrl100']?.replaceAll(
-            '100x100',
-            '1000x1000',
-          );
-          if (artworkUrl != null) {
-            _urlCache.put(cacheKey, artworkUrl);
-            debugPrint('AlbumArtService: Found artwork on iTunes: $artworkUrl');
-            return artworkUrl;
+      // Optional provider-specific lookup, inserted before MusicBrainz:
+      // MusicBrainz is slow and frequently rate-limited, so a caller that
+      // knows a better source (e.g. YouTube Music) should get there first.
+      if (fallback != null) {
+        try {
+          final extra = (await fallback())?.trim();
+          if (extra != null && extra.isNotEmpty) {
+            _urlCache.put(cacheKey, extra);
+            debugPrint('AlbumArtService: Found artwork via fallback: $extra');
+            return extra;
           }
+        } catch (e) {
+          debugPrint('AlbumArtService: fallback lookup failed: $e');
         }
       }
 
-      debugPrint('AlbumArtService: iTunes failed, trying MusicBrainz...');
+      debugPrint('AlbumArtService: Trying MusicBrainz for $artist - $album');
 
       // Strategy 3: MusicBrainz (Last resort)
       final searchStrategies = [

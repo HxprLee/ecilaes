@@ -32,7 +32,8 @@ lib/
 │   ├── audio_handler.dart
 │   ├── audio_cache_service.dart     ← provider-keyed audio cache
 │   ├── album_art_cache.dart
-│   ├── album_art_service.dart       ← Deezer/iTunes/MusicBrainz cover lookup
+│   ├── album_art_service.dart       ← iTunes/Deezer/MusicBrainz cover lookup
+│   ├── discord_artwork_resolver.dart ← per-song Discord cover resolution
 │   ├── artist_art_cache.dart
 │   ├── cache_service.dart
 │   ├── lyrics_service.dart
@@ -391,14 +392,24 @@ into an `mp:external/...` proxy path, so no bot token or external-asset upload
 is needed. URLs are normalized before deduplication: a scheme-less `//host`
 becomes `https:`, and anything that is not an `http(s)` URL with a host, or
 that exceeds Discord's 313-character asset-key limit, falls back to
-`app_icon`. `AudioSignal` caches resolved URLs per song and metadata; streamed
-tracks use the provider datasource synchronously, while local files get a
-three-second Deezer/iTunes/MusicBrainz budget. Embedded-only artwork still
+`app_icon`. `DiscordArtworkResolver` (`lib/services/discord_artwork_resolver.dart`)
+owns the artwork lookup: it caches per song and metadata (not per album, so a
+single-per-file library whose album tag is just the artist still gets one cover
+per track), single-flights concurrent lookups, and caches misses for 15 minutes
+so a flaky network cannot pin the app icon for the session. Streaming tracks
+resolve synchronously through the provider datasource; local files spend up to
+three seconds on iTunes → Deezer, then ask YouTube Music for a per-track
+thumbnail, and only then fall back to MusicBrainz. Embedded-only artwork still
 falls back to `app_icon`, because Discord accepts URLs rather than image
-bytes. Activity updates are rate-limited to Discord's five per twenty seconds
-and coalesce into a trailing write; clears bypass the limiter.
-`AudioSignal` refreshes presence on playback transitions, song/duration
-changes, RPC settings changes, and seeks (debounced 400 ms). Position-only
+bytes. Presence is written in two phases: the text goes out immediately with
+whatever artwork is already cached (or none), and the cover follows when the
+lookup finishes if the track is still current — an artwork lookup never delays
+the track title. Activity updates are rate-limited to Discord's five per twenty
+seconds and coalesce into a trailing write; clears bypass the limiter.
+`AudioSignal` collapses each song change's trigger burst (`playSong`,
+`MediaItem`, duration, `playbackState`) into one write after a 200 ms debounce,
+and refreshes presence on playback transitions, song/duration changes, RPC
+settings changes, metadata refreshes, and seeks (debounced 400 ms). Position-only
 playback-state ticks do not trigger RPC writes, and timestamps are quantized to
 whole seconds so unchanged playback dedupes cleanly. When the queue runs out,
 presence is cleared rather than left showing the last track as paused.
