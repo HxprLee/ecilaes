@@ -231,6 +231,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The rootfs plus the prebuilt toolchain fill an ubuntu runner's disk.
+      # This job needs no Flutter/Android/.NET, so reclaim that space first.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
       - name: Download release tarball
         uses: actions/download-artifact@v4
         with:
@@ -263,7 +271,12 @@ jobs:
           # Throwaway rootfs: its bundled keyring always lags the mirror, and
           # the artifact digest is checked after packaging instead.
           sudo sed -i 's/^SigLevel.*/SigLevel = Never/' "$ROOTFS/etc/pacman.conf"
-          sudo cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+          # A stub resolver (127.0.0.53) is useless inside the chroot, so write
+          # public nameservers instead of copying the host file.
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "$ROOTFS/etc/resolv.conf" >/dev/null
+          # The extracted rootfs is large; drop the archive so the pacman
+          # transaction inside it has room to run.
+          rm -f "$RUNNER_TEMP/rootfs.tar.zst" "$RUNNER_TEMP/rootfs.tar.gz"
           sudo mkdir -p "$ROOTFS/work"
           sudo cp dist/*.tar.gz "$ROOTFS/work/"
           sudo cp scripts/build_arch_pkg.sh "$ROOTFS/work/"
