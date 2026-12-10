@@ -35,6 +35,7 @@ class ActionsLayoutSection extends StatelessWidget {
     'sleep_timer',
     'speed',
     'info',
+    'playback_info',
     'edit_metadata',
     'share',
     'shuffle',
@@ -443,6 +444,7 @@ class ActionsLayoutSection extends StatelessWidget {
       case 'sleep_timer': return Icons.timer_outlined;
       case 'speed': return Icons.speed;
       case 'info': return Icons.info_outline;
+      case 'playback_info': return Icons.graphic_eq;
       case 'edit_metadata': return Icons.edit_outlined;
       case 'share': return Icons.share_outlined;
       case 'shuffle': return Icons.shuffle;
@@ -465,6 +467,7 @@ class ActionsLayoutSection extends StatelessWidget {
       case 'sleep_timer': return 'Sleep timer';
       case 'speed': return 'Playback speed';
       case 'info': return 'Song info';
+      case 'playback_info': return 'Playback info';
       case 'edit_metadata': return 'Edit info';
       case 'share': return 'Share';
       case 'shuffle': return 'Shuffle mode';

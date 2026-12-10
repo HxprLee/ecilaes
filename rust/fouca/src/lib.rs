@@ -37,7 +37,7 @@ pub mod stream;
 pub mod wsola;
 
 pub use api::{DspSettings, EngineStatus, FoucaBridge, FoucaEvent};
-pub use core::{AudioConfig, AudioEvent, DecodeSession, EngineState, FoucaEngine, SourceKind};
+pub use core::{AudioConfig, AudioEvent, DecodeSession, EngineState, FoucaEngine, SourceKind, Stats};
 pub use dsee::{DseeConfig, DseeHx};
 pub use dsp::{DspChain, DspParams, EQ_BAND_FREQUENCIES};
 pub use metadata::{read_tags, TagInfo};

@@ -343,6 +343,17 @@ impl DseeHx {
         self.config
     }
 
+    /// How many frames the stage lags its input by.
+    ///
+    /// The overlap-add queue is primed with one hop of silence and gains a
+    /// hop for every hop consumed, so the output runs exactly one hop
+    /// behind. (The HEQ lattice only adds a tiny high-band term to the dry
+    /// path; it does not delay the signal.) Feeding this many frames of
+    /// silence at end of stream pushes the last real frames out.
+    pub fn latency_frames(&self) -> usize {
+        if self.config.active { HOP } else { 0 }
+    }
+
     /// Whether the stage will do anything.
     pub fn is_active(&self) -> bool {
         self.config.active
@@ -470,10 +481,13 @@ impl DseeHx {
         if added > low_energy && added > 0.0 {
             let scale = (low_energy / added).sqrt().clamp(0.0, 1.0);
             for k in cutoff_bin..max_bin {
+                // Scale both bins by the same factor. The mirror bin's sign
+                // was set above (im is negated there); negating it again
+                // here would break the conjugate symmetry.
                 self.re[k] *= scale;
                 self.im[k] *= scale;
                 self.re[n - k] *= scale;
-                self.im[n - k] = -self.im[n - k] * scale;
+                self.im[n - k] *= scale;
             }
         }
     }
@@ -686,6 +700,56 @@ mod tests {
             after > before * 1.3,
             "no energy was reconstructed above the cutoff: before={before} after={after}"
         );
+    }
+
+    #[test]
+    fn limiter_keeps_the_frame_conjugate_symmetric() {
+        // The mirror bins are stored with a negated imaginary part. The
+        // limiter must only scale them, or that sign flips a second time
+        // and the inverse transform stops being real.
+        let sr = 44100;
+        let mut dsee = DseeHx::new(sr, 2);
+        let n = FFT_SIZE;
+
+        // Tiny low band, loud content right below the cutoff: the added
+        // band is far louder than the reference, so the limiter engages.
+        let cutoff_bin =
+            ((dsee.config.cutoff_hz as f64 / (sr as f64 / 2.0)) * (n / 2) as f64) as usize;
+        for k in 1..cutoff_bin {
+            dsee.re[k] = 1e-6;
+        }
+        dsee.re[cutoff_bin - 1] = 1.0;
+        dsee.im[cutoff_bin - 1] = 0.5;
+
+        dsee.extend_spectrum();
+
+        for k in cutoff_bin..n / 2 {
+            assert_eq!(dsee.re[n - k], dsee.re[k], "real part at bin {k}");
+            assert_eq!(dsee.im[n - k], -dsee.im[k], "imag part at bin {k}");
+        }
+    }
+
+    #[test]
+    fn the_drain_carries_the_last_frames() {
+        // The overlap-add queue lags by one hop, so without a drain at end of
+        // stream the last hop of every track is dropped. Draining exactly the
+        // latency must hand it back, and nothing more.
+        let sr = 44100;
+        let mut dsee = DseeHx::new(sr, 1);
+        let latency = dsee.latency_frames();
+        assert_eq!(latency, HOP);
+
+        let mut data: Vec<f32> = (0..4096)
+            .map(|n| (n as f64 * 2.0 * PI * 1000.0 / sr as f64).sin() as f32)
+            .collect();
+        dsee.process_interleaved(&mut data);
+
+        // The stages preserve the frame count, so the signal is intact
+        // one hop behind: draining silence returns real audio, not zeros.
+        let mut drain = vec![0.0f32; latency];
+        dsee.process_interleaved(&mut drain);
+        let tail: f64 = drain.iter().map(|s| (*s as f64) * (*s as f64)).sum();
+        assert!(tail > 1e-3, "the drained tail was silent: {tail}");
     }
 
     #[test]

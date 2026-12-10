@@ -88,6 +88,88 @@ pub struct DspSettings {
     pub dsee_enabled: bool,
 }
 
+impl From<DspParams> for DspSettings {
+    fn from(p: DspParams) -> Self {
+        DspSettings {
+            volume: p.volume,
+            gain_db: p.gain_db,
+            eq_enabled: p.eq_enabled,
+            eq_gains_db: p.eq_gains_db,
+            eq_preamp_db: p.eq_preamp_db,
+            reverb_enabled: p.reverb_enabled,
+            reverb_mix: p.reverb_mix,
+            reverb_room_size: p.reverb_room_size,
+            reverb_damping: p.reverb_damping,
+            speed: p.speed,
+            pitch_cents: p.pitch_cents,
+            sync_pitch: p.sync_pitch,
+            dsee_enabled: p.dsee_enabled,
+        }
+    }
+}
+
+impl Default for DspSettings {
+    fn default() -> Self {
+        DspParams::default().into()
+    }
+}
+
+/// A snapshot of how the engine is playing.
+///
+/// Every number the UI shows about a track comes from here: what the
+/// decoder found, what the resampler turned it into, and what the device
+/// was opened with. It is read-only from Dart; the engine fills it in as it
+/// goes.
+#[derive(Debug, Clone, Default)]
+pub struct EngineStats {
+    /// The container the decoder read ("MP4", "FLAC", ...).
+    pub container: Option<String>,
+    /// The codec the decoder used ("AAC", "MP3", ...).
+    pub codec: Option<String>,
+    /// Whether the codec is lossless.
+    pub lossless: bool,
+    /// The rate the decoder produces, before resampling.
+    pub source_sample_rate: u32,
+    /// The channel count the decoder produces.
+    pub source_channels: u16,
+    /// The encoded bitrate, when it is known.
+    pub bitrate_kbps: Option<u32>,
+    /// The rate the resampler targets, which is the device's.
+    pub output_sample_rate: u32,
+    /// The channel count the device was opened with.
+    pub output_channels: u16,
+    /// The name of the output device.
+    pub device_name: Option<String>,
+    /// The sample format the device was opened with ("F32", "I16", "U16").
+    pub sample_format: Option<String>,
+    /// How much audio the engine queues ahead of the device, in ms.
+    pub ring_ms: u32,
+    /// The gain correction applied to this track, in dB.
+    pub track_gain_db: f32,
+    /// The DSP parameters currently in effect.
+    pub dsp: DspSettings,
+}
+
+impl From<crate::core::Stats> for EngineStats {
+    fn from(s: crate::core::Stats) -> Self {
+        Self {
+            container: s.container,
+            codec: s.codec,
+            lossless: s.lossless,
+            source_sample_rate: s.source_sample_rate,
+            source_channels: s.source_channels,
+            bitrate_kbps: s.bitrate_kbps,
+            output_sample_rate: s.output_sample_rate,
+            output_channels: s.output_channels,
+            device_name: s.device_name,
+            sample_format: s.sample_format,
+            ring_ms: s.ring_ms,
+            track_gain_db: s.track_gain_db,
+            dsp: s.dsp.into(),
+        }
+    }
+}
+
 impl From<DspSettings> for DspParams {
     fn from(s: DspSettings) -> Self {
         DspParams {
@@ -273,6 +355,17 @@ impl FoucaBridge {
             .unwrap_or(EngineStatus::Idle)
     }
 
+    /// The engine's current configuration.
+    ///
+    /// Everything the UI can show about how a track is playing: the decoder,
+    /// the resampler, the output device and the DSP.
+    pub fn stats(&self) -> EngineStats {
+        self.engine
+            .lock()
+            .map(|e| e.stats().into())
+            .unwrap_or_default()
+    }
+
     /// The current playhead position in milliseconds.
     pub fn position_ms(&self) -> u64 {
         self.engine.lock().map(|e| e.position_ms()).unwrap_or(0)
@@ -348,8 +441,10 @@ pub async fn open_progressive_stream(
         buffer.set_total(total);
     }
     // The player says how loud the track is, so the engine can undo the
-    // boost YouTube applied.
+    // boost YouTube applied. The bitrate travels with it, because a
+    // stream has no tags to read it from later.
     buffer.set_loudness_db(info.loudness_db);
+    buffer.set_bitrate_kbps(info.bitrate_kbps());
 
     let cache = if cache_path.is_empty() {
         None
@@ -402,6 +497,7 @@ pub async fn download_to_file(
         buffer.set_total(total);
     }
     buffer.set_loudness_db(info.loudness_db);
+    buffer.set_bitrate_kbps(info.bitrate_kbps());
 
     let inner_tube = crate::innertube::shared();
     crate::download::download(inner_tube, video_id, info, buffer, Some(cache)).await;

@@ -139,6 +139,10 @@ class FoucaTrackInfo {
   final String? album;
   final Duration? duration;
   final int? bitrateKbps;
+  final int? sampleRate;
+  final int? channels;
+  final double? replayGainTrackDb;
+  final double? replayGainAlbumDb;
   final bool hasCover;
 
   const FoucaTrackInfo({
@@ -147,6 +151,10 @@ class FoucaTrackInfo {
     this.album,
     this.duration,
     this.bitrateKbps,
+    this.sampleRate,
+    this.channels,
+    this.replayGainTrackDb,
+    this.replayGainAlbumDb,
     this.hasCover = false,
   });
 
@@ -160,7 +168,112 @@ class FoucaTrackInfo {
           ? null
           : Duration(milliseconds: info.durationMs!.toInt()),
       bitrateKbps: info.bitrateKbps?.toInt(),
+      sampleRate: info.sampleRate,
+      channels: info.channels,
+      replayGainTrackDb: info.replayGainTrackDb,
+      replayGainAlbumDb: info.replayGainAlbumDb,
       hasCover: info.hasCover,
+    );
+  }
+}
+
+/// How the engine is playing right now.
+///
+/// The decoded side comes from the loaded track, the output side from the
+/// device, and the DSP side from what the engine is actually applying.
+/// Everything is a plain final field, so it can be rendered directly.
+class FoucaEngineStats {
+  /// The container the decoder read ("MP4", "FLAC", ...).
+  final String? container;
+
+  /// The codec the decoder used ("AAC", "MP3", ...).
+  final String? codec;
+
+  /// The rate the decoder produces, before resampling.
+  final int sourceSampleRate;
+
+  /// The channel count the decoder produces.
+  final int sourceChannels;
+
+  /// The encoded bitrate, when it is known.
+  final int? bitrateKbps;
+
+  /// Whether the codec is lossless.
+  ///
+  /// A lossless source bypasses the DSEE HX restoration stage, so the DSP
+  /// settings below always report it as off for one.
+  final bool lossless;
+
+  /// The rate the device was opened at.
+  final int outputSampleRate;
+
+  /// The channel count the device was opened with.
+  final int outputChannels;
+
+  /// The name of the output device.
+  final String? deviceName;
+
+  /// The sample format the device was opened with ("F32", "I16", "U16").
+  final String? sampleFormat;
+
+  /// How much audio the engine queues ahead of the device, in ms.
+  final int ringMs;
+
+  /// The gain correction applied to this track, in dB.
+  final double trackGainDb;
+
+  /// The DSP parameters currently in effect.
+  final DspSettings dsp;
+
+  const FoucaEngineStats({
+    this.container,
+    this.codec,
+    this.sourceSampleRate = 0,
+    this.sourceChannels = 0,
+    this.bitrateKbps,
+    this.lossless = false,
+    this.outputSampleRate = 0,
+    this.outputChannels = 0,
+    this.deviceName,
+    this.sampleFormat,
+    this.ringMs = 0,
+    this.trackGainDb = 0.0,
+    this.dsp = const DspSettings(),
+  });
+
+  /// Whether a track is loaded, as opposed to the engine just being open.
+  bool get hasTrack => sourceSampleRate > 0;
+
+  /// Maps a generated `EngineStats` onto the facade type.
+  factory FoucaEngineStats.fromGenerated(api.EngineStats stats) {
+    return FoucaEngineStats(
+      container: stats.container,
+      codec: stats.codec,
+      sourceSampleRate: stats.sourceSampleRate,
+      sourceChannels: stats.sourceChannels,
+      bitrateKbps: stats.bitrateKbps,
+      lossless: stats.lossless,
+      outputSampleRate: stats.outputSampleRate,
+      outputChannels: stats.outputChannels,
+      deviceName: stats.deviceName,
+      sampleFormat: stats.sampleFormat,
+      ringMs: stats.ringMs,
+      trackGainDb: stats.trackGainDb,
+      dsp: DspSettings(
+        volume: stats.dsp.volume,
+        gainDb: stats.dsp.gainDb,
+        eqEnabled: stats.dsp.eqEnabled,
+        eqGainsDb: stats.dsp.eqGainsDb.toList(),
+        eqPreampDb: stats.dsp.eqPreampDb,
+        reverbEnabled: stats.dsp.reverbEnabled,
+        reverbMix: stats.dsp.reverbMix,
+        reverbRoomSize: stats.dsp.reverbRoomSize,
+        reverbDamping: stats.dsp.reverbDamping,
+        speed: stats.dsp.speed,
+        pitchCents: stats.dsp.pitchCents,
+        syncPitch: stats.dsp.syncPitch,
+        dseeEnabled: stats.dsp.dseeEnabled,
+      ),
     );
   }
 }
@@ -487,6 +600,30 @@ class FoucaEngine {
     final ms = await _bridge.durationMs();
     if (ms == BigInt.zero) return null;
     return Duration(milliseconds: ms.toInt());
+  }
+
+  /// How the engine is playing right now.
+  ///
+  /// A snapshot, not a stream: the values only change when a track loads,
+  /// the output is rebuilt, or the DSP is pushed, so a caller reads it when
+  /// it needs to show them.
+  Future<FoucaEngineStats> stats() async {
+    if (_disposed) return const FoucaEngineStats();
+    return FoucaEngineStats.fromGenerated(await _bridge.stats());
+  }
+
+  /// The container type of [path] ("MP4", "FLAC", ...).
+  ///
+  /// Null when the file cannot be probed.
+  static Future<String?> detectFileType(String path) async {
+    if (!await _ensureBridgeInitialized()) return null;
+
+    try {
+      return await api.detectFileType(path: path);
+    } catch (e) {
+      debugPrint('Fouca: detectFileType failed for $path: $e');
+      return null;
+    }
   }
 
   /// Reads tags for a file without loading it.

@@ -14,7 +14,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'dart:collection';
 import 'dart:io';
 import 'dart:ui';
 import 'dart:async';
@@ -30,6 +29,7 @@ import '../signals/audio_signal.dart';
 import '../signals/queue_signal.dart' as q;
 import 'dialogs/playlist_dialogs.dart';
 import 'dialogs/song_info_dialog.dart';
+import 'dialogs/playback_info_dialog.dart';
 import 'dialogs/sleep_timer_dialog.dart';
 import 'dialogs/playback_speed_dialog.dart';
 import '../signals/settings_signal.dart';
@@ -42,33 +42,11 @@ import 'song_actions_sheet.dart';
 import 'player/queue_view.dart';
 import 'player/queue_list_core.dart';
 import 'player/lyrics_sheet.dart';
-import '../services/youtube_service.dart';
+import '../services/fouca/fouca_engine.dart';
+
 import 'mobile_lyrics_view.dart';
-import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'morphing_player/player_layout_spec.dart';
 import 'morphing_player/player_layout_calculator.dart';
-
-/// Bounded LRU cache. Oldest entry is evicted once `maxSize` is exceeded.
-class _LruCache<K, V> {
-  final int maxSize;
-  final LinkedHashMap<K, V> _map = LinkedHashMap();
-
-  _LruCache({required this.maxSize});
-
-  V? get(K key) {
-    final value = _map.remove(key);
-    if (value != null) _map[key] = value;
-    return value;
-  }
-
-  void put(K key, V value) {
-    _map.remove(key);
-    _map[key] = value;
-    while (_map.length > maxSize) {
-      _map.remove(_map.keys.first);
-    }
-  }
-}
 
 /// Cached `ImageFilter.blur` instances used by the player backdrops. They
 /// only depend on the global blur toggle, so caching them at module scope
@@ -377,9 +355,6 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   bool? _lastIsCompact;
   double? _lastLyricsValue;
 
-  /// Bounded LRU so the bitrate cache does not grow forever across sessions.
-  static final _bitrateCache = _LruCache<String, String>(maxSize: 500);
-
   Timer? _immersionTimer;
   bool _showControls = true;
   final List<void Function()> _effectDisposals = [];
@@ -413,6 +388,38 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     }
   }
 
+  /// The codec label and bitrate (kbps) of the playing track.
+  ///
+  /// The engine publishes its stats just before it reports the track
+  /// ready, so this waits for that state event instead of polling. A song
+  /// change always precedes its own load, so the next settled state is
+  /// this track's. Both values come from the same snapshot, because the
+  /// decoder is the only thing that knows which codec it actually chose.
+  ///
+  /// This is the only source for the badge: the Playback info sheet reads
+  /// the same stats, so the two can never disagree.
+  Future<({String? codec, int? kbps})> _engineTrackInfo(String path) async {
+    const unknown = (codec: null, kbps: null);
+    final engine = audioSignal.audioHandler.engine;
+    if (engine == null) return unknown;
+
+    bool settled(FoucaEngineState s) =>
+        s == FoucaEngineState.ready ||
+        s == FoucaEngineState.playing ||
+        s == FoucaEngineState.error;
+
+    try {
+      await engine.stateStream
+          .firstWhere(settled)
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      return unknown;
+    }
+    if (!mounted || _currentSongPath != path) return unknown;
+    final stats = await engine.stats();
+    return (codec: stats.codec, kbps: stats.bitrateKbps);
+  }
+
   void _handleSongChange(Song? song) async {
     if (song == null) {
       if (mounted) {
@@ -430,46 +437,19 @@ class _MorphingPlayerState extends State<MorphingPlayer>
 
     // Load Art
     final art = await AlbumArtCache().getArt(song.path);
-
-    // Load Metadata (async)
-    String metadata;
-    if (song.isYt) {
-      final mime = youtubeService.lastStreamMimeType ?? 'audio/mp4';
-      final codecLabel = mime.contains('mp4')
-          ? 'M4A'
-          : mime.contains('webm')
-          ? 'WEBM'
-          : mime.split('/').last.toUpperCase();
-      final kbps = youtubeService.lastStreamBitrateKbps ?? '—';
-      metadata = 'YT $codecLabel | ${kbps}Kbps';
-    } else {
-      final ext = song.path.split('.').last.toUpperCase();
-      String? bitrate;
-      final cachedBitrate = _bitrateCache.get(song.path);
-      if (cachedBitrate != null) {
-        bitrate = cachedBitrate;
-      } else {
-        try {
-          final file = File(song.path);
-          if (file.existsSync()) {
-            // Run in isolate or just ensure it's handled away from build
-            final meta = readMetadata(file, getImage: false);
-            if (meta.bitrate != null) {
-              bitrate = '${(meta.bitrate! / 1000).round()}';
-              _bitrateCache.put(song.path, bitrate);
-            }
-          }
-        } catch (_) {}
-      }
-      bitrate ??= song.bitrate?.toString() ?? '---';
-      metadata = '$ext | ${bitrate}Kbps';
+    if (mounted && song.path == _currentSongPath) {
+      setState(() => _currentAlbumArt = art);
     }
 
+    // Load Metadata (async). Both the stream and the local file read the
+    // engine's stats, so the badge and the Playback info sheet show the
+    // same number: the engine is the one decoder that knows them both.
+    final info = await _engineTrackInfo(song.path);
+    final ext = song.path.split('.').last.toUpperCase();
+    final metadata = '${info.codec ?? ext} | ${info.kbps ?? '---'}Kbps';
+
     if (mounted && song.path == _currentSongPath) {
-      setState(() {
-        _currentAlbumArt = art;
-        _codecBitrate = metadata;
-      });
+      setState(() => _codecBitrate = metadata);
     }
   }
 
@@ -1323,26 +1303,32 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                     ),
                   ),
                   if (_codecBitrate != null)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.secondary,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.secondary.withValues(alpha: 0.2),
-                        ),
-                      ),
-                      child: Text(
-                        _codecBitrate!,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSecondary,
-                          fontWeight: FontWeight.w900,
-                          fontSize: 10,
+                    GestureDetector(
+                      onTap: () => showPlaybackInfoSheet(context),
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.secondary,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.secondary.withValues(alpha: 0.2),
+                            ),
+                          ),
+                          child: Text(
+                            _codecBitrate!,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.onSecondary,
+                              fontWeight: FontWeight.w900,
+                              fontSize: 10,
+                            ),
+                          ),
                         ),
                       ),
                     ),

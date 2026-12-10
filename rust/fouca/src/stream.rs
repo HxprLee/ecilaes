@@ -52,6 +52,10 @@ pub struct StreamBuffer {
     /// The engine uses it to undo the boost YouTube applied, so the track
     /// arrives at the same level as the local library.
     loudness_db: Mutex<Option<f64>>,
+    /// The encoded bitrate in kbps, once the player answered.
+    ///
+    /// A stream has no tags to read it from, so it travels here instead.
+    bitrate_kbps: Mutex<Option<u32>>,
 }
 
 impl StreamBuffer {
@@ -64,6 +68,18 @@ impl StreamBuffer {
         if let Ok(mut v) = self.loudness_db.lock() {
             *v = loudness_db;
         }
+    }
+
+    /// Announces the encoded bitrate, in kbps.
+    pub fn set_bitrate_kbps(&self, bitrate_kbps: Option<u32>) {
+        if let Ok(mut v) = self.bitrate_kbps.lock() {
+            *v = bitrate_kbps;
+        }
+    }
+
+    /// The encoded bitrate in kbps, if it is known.
+    pub fn bitrate_kbps(&self) -> Option<u32> {
+        self.bitrate_kbps.lock().ok().and_then(|v| *v)
     }
 
     /// The track's loudness in dB, if it is known.

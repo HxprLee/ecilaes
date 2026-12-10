@@ -70,6 +70,7 @@ class SettingsSignal {
     'sleep_timer',
     'speed',
     'info',
+    'playback_info',
     'edit_metadata',
     'share',
   ]);

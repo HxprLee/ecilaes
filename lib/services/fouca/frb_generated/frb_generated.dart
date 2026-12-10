@@ -64,7 +64,7 @@ class FoucaCore extends BaseEntrypoint<FoucaCoreApi, FoucaCoreApiImpl, FoucaCore
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 759320342;
+  int get rustContentHash => -26191451;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'fouca',
@@ -126,6 +126,8 @@ abstract class FoucaCoreApi extends BaseApi {
 
   Future<void> crateApiFoucaBridgeSetVolume({required FoucaBridge that, required double volume});
 
+  Future<EngineStats> crateApiFoucaBridgeStats({required FoucaBridge that});
+
   Future<EngineStatus> crateApiFoucaBridgeStatus({required FoucaBridge that});
 
   Future<void> crateApiFoucaBridgeStop({required FoucaBridge that});
@@ -133,6 +135,10 @@ abstract class FoucaCoreApi extends BaseApi {
   Future<String?> crateApiDetectFileType({required String path});
 
   Future<void> crateApiDownloadToFile({required String videoId, required String outputPath});
+
+  Future<DspSettings> crateApiDspSettingsDefault();
+
+  Future<EngineStats> crateApiEngineStatsDefault();
 
   Future<BigInt> crateApiOpenProgressiveStream({
     required String videoId,
@@ -612,7 +618,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       const TaskConstMeta(debugName: "FoucaBridge_set_volume", argNames: ["that", "volume"]);
 
   @override
-  Future<EngineStatus> crateApiFoucaBridgeStatus({required FoucaBridge that}) {
+  Future<EngineStats> crateApiFoucaBridgeStats({required FoucaBridge that}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -622,6 +628,29 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
             serializer,
           );
           pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_engine_stats, decodeErrorData: null),
+        constMeta: kCrateApiFoucaBridgeStatsConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFoucaBridgeStatsConstMeta =>
+      const TaskConstMeta(debugName: "FoucaBridge_stats", argNames: ["that"]);
+
+  @override
+  Future<EngineStatus> crateApiFoucaBridgeStatus({required FoucaBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge(
+            that,
+            serializer,
+          );
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20, port: port_);
         },
         codec: SseCodec(decodeSuccessData: sse_decode_engine_status, decodeErrorData: null),
         constMeta: kCrateApiFoucaBridgeStatusConstMeta,
@@ -644,7 +673,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
             that,
             serializer,
           );
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21, port: port_);
         },
         codec: SseCodec(decodeSuccessData: sse_decode_unit, decodeErrorData: null),
         constMeta: kCrateApiFoucaBridgeStopConstMeta,
@@ -664,7 +693,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22, port: port_);
         },
         codec: SseCodec(decodeSuccessData: sse_decode_opt_String, decodeErrorData: null),
         constMeta: kCrateApiDetectFileTypeConstMeta,
@@ -685,7 +714,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(videoId, serializer);
           sse_encode_String(outputPath, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -702,6 +731,44 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       const TaskConstMeta(debugName: "download_to_file", argNames: ["videoId", "outputPath"]);
 
   @override
+  Future<DspSettings> crateApiDspSettingsDefault() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_dsp_settings, decodeErrorData: null),
+        constMeta: kCrateApiDspSettingsDefaultConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDspSettingsDefaultConstMeta =>
+      const TaskConstMeta(debugName: "dsp_settings_default", argNames: []);
+
+  @override
+  Future<EngineStats> crateApiEngineStatsDefault() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_engine_stats, decodeErrorData: null),
+        constMeta: kCrateApiEngineStatsDefaultConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiEngineStatsDefaultConstMeta =>
+      const TaskConstMeta(debugName: "engine_stats_default", argNames: []);
+
+  @override
   Future<BigInt> crateApiOpenProgressiveStream({
     required String videoId,
     required String cachePath,
@@ -712,7 +779,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(videoId, serializer);
           sse_encode_String(cachePath, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_64,
@@ -735,7 +802,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
@@ -758,7 +825,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_box_autoadd_tag_info,
@@ -885,6 +952,28 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       pitchCents: dco_decode_f_32(arr[10]),
       syncPitch: dco_decode_bool(arr[11]),
       dseeEnabled: dco_decode_bool(arr[12]),
+    );
+  }
+
+  @protected
+  EngineStats dco_decode_engine_stats(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 13) throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    return EngineStats(
+      container: dco_decode_opt_String(arr[0]),
+      codec: dco_decode_opt_String(arr[1]),
+      lossless: dco_decode_bool(arr[2]),
+      sourceSampleRate: dco_decode_u_32(arr[3]),
+      sourceChannels: dco_decode_u_16(arr[4]),
+      bitrateKbps: dco_decode_opt_box_autoadd_u_32(arr[5]),
+      outputSampleRate: dco_decode_u_32(arr[6]),
+      outputChannels: dco_decode_u_16(arr[7]),
+      deviceName: dco_decode_opt_String(arr[8]),
+      sampleFormat: dco_decode_opt_String(arr[9]),
+      ringMs: dco_decode_u_32(arr[10]),
+      trackGainDb: dco_decode_f_32(arr[11]),
+      dsp: dco_decode_dsp_settings(arr[12]),
     );
   }
 
@@ -1181,6 +1270,39 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       pitchCents: var_pitchCents,
       syncPitch: var_syncPitch,
       dseeEnabled: var_dseeEnabled,
+    );
+  }
+
+  @protected
+  EngineStats sse_decode_engine_stats(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_container = sse_decode_opt_String(deserializer);
+    var var_codec = sse_decode_opt_String(deserializer);
+    var var_lossless = sse_decode_bool(deserializer);
+    var var_sourceSampleRate = sse_decode_u_32(deserializer);
+    var var_sourceChannels = sse_decode_u_16(deserializer);
+    var var_bitrateKbps = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_outputSampleRate = sse_decode_u_32(deserializer);
+    var var_outputChannels = sse_decode_u_16(deserializer);
+    var var_deviceName = sse_decode_opt_String(deserializer);
+    var var_sampleFormat = sse_decode_opt_String(deserializer);
+    var var_ringMs = sse_decode_u_32(deserializer);
+    var var_trackGainDb = sse_decode_f_32(deserializer);
+    var var_dsp = sse_decode_dsp_settings(deserializer);
+    return EngineStats(
+      container: var_container,
+      codec: var_codec,
+      lossless: var_lossless,
+      sourceSampleRate: var_sourceSampleRate,
+      sourceChannels: var_sourceChannels,
+      bitrateKbps: var_bitrateKbps,
+      outputSampleRate: var_outputSampleRate,
+      outputChannels: var_outputChannels,
+      deviceName: var_deviceName,
+      sampleFormat: var_sampleFormat,
+      ringMs: var_ringMs,
+      trackGainDb: var_trackGainDb,
+      dsp: var_dsp,
     );
   }
 
@@ -1523,6 +1645,24 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_engine_stats(EngineStats self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_String(self.container, serializer);
+    sse_encode_opt_String(self.codec, serializer);
+    sse_encode_bool(self.lossless, serializer);
+    sse_encode_u_32(self.sourceSampleRate, serializer);
+    sse_encode_u_16(self.sourceChannels, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.bitrateKbps, serializer);
+    sse_encode_u_32(self.outputSampleRate, serializer);
+    sse_encode_u_16(self.outputChannels, serializer);
+    sse_encode_opt_String(self.deviceName, serializer);
+    sse_encode_opt_String(self.sampleFormat, serializer);
+    sse_encode_u_32(self.ringMs, serializer);
+    sse_encode_f_32(self.trackGainDb, serializer);
+    sse_encode_dsp_settings(self.dsp, serializer);
+  }
+
+  @protected
   void sse_encode_engine_status(EngineStatus self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
@@ -1827,6 +1967,12 @@ class FoucaBridgeImpl extends RustOpaque implements FoucaBridge {
   /// Sets the master volume.
   Future<void> setVolume({required double volume}) =>
       FoucaCore.instance.api.crateApiFoucaBridgeSetVolume(that: this, volume: volume);
+
+  /// The engine's current configuration.
+  ///
+  /// Everything the UI can show about how a track is playing: the decoder,
+  /// the resampler, the output device and the DSP.
+  Future<EngineStats> stats() => FoucaCore.instance.api.crateApiFoucaBridgeStats(that: this);
 
   /// The current engine status.
   Future<EngineStatus> status() => FoucaCore.instance.api.crateApiFoucaBridgeStatus(that: this);

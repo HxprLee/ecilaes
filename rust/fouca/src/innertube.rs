@@ -158,6 +158,7 @@ pub struct StreamInfo {
     pub headers: HashMap<String, String>,
     /// `AAC` or `Opus`.
     pub codec: String,
+    /// The encoded bitrate in bits per second, as YouTube reports it.
     pub bitrate: Option<i64>,
     /// The boost YouTube applied to the encoded audio, in dB.
     ///
@@ -175,6 +176,14 @@ pub struct StreamInfo {
 }
 
 impl StreamInfo {
+    /// The encoded bitrate in kbps, rounded, for display.
+    ///
+    /// YouTube reports bits per second, so this is the only place the unit
+    /// is converted.
+    pub fn bitrate_kbps(&self) -> Option<u32> {
+        self.bitrate.map(|b| ((b.max(0) as u64 + 500) / 1000) as u32)
+    }
+
     /// Whether the link is still good.
     pub fn is_fresh(&self) -> bool {
         let now = SystemTime::now()
@@ -589,6 +598,8 @@ mod tests {
         let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
         assert_eq!(info.codec, "AAC");
         assert_eq!(info.url, "https://example.test/aac");
+        // YouTube reports bits per second; the display unit is kbps.
+        assert_eq!(info.bitrate_kbps(), Some(128));
     }
 
     /// The picker has to take the *highest* AAC bitrate.

@@ -288,13 +288,11 @@ class MyAudioHandler extends BaseAudioHandler {
       audioSignal.advanceRadioSeed(current.id.substring(3));
     }
 
-    if (_repeatMode == AudioServiceRepeatMode.one) {
-      final engine = _engine;
-      if (engine != null) {
-        engine.seek(Duration.zero);
-        engine.play();
-      }
-    } else if (_repeatMode == AudioServiceRepeatMode.none && _isAtEnd) {
+    // Repeat-one reopens the same index (see _getNextIndex), repeat-all
+    // advances and wraps. Both go through _playCurrent, which reloads the
+    // source: after the track ended the engine has no current track left, so
+    // a seek/play pair would have nothing to act on and the song would stop.
+    if (_repeatMode == AudioServiceRepeatMode.none && _isAtEnd) {
       audioSignal.notifyPlaybackCompleted();
       stop();
     } else {

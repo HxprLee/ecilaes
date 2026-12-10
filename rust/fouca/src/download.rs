@@ -110,6 +110,13 @@ pub struct CacheWriter {
     /// sidecar the same track would play 6 dB louder from the cache than
     /// it does while it is downloading.
     loudness_db: Option<f64>,
+    /// The encoded bitrate, in kbps.
+    ///
+    /// It travels next to the cached file for the same reason as the
+    /// loudness: a cache hit goes through the file path, where the player
+    /// answer is gone and the tagless `.audio` file carries no bitrate of
+    /// its own to read.
+    bitrate_kbps: Option<u32>,
 }
 
 impl CacheWriter {
@@ -123,12 +130,18 @@ impl CacheWriter {
             writer: BufWriter::new(File::create(&part_path)?),
             final_path: path.to_path_buf(),
             loudness_db: None,
+            bitrate_kbps: None,
         })
     }
 
     /// Remembers the boost YouTube applied to the encoded audio.
     pub fn set_loudness_db(&mut self, loudness_db: Option<f64>) {
         self.loudness_db = loudness_db;
+    }
+
+    /// Remembers the encoded bitrate.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: Option<u32>) {
+        self.bitrate_kbps = bitrate_kbps;
     }
 
     fn write(&mut self, chunk: &[u8]) -> bool {
@@ -141,6 +154,7 @@ impl CacheWriter {
         let part_path = self.final_path.with_extension("part");
         let _ = std::fs::rename(&part_path, &self.final_path);
         self.write_loudness_sidecar();
+        self.write_bitrate_sidecar();
     }
 
     /// Writes the loudness next to the cached file.
@@ -164,9 +178,25 @@ impl CacheWriter {
         }
     }
 
+    /// Writes the bitrate next to the cached file.
+    ///
+    /// Same plain-text sidecar as the loudness, so a cache hit can report
+    /// the bitrate the stream had when it was downloaded.
+    fn write_bitrate_sidecar(&self) {
+        let Some(bitrate_kbps) = self.bitrate_kbps else {
+            return;
+        };
+        let path = bitrate_sidecar_path(&self.final_path);
+        if let Err(e) = std::fs::write(&path, format!("{bitrate_kbps}\n")) {
+            eprintln!(
+                "fouca: could not write the bitrate sidecar {}: {e}",
+                path.display()
+            );
+        }
+    }
+
     /// Throws the half-written file away.
-    fn abort(&mut self) {
-        let part_path = self.final_path.with_extension("part");
+    fn abort(&mut self) {        let part_path = self.final_path.with_extension("part");
         let _ = std::fs::remove_file(part_path);
     }
 }
@@ -193,6 +223,25 @@ pub fn read_loudness_sidecar(audio_path: &std::path::Path) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// The path of the bitrate sidecar that belongs to a cached audio file.
+pub fn bitrate_sidecar_path(audio_path: &std::path::Path) -> std::path::PathBuf {
+    audio_path.with_extension("bitrate")
+}
+
+/// Reads the bitrate that was saved next to a cached audio file.
+///
+/// Returns `None` when there is no sidecar or it cannot be read, so a
+/// missing sidecar means "unknown bitrate", not a failure.
+pub fn read_bitrate_sidecar(audio_path: &std::path::Path) -> Option<u32> {
+    let path = bitrate_sidecar_path(audio_path);
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|v| *v > 0)
+}
+
 /// The whole song, a chunk at a time, into the buffer the decoder reads
 /// from.
 pub async fn download(
@@ -211,6 +260,7 @@ pub async fn download(
     // undo it when the cached track is played back.
     if let Some(writer) = cache.as_mut() {
         writer.set_loudness_db(info.loudness_db);
+        writer.set_bitrate_kbps(info.bitrate_kbps());
     }
 
     loop {
@@ -428,6 +478,49 @@ mod tests {
                 read_loudness_sidecar(&audio),
                 None,
                 "the sidecar {content:?} must read as no correction"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bitrate has to survive the trip to the disk and back.
+    #[test]
+    fn the_bitrate_survives_a_cache_round_trip() {
+        let dir = std::env::temp_dir().join("fouca_bitrate_sidecar_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        std::fs::write(&audio, b"not really audio").expect("the file should write");
+
+        let mut writer = CacheWriter::create(&audio).expect("the writer should open");
+        writer.set_bitrate_kbps(Some(131));
+        writer.finish();
+
+        assert_eq!(
+            read_bitrate_sidecar(&audio),
+            Some(131),
+            "the bitrate must be readable next to the cached file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing or broken bitrate sidecar reads as unknown.
+    #[test]
+    fn a_broken_bitrate_sidecar_reads_as_none() {
+        let dir = std::env::temp_dir().join("fouca_bitrate_broken_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        std::fs::write(&audio, b"not really audio").expect("the file should write");
+
+        assert_eq!(read_bitrate_sidecar(&audio), None, "no sidecar");
+
+        for content in ["", "   ", "not a number", "-5", "0"] {
+            std::fs::write(bitrate_sidecar_path(&audio), content).expect("the sidecar should write");
+            assert_eq!(
+                read_bitrate_sidecar(&audio),
+                None,
+                "the sidecar {content:?} must read as unknown"
             );
         }
 

@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 export 'edit_metadata_dialog.dart';
+export 'playback_info_dialog.dart';
 export 'playback_speed_dialog.dart';
 export 'playlist_dialogs.dart';
 export 'sleep_timer_dialog.dart';

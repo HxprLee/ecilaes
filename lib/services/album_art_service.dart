@@ -76,14 +76,17 @@ class AlbumArtService {
   /// single-per-file libraries tag the album with the artist name; in both
   /// cases fall back to the title — otherwise every song by the same artist
   /// would share the first cover.
+  ///
+  /// The key carries which of the two it used, so an album-less track cannot
+  /// collide with a real release whose album happens to equal its title.
   String _cacheKey(String artist, String album, String songTitle) {
-    final normalizedArtist = artist.trim();
-    var normalizedAlbum = album.trim();
-    if (normalizedAlbum.isEmpty ||
-        normalizedAlbum.toLowerCase() == normalizedArtist.toLowerCase()) {
-      normalizedAlbum = songTitle.trim();
-    }
-    return '${normalizedArtist.toLowerCase()} - ${normalizedAlbum.toLowerCase()}';
+    final normalizedArtist = artist.trim().toLowerCase();
+    final normalizedAlbum = album.trim();
+    final byTitle = normalizedAlbum.isEmpty ||
+        normalizedAlbum.toLowerCase() == normalizedArtist;
+    final normalizedRelease =
+        (byTitle ? songTitle : normalizedAlbum).trim().toLowerCase();
+    return '${byTitle ? 't' : 'a'}:$normalizedArtist - $normalizedRelease';
   }
 
   Future<String?> getAlbumArtUrl(
@@ -133,6 +136,11 @@ class AlbumArtService {
       return _client.get(url, headers: headers).timeout(requestTimeout);
     }
 
+    /// What is left of the whole lookup's budget.
+    Duration remainingBudget() => deadline.difference(DateTime.now());
+
+    // Each provider is isolated: a failure or a timeout in one of them must
+    // not end the chain, because the next one may still answer in budget.
     try {
       // Strategy 1: iTunes Search API (fast, per-release covers, no key)
       debugPrint('AlbumArtService: Trying iTunes for $artist - $songTitle');
@@ -157,7 +165,11 @@ class AlbumArtService {
           }
         }
       }
+    } catch (e) {
+      debugPrint('AlbumArtService: iTunes lookup failed: $e');
+    }
 
+    try {
       // Strategy 2: Deezer (Alternative)
       debugPrint(
         'AlbumArtService: iTunes failed, trying Deezer for $artist - $songTitle',
@@ -184,23 +196,30 @@ class AlbumArtService {
           }
         }
       }
+    } catch (e) {
+      debugPrint('AlbumArtService: Deezer lookup failed: $e');
+    }
 
-      // Optional provider-specific lookup, inserted before MusicBrainz:
-      // MusicBrainz is slow and frequently rate-limited, so a caller that
-      // knows a better source (e.g. YouTube Music) should get there first.
-      if (fallback != null) {
-        try {
-          final extra = (await fallback())?.trim();
-          if (extra != null && extra.isNotEmpty) {
-            _urlCache.put(cacheKey, extra);
-            debugPrint('AlbumArtService: Found artwork via fallback: $extra');
-            return extra;
-          }
-        } catch (e) {
-          debugPrint('AlbumArtService: fallback lookup failed: $e');
+    // Optional provider-specific lookup, inserted before MusicBrainz:
+    // MusicBrainz is slow and frequently rate-limited, so a caller that
+    // knows a better source (e.g. YouTube Music) should get there first.
+    // It shares the one deadline: earlier requests have already spent part
+    // of it.
+    final fallbackBudget = remainingBudget();
+    if (fallback != null && fallbackBudget > Duration.zero) {
+      try {
+        final extra = (await fallback().timeout(fallbackBudget))?.trim();
+        if (extra != null && extra.isNotEmpty) {
+          _urlCache.put(cacheKey, extra);
+          debugPrint('AlbumArtService: Found artwork via fallback: $extra');
+          return extra;
         }
+      } catch (e) {
+        debugPrint('AlbumArtService: fallback lookup failed: $e');
       }
+    }
 
+    try {
       debugPrint('AlbumArtService: Trying MusicBrainz for $artist - $album');
 
       // Strategy 3: MusicBrainz (Last resort)
@@ -211,6 +230,9 @@ class AlbumArtService {
       ];
 
       for (final queryText in searchStrategies) {
+        // Out of budget: the remaining strategies cannot run.
+        if (remainingBudget() <= Duration.zero) break;
+
         final query = Uri.encodeComponent(queryText);
         final searchUrl = Uri.parse(
           'https://musicbrainz.org/ws/2/release/?query=$query&fmt=json',
@@ -267,7 +289,14 @@ class AlbumArtService {
             }
           }
         }
-        await Future.delayed(const Duration(milliseconds: 500));
+        // Be polite between strategies, but never wait past the deadline.
+        final wait = remainingBudget();
+        if (wait <= Duration.zero) break;
+        await Future.delayed(
+          wait < const Duration(milliseconds: 500)
+              ? wait
+              : const Duration(milliseconds: 500),
+        );
       }
     } catch (e) {
       debugPrint('AlbumArtService: Error fetching artwork: $e');

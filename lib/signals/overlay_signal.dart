@@ -29,6 +29,7 @@ enum ActiveOverlay {
   songActions,
   queue,
   lyrics,
+  playbackInfo,
 
   // Modal dialogs.
   sleepTimer,

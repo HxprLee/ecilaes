@@ -332,14 +332,22 @@ impl DspChain {
         if self.params.dsee_enabled == self.dsee_last_enabled {
             return;
         }
+        let was_enabled = self.dsee_last_enabled;
         self.dsee_last_enabled = self.params.dsee_enabled;
         if self.params.dsee_enabled {
             crate::flog!(1, "dsee: enabling at {:.0} Hz", self.sample_rate);
-            if self.dsee.is_none() {
-                self.dsee = Some(DseeHx::new(
-                    self.sample_rate.round() as u32,
-                    self.channels,
-                ));
+            match self.dsee.as_mut() {
+                // Re-enabling: the stage was bypassed, so it did not advance
+                // and its queue still holds audio from before the disable.
+                // Splicing that in would be a jump backwards, so start clean.
+                Some(d) if !was_enabled => d.reset(),
+                Some(_) => {}
+                None => {
+                    self.dsee = Some(DseeHx::new(
+                        self.sample_rate.round() as u32,
+                        self.channels,
+                    ))
+                }
             }
         } else {
             crate::flog!(1, "dsee: disabled (bypassed, state kept)");
@@ -424,6 +432,18 @@ impl DspChain {
         } else {
             None
         };
+    }
+
+    /// How many frames the chain delays its input by.
+    ///
+    /// Only DSEE introduces latency (its overlap-add queue); every other
+    /// stage is zero-delay. The caller feeds this many frames of silence at
+    /// end of stream so the tail is not dropped.
+    pub fn latency_frames(&self) -> usize {
+        match self.dsee.as_ref() {
+            Some(d) if self.params.dsee_enabled => d.latency_frames(),
+            _ => 0,
+        }
     }
 
     /// Clears all filter state (used on seek).
@@ -723,6 +743,32 @@ mod tests {
         for (a, b) in data.iter().zip(original.iter()) {
             assert!((a - b).abs() < 1e-6, "dsee off changed the signal");
         }
+    }
+
+    #[test]
+    fn dsee_reenable_starts_from_clean_state() {
+        let sr = 44100.0;
+        let mut chain = DspChain::new(sr, 2);
+        let mut on = chain.params();
+        on.dsee_enabled = true;
+        chain.set_params(on);
+        chain.process_interleaved(&mut sine(1000.0, sr, 4096, 2));
+
+        // Leave audio queued in the stage, then disable it.
+        let mut off = chain.params();
+        off.dsee_enabled = false;
+        chain.set_params(off);
+        let mut data = sine(1000.0, sr, 512, 2);
+        chain.process_interleaved(&mut data);
+
+        // Re-enabling must not splice the pre-disable queue back in.
+        chain.set_params(on);
+        assert!(chain.dsee.is_some());
+        let mut after = vec![0.5f32; 512 * 2];
+        chain.process_interleaved(&mut after);
+        // A clean stage is primed with silence: the first hop of output is
+        // the input's own dry path, with no stale tail on top.
+        assert!(after.iter().all(|s| s.abs() <= 0.75), "a stale tail leaked in");
     }
 
     #[test]

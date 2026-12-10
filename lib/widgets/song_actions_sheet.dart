@@ -28,6 +28,7 @@ import '../services/share_intent_service.dart';
 import 'dialogs/playlist_dialogs.dart';
 import 'components/app_toast.dart';
 import 'dialogs/song_info_dialog.dart';
+import 'dialogs/playback_info_dialog.dart';
 import 'dialogs/edit_metadata_dialog.dart';
 import 'dialogs/sleep_timer_dialog.dart';
 import 'dialogs/playback_speed_dialog.dart';
@@ -387,6 +388,12 @@ ActionInfo? _getActionInfo(String id) {
         icon: Icons.info_outline,
         label: 'Song info',
         onTap: (context, song, _) => showSongInfoDialog(context, song),
+      );
+    case 'playback_info':
+      return ActionInfo(
+        icon: Icons.graphic_eq,
+        label: 'Playback info',
+        onTap: (context, song, _) => showPlaybackInfoSheet(context),
       );
     case 'edit_metadata':
       return ActionInfo(

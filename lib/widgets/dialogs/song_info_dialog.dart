@@ -20,85 +20,82 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import '../../models/song.dart';
 import '../../models/song_extensions.dart';
 import '../../signals/overlay_signal.dart';
-import '../components/app_dialog.dart';
+import '../components/flyout_sheet.dart';
 import 'edit_metadata_dialog.dart';
 
 void showSongInfoDialog(BuildContext context, Song song) {
   overlaySignal.push(ActiveOverlay.songInfo);
 
-  showGeneralDialog(
+  showModalBottomSheet(
     context: context,
-    barrierDismissible: true,
-    barrierLabel: 'Dismiss',
-    barrierColor: Colors.black54,
-    transitionDuration: const Duration(milliseconds: 150),
-    pageBuilder: (context, animation, secondaryAnimation) {
-      return Align(
-        alignment: Alignment.center,
-        child: Material(
-          color: Colors.transparent,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(context).size.height * 0.8,
-            ),
-            child: AppDialog(
-              titleIcon: Icon(
-                Icons.info_outline,
-                color: Theme.of(context).colorScheme.secondary,
-                size: 24,
-              ),
-              title: 'Song info',
-              maxWidth: 440,
-              trailing: song.isYt
-                  ? null
-                  : IconButton(
-                      icon: Icon(
-                        Icons.edit_outlined,
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.secondary.withValues(alpha: 0.6),
-                        size: 14,
-                      ),
-                      tooltip: 'Edit info',
-                      onPressed: () {
-                        overlaySignal.pop(ActiveOverlay.songInfo);
-                        Navigator.pop(context);
-                        EditMetadataDialog.show(context, song: song);
-                      },
-                    ),
-              trailingWidth: 0,
-              content: SizedBox(
-                height: 400,
-                child: _SongInfoContent(song: song),
-              ),
-              actions: [
-                OutlinedButton(
-                  onPressed: () {
-                    overlaySignal.pop(ActiveOverlay.songInfo);
-                    Navigator.pop(context);
-                  },
-                  style: OutlinedButton.styleFrom(
-                    side: BorderSide(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.secondary.withValues(alpha: 0.2),
-                    ),
-                    shape: const StadiumBorder(),
-                  ),
-                  child: Text(
-                    'Close',
-                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
+    backgroundColor: Colors.transparent,
+    barrierColor: Colors.black.withValues(alpha: 0.3),
+    isScrollControlled: true,
+    useRootNavigator: true,
+    sheetAnimationStyle: AnimationStyle(
+      curve: const Cubic(0.68, 0.01, 0.55, 0.99),
+      duration: const Duration(milliseconds: 500),
+    ),
+    builder: (context) => _SongInfoSheet(song: song, hostContext: context),
+  ).whenComplete(() => overlaySignal.pop(ActiveOverlay.songInfo));
+}
+
+class _SongInfoSheet extends StatelessWidget {
+  final Song song;
+
+  /// The context that opened the sheet, still alive after the sheet pops.
+  final BuildContext hostContext;
+
+  const _SongInfoSheet({required this.song, required this.hostContext});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return FlyoutSheet(
+      mainAxisSize: MainAxisSize.max,
+      safeAreaTop: true,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 8, 16, 12),
+            child: Row(
+              children: [
+                Text(
+                  'Song info',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: colorScheme.secondary,
                   ),
                 ),
+                const Spacer(),
+                if (!song.isYt)
+                  IconButton(
+                    icon: Icon(
+                      Icons.edit_outlined,
+                      color: colorScheme.secondary.withValues(alpha: 0.6),
+                      size: 18,
+                    ),
+                    tooltip: 'Edit info',
+                    onPressed: () {
+                      Navigator.pop(context);
+                      EditMetadataDialog.show(hostContext, song: song);
+                    },
+                  ),
               ],
             ),
           ),
-        ),
-      );
-    },
-  );
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+              child: _SongInfoContent(song: song),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _SongInfoContent extends StatelessWidget {
@@ -149,12 +146,16 @@ class _SongInfoContent extends StatelessWidget {
             final secs = (d.inSeconds % 60).toString().padLeft(2, '0');
             info['Duration'] = '$mins:$secs';
           }
-          if (metadata.bitrate != null) {
-            info['Bitrate'] = '${(metadata.bitrate! / 1000).round()} kbps';
-          }
         } catch (e) {
           info['Error'] = 'Could not read detailed metadata';
         }
+      }
+
+      // The library scan's bitrate, from lofty via fouca. The reader above
+      // derives FLAC's from bit depth × sample rate (one uncompressed
+      // channel), which disagrees with the real stream bitrate.
+      if (song.bitrate != null) {
+        info['Bitrate'] = '${song.bitrate} kbps';
       }
     }
 
@@ -167,8 +168,9 @@ class _SongInfoContent extends StatelessWidget {
       future: _fetchInfo(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(
-            child: CircularProgressIndicator(),
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 48),
+            child: Center(child: CircularProgressIndicator()),
           );
         }
         if (snapshot.hasError || !snapshot.hasData) {
@@ -181,47 +183,60 @@ class _SongInfoContent extends StatelessWidget {
           );
         }
 
-        final info = snapshot.data!;
-        return ListView.builder(
-          shrinkWrap: true,
-          padding: const EdgeInsets.only(bottom: 8),
-          itemCount: info.length,
-          itemBuilder: (context, index) {
-            final key = info.keys.elementAt(index);
-            final val = info.values.elementAt(index);
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (index > 0)
+        final theme = Theme.of(context);
+        final colorScheme = theme.colorScheme;
+        final entries = snapshot.data!.entries.toList();
+
+        return Container(
+          decoration: BoxDecoration(
+            color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: colorScheme.secondary.withValues(alpha: 0.1),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < entries.length; i++) ...[
+                if (i > 0)
                   Divider(
-                    color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.1),
                     height: 1,
+                    color: colorScheme.secondary.withValues(alpha: 0.07),
                   ),
                 Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Column(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        key,
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: Theme.of(context).colorScheme.secondary.withValues(alpha: 0.5),
+                      SizedBox(
+                        width: 110,
+                        child: Text(
+                          entries[i].key,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colorScheme.secondary.withValues(alpha: 0.5),
+                          ),
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      SelectableText(
-                        val,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: Theme.of(context).colorScheme.secondary,
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SelectableText(
+                          entries[i].value,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colorScheme.secondary,
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
               ],
-            );
-          },
+            ],
+          ),
         );
       },
     );

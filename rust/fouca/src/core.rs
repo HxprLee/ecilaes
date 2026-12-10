@@ -300,6 +300,61 @@ enum Command {
     Shutdown,
 }
 
+/// A snapshot of how the engine is playing.
+///
+/// The worker fills this in as it loads tracks and opens the output, so the
+/// Dart side can report what is really happening instead of what was
+/// requested.
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    /// The container the decoder read ("MP4", "FLAC", ...).
+    pub container: Option<String>,
+    /// The codec the decoder used ("AAC", "MP3", ...).
+    pub codec: Option<String>,
+    /// Whether the codec is lossless.
+    pub lossless: bool,
+    /// The rate the decoder produces, before resampling.
+    pub source_sample_rate: u32,
+    /// The channel count the decoder produces.
+    pub source_channels: u16,
+    /// The encoded bitrate, when it is known.
+    pub bitrate_kbps: Option<u32>,
+    /// The rate the device was opened at.
+    pub output_sample_rate: u32,
+    /// The channel count the device was opened with.
+    pub output_channels: u16,
+    /// The name of the output device.
+    pub device_name: Option<String>,
+    /// The sample format the device was opened with ("F32", "I16", "U16").
+    pub sample_format: Option<String>,
+    /// How much audio is queued ahead of the device, in milliseconds.
+    pub ring_ms: u32,
+    /// The gain correction applied to this track, in dB.
+    pub track_gain_db: f32,
+    /// The DSP parameters currently in effect.
+    pub dsp: DspParams,
+}
+
+impl Stats {
+    /// Forgets the track, keeping what the output and the DSP are set to.
+    fn clear_track(&mut self) {
+        self.container = None;
+        self.codec = None;
+        self.lossless = false;
+        self.source_sample_rate = 0;
+        self.source_channels = 0;
+        self.bitrate_kbps = None;
+        self.track_gain_db = 0.0;
+    }
+}
+
+/// Updates the published stats, ignoring a poisoned lock.
+fn publish(stats: &Mutex<Stats>, update: impl FnOnce(&mut Stats)) {
+    if let Ok(mut stats) = stats.lock() {
+        update(&mut stats);
+    }
+}
+
 /// Shared handle the Dart-facing API talks to.
 pub struct FoucaEngine {
     tx: Sender<Command>,
@@ -308,6 +363,7 @@ pub struct FoucaEngine {
     position_ms: Arc<AtomicU64>,
     duration_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    stats: Arc<Mutex<Stats>>,
     worker: Option<std::thread::JoinHandle<()>>,
     event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
 }
@@ -332,6 +388,7 @@ impl FoucaEngine {
         let position_ms = Arc::new(AtomicU64::new(0));
         let duration_ms = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(true));
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>> =
             Arc::new(Mutex::new(None));
 
@@ -340,6 +397,7 @@ impl FoucaEngine {
         let worker_position = Arc::clone(&position_ms);
         let worker_duration = Arc::clone(&duration_ms);
         let worker_running = Arc::clone(&running);
+        let worker_stats = Arc::clone(&stats);
         let worker_hook = Arc::clone(&event_hook);
 
         let worker = std::thread::Builder::new()
@@ -352,6 +410,7 @@ impl FoucaEngine {
                     worker_position,
                     worker_duration,
                     worker_running,
+                    worker_stats,
                     worker_hook,
                 );
             })?;
@@ -363,9 +422,15 @@ impl FoucaEngine {
             position_ms,
             duration_ms,
             running,
+            stats,
             worker: Some(worker),
             event_hook,
         })
+    }
+
+    /// The engine's current configuration.
+    pub fn stats(&self) -> Stats {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// Registers a callback invoked for every engine event.
@@ -497,6 +562,7 @@ struct Worker {
     position_ms: Arc<AtomicU64>,
     duration_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    stats: Arc<Mutex<Stats>>,
     event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
 }
 
@@ -528,6 +594,7 @@ fn worker_loop(
     position_ms: Arc<AtomicU64>,
     duration_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    stats: Arc<Mutex<Stats>>,
     event_hook: Arc<Mutex<Option<Box<dyn Fn(AudioEvent) + Send>>>>,
 ) {
     let worker = Worker {
@@ -536,6 +603,7 @@ fn worker_loop(
         position_ms,
         duration_ms,
         running,
+        stats,
         event_hook,
     };
 
@@ -575,7 +643,14 @@ fn worker_loop(
                 // The next track is opened now, so it is ready when the
                 // current one runs out.
                 match DecodeSession::open(&path) {
-                    Ok(s) => mixer.queued = Some(s),
+                    Ok(mut s) => {
+                        // Opened with defaults: give it the live params now,
+                        // or it would start a crossfade with the wrong EQ.
+                        s.set_speed(dsp_params.speed);
+                        s.set_pitch(dsp_params.pitch_cents);
+                        s.set_dsp_params(dsp_params);
+                        mixer.queued = Some(s);
+                    }
                     Err(e) => worker.emit(AudioEvent::Error(format!("{e}"))),
                 }
             }
@@ -611,6 +686,7 @@ fn worker_loop(
                 output.as_mut().map(|o| o.pause());
                 mixer = Mixer::new();
                 worker.position_ms.store(0, Ordering::Relaxed);
+                publish(&worker.stats, Stats::clear_track);
                 worker.set_state(EngineState::Idle);
             }
             Ok(Command::Seek(ms)) => {
@@ -640,31 +716,25 @@ fn worker_loop(
                     dsp_params.speed,
                     dsp_params.pitch_cents
                 );
-                if let Some(track) = mixer.current.as_mut() {
-                    track.session.set_dsp_params(dsp_params);
-                }
+                mixer.apply_params(dsp_params);
+                publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetVolume(v)) => {
                 dsp_params.volume = v;
-                if let Some(track) = mixer.current.as_mut() {
-                    track.session.set_dsp_params(dsp_params);
-                }
+                mixer.apply_params(dsp_params);
+                publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetSpeed(speed)) => {
                 dsp_params.speed = speed;
-                if let Some(track) = mixer.current.as_mut() {
-                    track.session.set_speed(speed);
-                    // The speed changes the pitch when sync is on, so the
-                    // chain has to be told about the new speed.
-                    track.session.set_dsp_params(dsp_params);
-                }
+                // The speed changes the pitch when sync is on, so the
+                // chain has to be told about the new speed too.
+                mixer.apply_params(dsp_params);
+                publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetPitch(cents)) => {
                 dsp_params.pitch_cents = cents;
-                if let Some(track) = mixer.current.as_mut() {
-                    track.session.set_pitch(cents);
-                    track.session.set_dsp_params(dsp_params);
-                }
+                mixer.apply_params(dsp_params);
+                publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetPlaybackParams {
                 speed,
@@ -677,11 +747,8 @@ fn worker_loop(
                 dsp_params.pitch_cents = pitch_cents;
                 dsp_params.sync_pitch = sync_pitch;
 
-                if let Some(track) = mixer.current.as_mut() {
-                    track.session.set_speed(speed);
-                    track.session.set_pitch(pitch_cents);
-                    track.session.set_dsp_params(dsp_params);
-                }
+                mixer.apply_params(dsp_params);
+                publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::Shutdown) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -705,6 +772,7 @@ fn worker_loop(
             output = None;
             match OutputStream::open() {
                 Ok(mut stream) => {
+                    publish(&worker.stats, |s| stream.describe(s));
                     // The playhead continues where it was.
                     stream.rebase_played_frames(position);
                     output = Some(stream);
@@ -838,7 +906,10 @@ fn load_source(
 
     if output.is_none() {
         match OutputStream::open() {
-            Ok(stream) => *output = Some(stream),
+            Ok(stream) => {
+                publish(&worker.stats, |s| stream.describe(s));
+                *output = Some(stream);
+            }
             Err(e) => {
                 worker.set_state(EngineState::Error);
                 worker.emit(AudioEvent::Error(format!(
@@ -866,6 +937,31 @@ fn load_source(
             );
 
             new_session.set_dsp_params(dsp_params);
+            publish(&worker.stats, |s| {
+                s.container = Some(new_session.container.clone());
+                s.codec = Some(new_session.codec.clone());
+                s.lossless = new_session.lossless;
+                s.source_sample_rate = new_session.sample_rate;
+                s.source_channels = new_session.channels;
+                s.bitrate_kbps = new_session
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.bitrate_kbps)
+                    .or_else(|| match &new_session.source {
+                        // A stream has no tags, so its bitrate came from
+                        // the resolver instead.
+                        SourceKind::Stream(id) => {
+                            crate::stream::get(*id).and_then(|b| b.bitrate_kbps())
+                        }
+                        // A cached stream is a tagless file: the bitrate
+                        // travels next to it, like the loudness.
+                        SourceKind::File(path) => crate::download::read_bitrate_sidecar(
+                            std::path::Path::new(path),
+                        ),
+                    });
+                s.track_gain_db = new_session.track_gain_db;
+                s.dsp = new_session.dsp_params();
+            });
             // A new track starts from zero, and anything the previous track
             // left in the ring has to go, or the new track would start on
             // the old one's samples.
@@ -1016,6 +1112,10 @@ struct OutputStream {
     lost: Arc<AtomicBool>,
     channels: u16,
     sample_rate: u32,
+    /// The sample format the device was opened with.
+    ///
+    /// Kept so the engine can report what the output really is.
+    sample_format: cpal::SampleFormat,
     /// The device this output was opened on, so a change of the system's
     /// default output can be noticed.
     device: Option<cpal::Device>,
@@ -1256,11 +1356,24 @@ impl OutputStream {
             lost: cb_lost,
             channels,
             sample_rate,
+            sample_format: chosen.sample_format(),
             device: Some(device.clone()),
             switch_at: cb_switch_at,
             switched: cb_switched,
             produced_frames: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Records what this output was opened with into [stats].
+    ///
+    /// The device only reports its name here, so a rebuilt output keeps the
+    /// Dart side honest about where the sound is going.
+    fn describe(&self, stats: &mut Stats) {
+        stats.output_sample_rate = self.sample_rate;
+        stats.output_channels = self.channels;
+        stats.device_name = self.device.as_ref().and_then(|d| d.name().ok());
+        stats.sample_format = Some(format!("{:?}", self.sample_format));
+        stats.ring_ms = (RING_SECONDS * 1000.0) as u32;
     }
 
     /// Rebases the played-frame counter onto a new playhead position.
@@ -1450,6 +1563,28 @@ impl OutputStream {
         let mut samples = vec![0.0f32; decode_frames * track.session.channels as usize];
         let decoded = track.session.decode_next(&mut samples)?;
         if decoded == 0 {
+            // The DSP chain delays its output (DSEE's overlap-add queue), so
+            // feed it exactly its latency in silence: that pushes the last
+            // real frames out, and nothing past the source's final frame is
+            // emitted. This runs at the source rate, before the resampler,
+            // so it behaves the same whether the rates match or not.
+            let latency = track.session.dsp_latency_frames();
+            if latency > 0 {
+                let channels = track.session.channels as usize;
+                let mut drain = vec![0.0f32; latency * channels];
+                track.session.process(&mut drain);
+                let drained = if track.session.sample_rate != self.sample_rate {
+                    track.session.resample(&drain, self.sample_rate)
+                } else {
+                    drain
+                };
+                self.push_samples(&remap_channels(
+                    &drained,
+                    track.session.channels as usize,
+                    self.channels as usize,
+                ));
+            }
+
             // The source is exhausted. Flush whatever the resampler is
             // still holding so the last frames are not dropped.
             if track.session.sample_rate != self.sample_rate {
@@ -1715,6 +1850,27 @@ impl Mixer {
             switch_at: u64::MAX,
         }
     }
+
+    /// Applies the live playback parameters to every session this mixer
+    /// holds, including a track that has not started yet.
+    ///
+    /// A queued session is opened ahead of time with default parameters, so
+    /// without this a crossfade or gapless switch would briefly play the next
+    /// track with the wrong EQ, volume, speed and pitch.
+    fn apply_params(&mut self, params: DspParams) {
+        for session in self
+            .current
+            .as_mut()
+            .map(|t| &mut t.session)
+            .into_iter()
+            .chain(self.queued.as_mut())
+            .chain(self.fade_next.as_mut())
+        {
+            session.set_speed(params.speed);
+            session.set_pitch(params.pitch_cents);
+            session.set_dsp_params(params);
+        }
+    }
 }
 
 /// A decoding session: the symphonia decoder plus the DSP chain.
@@ -1724,6 +1880,19 @@ pub struct DecodeSession {
     track_id: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    /// The container the decoder read, as far as it can be named.
+    ///
+    /// The reader does not report its own type, so a file is named by its
+    /// extension and a stream (which is always fragmented MP4 from the
+    /// resolver) is left unnamed.
+    pub container: String,
+    /// The codec the decoder is using.
+    pub codec: String,
+    /// Whether the codec is lossless.
+    ///
+    /// Kept so the DSP chain can bypass restoration: a lossless source has
+    /// nothing to restore.
+    pub lossless: bool,
     pub duration_ms: u64,
     pub position_ms: u64,
     /// The number of source frames consumed so far. Drives the playhead.
@@ -1786,6 +1955,80 @@ pub struct DecodeSession {
     /// the track at exactly -14.0 LUFS. Adding it instead drove the peak
     /// to +8.7 dBFS and hard-clipped the samples that crossed full scale.
     track_gain_db: f32,
+}
+
+/// The container a source is in, as far as it can be named.
+///
+/// The format reader does not report its own type, so a file is named by
+/// its extension. A stream comes from the resolver, which only ever hands
+/// out fragmented MP4.
+fn container_name(source: &SourceKind) -> String {
+    match source {
+        SourceKind::File(path) => std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_uppercase())
+            .unwrap_or_default(),
+        SourceKind::Stream(_) => "MP4".to_string(),
+    }
+}
+
+/// The DSP parameters a session should really run with.
+///
+/// Restoration is for what a lossy codec threw away, so it is forced off
+/// for a lossless source. Keeping this in one place means the load path,
+/// a crossfade partner and a live settings push all agree.
+fn effective_dsp(mut params: DspParams, lossless: bool) -> DspParams {
+    if lossless {
+        params.dsee_enabled = false;
+    }
+    params
+}
+
+/// Whether a codec is lossless.
+///
+/// Restoration (DSEE HX) is for what a lossy codec threw away, so a
+/// lossless source has nothing to restore. PCM is a whole family of
+/// constants (WAV, AIFF and raw PCM), so the registry's short name is the
+/// one place that knows them all.
+fn is_lossless(codec: symphonia::core::codecs::CodecType) -> bool {
+    use symphonia::core::codecs::*;
+
+    matches!(
+        codec,
+        CODEC_TYPE_FLAC
+            | CODEC_TYPE_ALAC
+            | CODEC_TYPE_WAVPACK
+            | CODEC_TYPE_MONKEYS_AUDIO
+            | CODEC_TYPE_TTA
+    ) || symphonia::default::get_codecs()
+        .get_codec(codec)
+        .map(|d| d.short_name.starts_with("pcm_"))
+        .unwrap_or(false)
+}
+
+/// The codec a `CodecType` stands for.
+///
+/// symphonia only prints the raw id, which tells a reader nothing, so the
+/// codecs the engine can actually decode are named here.
+fn codec_name(codec: symphonia::core::codecs::CodecType) -> String {
+    use symphonia::core::codecs::*;
+
+    let name = match codec {
+        CODEC_TYPE_AAC => "AAC",
+        CODEC_TYPE_MP3 => "MP3",
+        CODEC_TYPE_MP2 => "MP2",
+        CODEC_TYPE_MP1 => "MP1",
+        CODEC_TYPE_FLAC => "FLAC",
+        CODEC_TYPE_VORBIS => "Vorbis",
+        CODEC_TYPE_OPUS => "Opus",
+        CODEC_TYPE_ALAC => "ALAC",
+        CODEC_TYPE_WAVPACK => "WavPack",
+        CODEC_TYPE_WMA => "WMA",
+        CODEC_TYPE_EAC3 => "EAC3",
+        _ => return format!("{codec}"),
+    };
+    name.to_string()
 }
 
 /// Converts interleaved samples from one channel layout into another.
@@ -1941,6 +2184,9 @@ impl DecodeSession {
 
         let sample_rate = resolve_sample_rate(&track.codec_params, decoder.as_ref())?;
         let channels = resolve_channels(&track.codec_params, decoder.as_ref())?;
+        let container = container_name(source);
+        let codec = codec_name(track.codec_params.codec);
+        let lossless = is_lossless(track.codec_params.codec);
 
         let duration_ms = match (track.codec_params.time_base, track.codec_params.n_frames) {
             (Some(tb), Some(frames)) => {
@@ -1987,6 +2233,9 @@ impl DecodeSession {
             track_id,
             sample_rate,
             channels,
+            container,
+            codec,
+            lossless,
             duration_ms,
             position_ms: 0,
             frames_consumed: 0,
@@ -2047,8 +2296,25 @@ impl DecodeSession {
     ///
     /// The speed has to reach the chain as well, because it decides
     /// whether the speed change also shifts the pitch.
+    ///
+    /// Restoration is bypassed for a lossless source here rather than at
+    /// the load site: every path that arms the DSP (load, queue, crossfade
+    /// partner, live settings) ends in this call.
     pub fn set_dsp_params(&mut self, params: DspParams) {
-        self.dsp.set_params(params);
+        self.dsp.set_params(effective_dsp(params, self.lossless));
+    }
+
+    /// The DSP parameters the chain is really running with.
+    pub fn dsp_params(&self) -> DspParams {
+        self.dsp.params()
+    }
+
+    /// How many frames the DSP chain delays its output by.
+    ///
+    /// The caller feeds this many frames of silence at end of stream, so the
+    /// last real frames leave the chain instead of being dropped.
+    pub fn dsp_latency_frames(&self) -> usize {
+        self.dsp.latency_frames()
     }
 
     /// Runs the processing chain over [buffer].
@@ -2439,6 +2705,95 @@ impl DecodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stats have to describe the track that is loaded.
+    ///
+    /// They are what the UI reports, so a stale container or a rate left
+    /// over from the previous track would be shown as the current one.
+    #[test]
+    fn the_stats_follow_the_loaded_track() {
+        let stats = Mutex::new(Stats::default());
+
+        publish(&stats, |s| {
+            s.container = Some("MP4".into());
+            s.codec = Some("AAC".into());
+            s.source_sample_rate = 44100;
+            s.source_channels = 2;
+            s.output_sample_rate = 48000;
+            s.output_channels = 2;
+            s.device_name = Some("Speakers".into());
+            s.sample_format = Some("F32".into());
+            s.ring_ms = 500;
+            s.track_gain_db = -6.69;
+            s.dsp.volume = 0.5;
+        });
+
+        let snap = stats.lock().unwrap().clone();
+        assert_eq!(snap.codec.as_deref(), Some("AAC"));
+        assert_eq!(snap.source_sample_rate, 44100);
+        assert_eq!(snap.output_sample_rate, 48000);
+        assert_eq!(snap.dsp.volume, 0.5);
+        drop(snap);
+
+        // A stop forgets the track but keeps the device.
+        publish(&stats, Stats::clear_track);
+        let snap = stats.lock().unwrap().clone();
+        assert_eq!(snap.container, None);
+        assert_eq!(snap.source_sample_rate, 0);
+        assert_eq!(snap.track_gain_db, 0.0);
+        assert_eq!(snap.device_name.as_deref(), Some("Speakers"));
+        assert_eq!(snap.output_sample_rate, 48000);
+    }
+
+    /// The codec has to be named, not printed as a raw id.
+    #[test]
+    fn the_codec_is_named() {
+        use symphonia::core::codecs::*;
+
+        assert_eq!(codec_name(CODEC_TYPE_AAC), "AAC");
+        assert_eq!(codec_name(CODEC_TYPE_MP3), "MP3");
+        assert_eq!(codec_name(CODEC_TYPE_FLAC), "FLAC");
+        // An unknown codec still says something rather than nothing.
+        assert!(!codec_name(CODEC_TYPE_NULL).is_empty());
+    }
+
+    /// Only a lossy codec has something to restore.
+    #[test]
+    fn lossless_codecs_are_recognized() {
+        use symphonia::core::codecs::*;
+
+        assert!(is_lossless(CODEC_TYPE_FLAC));
+        assert!(is_lossless(CODEC_TYPE_ALAC));
+        assert!(is_lossless(CODEC_TYPE_WAVPACK));
+        assert!(is_lossless(CODEC_TYPE_PCM_S16LE));
+        assert!(is_lossless(CODEC_TYPE_PCM_S24LE));
+
+        assert!(!is_lossless(CODEC_TYPE_AAC));
+        assert!(!is_lossless(CODEC_TYPE_MP3));
+        assert!(!is_lossless(CODEC_TYPE_VORBIS));
+    }
+
+    /// DSEE HX is bypassed for a lossless source, and kept for a lossy one.
+    #[test]
+    fn restoration_is_bypassed_for_lossless() {
+        let params = DspParams {
+            dsee_enabled: true,
+            ..DspParams::default()
+        };
+
+        assert!(!effective_dsp(params, true).dsee_enabled);
+        assert!(effective_dsp(params, false).dsee_enabled);
+    }
+
+    /// A file is named by its extension; a stream is always MP4.
+    #[test]
+    fn the_container_is_named() {
+        assert_eq!(
+            container_name(&SourceKind::File("/music/a.FLAC".into())),
+            "FLAC"
+        );
+        assert_eq!(container_name(&SourceKind::Stream(1)), "MP4");
+    }
 
     /// A mono track on a stereo speaker has to be duplicated.
     ///

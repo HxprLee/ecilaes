@@ -11,7 +11,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `network_runtime`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 /// Opens a progressive YouTube stream and returns its handle.
 ///
@@ -127,6 +127,12 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   /// Sets the master volume.
   Future<void> setVolume({required double volume});
 
+  /// The engine's current configuration.
+  ///
+  /// Everything the UI can show about how a track is playing: the decoder,
+  /// the resampler, the output device and the DSP.
+  Future<EngineStats> stats();
+
   /// The current engine status.
   Future<EngineStatus> status();
 
@@ -166,6 +172,8 @@ class DspSettings {
     required this.dseeEnabled,
   });
 
+  static Future<DspSettings> default_() => FoucaCore.instance.api.crateApiDspSettingsDefault();
+
   @override
   int get hashCode =>
       volume.hashCode ^
@@ -200,6 +208,106 @@ class DspSettings {
           pitchCents == other.pitchCents &&
           syncPitch == other.syncPitch &&
           dseeEnabled == other.dseeEnabled;
+}
+
+/// A snapshot of how the engine is playing.
+///
+/// Every number the UI shows about a track comes from here: what the
+/// decoder found, what the resampler turned it into, and what the device
+/// was opened with. It is read-only from Dart; the engine fills it in as it
+/// goes.
+class EngineStats {
+  /// The container the decoder read ("MP4", "FLAC", ...).
+  final String? container;
+
+  /// The codec the decoder used ("AAC", "MP3", ...).
+  final String? codec;
+
+  /// Whether the codec is lossless.
+  final bool lossless;
+
+  /// The rate the decoder produces, before resampling.
+  final int sourceSampleRate;
+
+  /// The channel count the decoder produces.
+  final int sourceChannels;
+
+  /// The encoded bitrate, when it is known.
+  final int? bitrateKbps;
+
+  /// The rate the resampler targets, which is the device's.
+  final int outputSampleRate;
+
+  /// The channel count the device was opened with.
+  final int outputChannels;
+
+  /// The name of the output device.
+  final String? deviceName;
+
+  /// The sample format the device was opened with ("F32", "I16", "U16").
+  final String? sampleFormat;
+
+  /// How much audio the engine queues ahead of the device, in ms.
+  final int ringMs;
+
+  /// The gain correction applied to this track, in dB.
+  final double trackGainDb;
+
+  /// The DSP parameters currently in effect.
+  final DspSettings dsp;
+
+  const EngineStats({
+    this.container,
+    this.codec,
+    required this.lossless,
+    required this.sourceSampleRate,
+    required this.sourceChannels,
+    this.bitrateKbps,
+    required this.outputSampleRate,
+    required this.outputChannels,
+    this.deviceName,
+    this.sampleFormat,
+    required this.ringMs,
+    required this.trackGainDb,
+    required this.dsp,
+  });
+
+  static Future<EngineStats> default_() => FoucaCore.instance.api.crateApiEngineStatsDefault();
+
+  @override
+  int get hashCode =>
+      container.hashCode ^
+      codec.hashCode ^
+      lossless.hashCode ^
+      sourceSampleRate.hashCode ^
+      sourceChannels.hashCode ^
+      bitrateKbps.hashCode ^
+      outputSampleRate.hashCode ^
+      outputChannels.hashCode ^
+      deviceName.hashCode ^
+      sampleFormat.hashCode ^
+      ringMs.hashCode ^
+      trackGainDb.hashCode ^
+      dsp.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EngineStats &&
+          runtimeType == other.runtimeType &&
+          container == other.container &&
+          codec == other.codec &&
+          lossless == other.lossless &&
+          sourceSampleRate == other.sourceSampleRate &&
+          sourceChannels == other.sourceChannels &&
+          bitrateKbps == other.bitrateKbps &&
+          outputSampleRate == other.outputSampleRate &&
+          outputChannels == other.outputChannels &&
+          deviceName == other.deviceName &&
+          sampleFormat == other.sampleFormat &&
+          ringMs == other.ringMs &&
+          trackGainDb == other.trackGainDb &&
+          dsp == other.dsp;
 }
 
 /// The state of the engine, mirrored into Dart as an enum.

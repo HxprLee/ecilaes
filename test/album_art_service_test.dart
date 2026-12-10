@@ -98,6 +98,92 @@ void main() {
     expect(requests, hasLength(2));
   });
 
+  test('an album-less track does not collide with an album of its title', () async {
+    final requests = <Uri>[];
+    final service = AlbumArtService.withClient(
+      MockClient((request) async {
+        requests.add(request.url);
+        final term = request.url.queryParameters['term'] ?? '';
+        return _iTunesResponse(term.split(' ').last);
+      }),
+    );
+
+    // No album: the title stands in for the release.
+    await service.getAlbumArtUrl(
+      'Geoxor',
+      '',
+      'Faerie',
+      timeout: const Duration(seconds: 2),
+    );
+    // A real release called "Faerie", with a different track on it.
+    await service.getAlbumArtUrl(
+      'Geoxor',
+      'Faerie',
+      'Funky World',
+      timeout: const Duration(seconds: 2),
+    );
+
+    expect(requests, hasLength(2));
+  });
+
+  test('an iTunes failure still tries the next providers', () async {
+    final hosts = <String>[];
+    final service = AlbumArtService.withClient(
+      MockClient((request) async {
+        hosts.add(request.url.host);
+        if (request.url.host == 'itunes.apple.com') {
+          throw http.ClientException('itunes is down');
+        }
+        return http.Response(
+          jsonEncode({
+            'data': [
+              {
+                'album': {'cover_xl': 'https://cdn.example/deezer.jpg'},
+              },
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+
+    final url = await service.getAlbumArtUrl(
+      'Artist',
+      'Album',
+      'Track',
+      timeout: const Duration(seconds: 2),
+    );
+
+    expect(url, 'https://cdn.example/deezer.jpg');
+    expect(hosts, ['itunes.apple.com', 'api.deezer.com']);
+  });
+
+  test('the fallback only gets what is left of the deadline', () async {
+    final service = AlbumArtService.withClient(
+      MockClient((request) async {
+        // Burn most of the budget on the first provider.
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        return http.Response('{"results":[]}', 200);
+      }),
+    );
+
+    final started = DateTime.now();
+    final url = await service.getAlbumArtUrl(
+      'Artist',
+      'Album',
+      'Track',
+      timeout: const Duration(milliseconds: 700),
+      // Would hang far past the deadline if it were awaited without one.
+      fallback: () => Completer<String?>().future,
+    );
+
+    expect(url, isNull);
+    expect(
+      DateTime.now().difference(started),
+      lessThan(const Duration(seconds: 2)),
+    );
+  });
+
   test('concurrent lookups for one release share a single request', () async {
     final gate = Completer<void>();
     var requests = 0;

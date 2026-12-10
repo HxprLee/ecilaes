@@ -823,15 +823,28 @@ class AudioSignal {
     // Don't spend a network lookup on a track the user already skipped.
     if (currentSong.value?.path != song.path) return;
 
+    // The song's own tags can be rewritten in place by _refreshMetadata
+    // while the lookup runs, and the artwork is keyed on them. Remember
+    // which metadata the lookup was started for, so a completion that no
+    // longer describes the current song is dropped.
+    final requestedKey = _artworkMetadataKey(song);
     final resolvedArtwork = await resolver.resolve(song);
     if (resolvedArtwork == null) return;
     if (!settingsSignal.enableDiscordRpc.value || _discordMuted) return;
     // The user may have skipped while the lookup ran; never put this track's
     // cover on the one that is playing now.
-    if (currentSong.value?.path != song.path) return;
+    final current = currentSong.value;
+    if (current?.path != song.path ||
+        _artworkMetadataKey(current!) != requestedKey) {
+      return;
+    }
 
     unawaited(_writeDiscordPresence(song, artworkUrl: resolvedArtwork));
   }
+
+  /// The metadata an artwork lookup was keyed on.
+  static String _artworkMetadataKey(Song song) =>
+      '${song.path}|${song.title}|${song.artist}|${song.album ?? ''}';
 
   Future<void> _writeDiscordPresence(Song song, {String? artworkUrl}) async {
     final playing = isPlaying.value;

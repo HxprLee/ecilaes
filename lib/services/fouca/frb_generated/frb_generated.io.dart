@@ -74,6 +74,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   DspSettings dco_decode_dsp_settings(dynamic raw);
 
   @protected
+  EngineStats dco_decode_engine_stats(dynamic raw);
+
+  @protected
   EngineStatus dco_decode_engine_status(dynamic raw);
 
   @protected
@@ -188,6 +191,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   DspSettings sse_decode_dsp_settings(SseDeserializer deserializer);
+
+  @protected
+  EngineStats sse_decode_engine_stats(SseDeserializer deserializer);
 
   @protected
   EngineStatus sse_decode_engine_status(SseDeserializer deserializer);
@@ -307,6 +313,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   void sse_encode_dsp_settings(DspSettings self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_engine_stats(EngineStats self, SseSerializer serializer);
 
   @protected
   void sse_encode_engine_status(EngineStatus self, SseSerializer serializer);
