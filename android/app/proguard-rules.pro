@@ -44,3 +44,17 @@
 
 # flutter_curl
 -keep class com.ajinasokan.flutter_curl.** { *; }
+
+# shared_preferences_android 2.5.5's generated JNI bindings look up
+# SharedPreferencesApiRegistrar's suspend methods by their full JNI
+# signature, which embeds kotlin.coroutines.Continuation. R8 renames
+# Continuation -> rh, so the lookup throws NoSuchMethodError at launch
+# (release only) before runApp. Keep the signature types intact.
+-keep class kotlin.coroutines.Continuation { *; }
+-keepclassmembers class io.flutter.plugins.sharedpreferences.SharedPreferencesApiRegistrar {
+    public java.lang.Object *(java.lang.String, byte[], kotlin.coroutines.Continuation);
+    public java.lang.Object *(java.lang.String, kotlin.coroutines.Continuation);
+    public java.lang.Object *(java.lang.String, boolean, kotlin.coroutines.Continuation);
+    public java.lang.Object *(java.lang.String, long, kotlin.coroutines.Continuation);
+    public java.lang.Object *(java.lang.String, double, kotlin.coroutines.Continuation);
+}

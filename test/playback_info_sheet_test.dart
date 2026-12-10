@@ -4,6 +4,7 @@ import 'package:ecilaes/signals/audio_signal.dart';
 import 'package:ecilaes/theme/app_theme_builder.dart';
 import 'package:ecilaes/theme/app_theme_style.dart';
 import 'package:ecilaes/widgets/dialogs/playback_info_dialog.dart';
+import 'package:ecilaes/widgets/morphing_player.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -76,5 +77,57 @@ void main() {
     expect(find.text('Nothing is playing'), findsWidgets);
     expect(find.text('Decoder'), findsNothing);
     expect(find.text('Output'), findsNothing);
+  });
+
+  testWidgets('value cells do not scroll on touch', (tester) async {
+    await pumpSheet(tester, const FoucaEngineStats(outputSampleRate: 48000));
+
+    final cells = tester.widgetList<SelectableText>(find.byType(SelectableText));
+    expect(cells, isNotEmpty);
+    for (final cell in cells) {
+      expect(cell.scrollPhysics, isA<NeverScrollableScrollPhysics>());
+    }
+  });
+
+  testWidgets('a failed stats read still shows the track and real status', (
+    tester,
+  ) async {
+    // An unreadable stats snapshot decodes to all zeros; the sheet must
+    // still render, and the Engine card must reflect the actual transport
+    // state instead of claiming nothing is playing.
+    audioSignal.currentSong.value = Song(
+      path: 'yt:abc',
+      title: 'Still playing',
+      artist: 'Test artist',
+    );
+
+    await pumpSheet(tester, const FoucaEngineStats());
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Still playing'), findsOneWidget);
+    expect(find.text('Nothing is playing'), findsNothing);
+    expect(find.text('Paused: Still playing'), findsOneWidget);
+    expect(find.text('Decoder'), findsNothing);
+  });
+
+  group('codecBadgeLabel', () {
+    test('uses the engine codec and bitrate when available', () {
+      final song = Song(path: '/music/foo.mp3', title: 'Foo');
+      expect(
+        codecBadgeLabel(song, codec: 'MP3', kbps: 320),
+        'MP3 | 320Kbps',
+      );
+    });
+
+    test('a local file falls back to its real extension', () {
+      final song = Song(path: '/music/foo.bar.flac', title: 'Foo');
+      expect(codecBadgeLabel(song), 'FLAC | --Kbps');
+    });
+
+    test('a stream never prints the raw provider id', () {
+      final song = Song(path: 'yt:OA-RER35IZO', title: 'Foo');
+      expect(codecBadgeLabel(song), 'YouTube | --Kbps');
+      expect(codecBadgeLabel(song), isNot(contains('OA-RER35IZO')));
+    });
   });
 }

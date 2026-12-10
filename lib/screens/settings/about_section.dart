@@ -68,7 +68,7 @@ class AboutSection extends StatelessWidget {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'Version 0.5.5',
+                            'Version 0.6.0',
                             style: TextStyle(
                               color: Theme.of(
                                 context,

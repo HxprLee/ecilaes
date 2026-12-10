@@ -9,6 +9,15 @@ import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 
 class MainActivity : AudioServiceActivity() {
+  companion object {
+    init {
+      // FRB opens libfouca.so via dlopen, which bypasses the JNI loader
+      // and never calls JNI_OnLoad. cpal/oboe needs the JavaVM captured
+      // there to initialize ndk_context, so load it through Java first.
+      System.loadLibrary("fouca")
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     // Enable edge-to-edge before super.onCreate so the decor window applies
     // transparent system bars from the first frame onward.

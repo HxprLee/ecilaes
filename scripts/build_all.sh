@@ -3,8 +3,9 @@
 # Build all release artifacts for Ecilaes.
 #
 # Outputs go to build/release/:
-#   android/  — ABI-split APKs + universal APK
-#   ecilaes-<version>-x86_64.AppImage
+#   android/                          — ABI-split APKs + universal APK
+#   Ecilaes-<version>-<arch>.AppImage — arch is x86_64 or aarch64
+#   Ecilaes-<version>-<arch>.tar.gz   — the same bundle, unpacked without FUSE
 #
 # Usage:
 #   ./scripts/build_all.sh [--skip-android] [--skip-linux] [--skip-build]
@@ -21,8 +22,9 @@ Usage: build_all.sh [options]
 Build all release artifacts for Ecilaes.
 
 Outputs go to build/release/:
-  android/           — ABI-split APKs + universal APK
-  Ecilaes-<ver>-x86_64.AppImage
+  android/                            — ABI-split APKs + universal APK
+  Ecilaes-<ver>-<arch>.AppImage
+  Ecilaes-<ver>-<arch>.tar.gz
 
 Options:
   -h, --help        Show this help message
@@ -50,12 +52,22 @@ APP_NAME="Ecilaes"
 BINARY_NAME="ecilaes"
 APPLICATION_ID="com.example.ecilaes"
 VERSION="$(cd "$PROJECT_ROOT" && grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d ' ')"
-    if [[ -z "$VERSION" ]]; then VERSION="0.5.4"; fi
-ARCH="x86_64"
+    if [[ -z "$VERSION" ]]; then VERSION="0.6.0"; fi
+
+# The Flutter tool only builds for the host architecture (it refuses Linux
+# cross-builds), so the bundle path and the artifact names follow `uname -m`.
+case "$(uname -m)" in
+  x86_64|amd64)  FLUTTER_ARCH="x64";   TARGET_ARCH="x86_64" ;;
+  aarch64|arm64) FLUTTER_ARCH="arm64"; TARGET_ARCH="aarch64" ;;
+  *)
+    echo "error: unsupported host architecture '$(uname -m)'" >&2
+    exit 1
+    ;;
+esac
 
 OUTPUT_DIR="$PROJECT_ROOT/build/release"
 APPDIR="$PROJECT_ROOT/build/ecilaes.AppDir"
-RELEASE_BUNDLE="$PROJECT_ROOT/build/linux/x64/release/bundle"
+RELEASE_BUNDLE="$PROJECT_ROOT/build/linux/$FLUTTER_ARCH/release/bundle"
 ICON_SRC="$PROJECT_ROOT/assets/icons/ic_launcher.png"
 
 rm -rf "$OUTPUT_DIR" "$APPDIR"
@@ -72,6 +84,13 @@ done
 if $skip_android; then
   echo "=== Skipping Android builds ==="
 else
+  # The Android NDK only ships an x86_64 Linux toolchain, so the APKs cannot
+  # be produced on an arm64 host.
+  if [[ "$TARGET_ARCH" != "x86_64" ]]; then
+    echo "error: Android APKs require an x86_64 host; rerun with --skip-android." >&2
+    exit 1
+  fi
+
   # The fouca Rust library ships inside the APK as jniLibs/<abi>/libfouca.so.
   # FRB opens it by name on Android, so it must be built *before* the APK.
   echo "=== Building fouca for Android (Rust engine) ==="
@@ -119,6 +138,26 @@ if ! $skip_linux; then
     exit 1
   fi
 
+  # flutter_curl 0.9.0 drops a prebuilt x86_64 libcurl.so into every bundle.
+  # Linux desktop never loads it (CurlService shells out to `curl`), and on
+  # aarch64 it would be the wrong architecture, so it is not shipped.
+  rm -f "$RELEASE_BUNDLE/lib/libcurl.so"
+
+  # ---------------------------------------------------------------
+  # Tarball — the raw bundle, for anyone who cannot run an AppImage
+  # ---------------------------------------------------------------
+  STAGE_NAME="${APP_NAME}-${VERSION}-${TARGET_ARCH}"
+  STAGE_DIR="$PROJECT_ROOT/build/$STAGE_NAME"
+  TARBALL_OUTPUT="$OUTPUT_DIR/${STAGE_NAME}.tar.gz"
+
+  echo "=== Creating release tarball ==="
+  rm -rf "$STAGE_DIR"
+  mkdir -p "$STAGE_DIR"
+  cp "$RELEASE_BUNDLE/$BINARY_NAME" "$STAGE_DIR/"
+  cp -r "$RELEASE_BUNDLE/lib" "$RELEASE_BUNDLE/data" "$STAGE_DIR/"
+  tar -C "$PROJECT_ROOT/build" -czf "$TARBALL_OUTPUT" "$STAGE_NAME"
+  echo "==> Tarball created at: $TARBALL_OUTPUT"
+
   # ---------------------------------------------------------------
   # AppImage — create AppDir
   # ---------------------------------------------------------------
@@ -162,7 +201,7 @@ APPRUN_EOF
   # ---------------------------------------------------------------
   # AppImage — package with appimagetool
   # ---------------------------------------------------------------
-  APPIMAGE_OUTPUT="$OUTPUT_DIR/${APP_NAME}-${VERSION}-${ARCH}.AppImage"
+  APPIMAGE_OUTPUT="$OUTPUT_DIR/${APP_NAME}-${VERSION}-${TARGET_ARCH}.AppImage"
 
   if command -v appimagetool &>/dev/null; then
     echo "=== Packaging AppImage ==="

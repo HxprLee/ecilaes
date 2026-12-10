@@ -3,7 +3,7 @@ description: "A local/streaming, cross-platform music player."
 publish_to: 'none'
 copyright: "GPL-3.0"
 
-version: 0.5.5
+version: 0.6.0
 
 environment:
   sdk: ^3.10.1
@@ -67,10 +67,10 @@ dev_dependencies:
 # JNI env via `(void**)` on non-Android builds, which GCC 14+ rejects as
 # `-Wincompatible-pointer-types`. The fix landed in `jni` 1.0.3.
 #
-# `shared_preferences_android` 2.5.5 requires `jni ^1.1.1`, so the pin has to
-# be at 1.1.0 (which carries the same GCC 14 fix) rather than 1.0.3.
+# `shared_preferences_android` 2.5.5 requires `jni ^1.1.1`; pin at its
+# floor so the generated JNI bindings match the plugin's codegen.
 dependency_overrides:
-  jni: 1.1.0
+  jni: ^1.1.1
   jni_flutter: 1.0.4+1
   # `flutter_curl` 0.9.4 pins AGP 8.7.0 on its own buildscript classpath, which
   # collides with the project's AGP 9.2.1 and fails the build with

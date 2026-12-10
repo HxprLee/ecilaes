@@ -226,6 +226,7 @@ class _SongInfoContent extends StatelessWidget {
                       Expanded(
                         child: SelectableText(
                           entries[i].value,
+                          scrollPhysics: const NeverScrollableScrollPhysics(),
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: colorScheme.secondary,
                           ),

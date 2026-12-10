@@ -1,0 +1,10 @@
+# Android: fouca's C++ deps (cpal/oboe) reference libc++ symbols
+# (__cxa_*, __gxx_personality_v0, _ZdlPv...). -static-libstdc++ is
+# ignored by the NDK clang driver, so link the static archives
+# from the sysroot directly.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-lc++_static", "-C", "link-arg=-lc++abi"]
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-lc++_static", "-C", "link-arg=-lc++abi"]
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-lc++_static", "-C", "link-arg=-lc++abi"]

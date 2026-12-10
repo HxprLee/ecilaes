@@ -855,7 +855,7 @@ scripts/build_fouca.sh --android            # the three Android ABIs
 
 | Platform | Destination | Loaded by |
 |---|---|---|
-| Linux | `build/linux/x64/release/bundle/lib/libfouca.so` | `RUNPATH` = `$ORIGIN/lib` |
+| Linux | `build/linux/x64` or `build/linux/arm64` → `release/bundle/lib/libfouca.so` | `RUNPATH` = `$ORIGIN/lib` |
 | macOS | `build/macos/.../bundle/lib/libfouca.dylib` | `@rpath` |
 | Windows | `build/windows/x64/runner/Release/fouca.dll` | `LoadLibrary` — the executor's own directory |
 | Android | `android/app/src/main/jniLibs/<abi>/libfouca.so` | `dlopen("libfouca.so")` |
@@ -866,20 +866,48 @@ because that is the directory `LoadLibrary` searches. Copying it into
 
 ### 9.2 `scripts/build_all.sh`
 
-1. `scripts/build_fouca.sh --android --release` → `jniLibs/<abi>/`
+1. `scripts/build_fouca.sh --android --release` → `jniLibs/<abi>/` (x86_64 hosts only)
 2. `flutter build apk --release` → universal APK
 3. `flutter build apk --release --split-per-abi` → split APKs
-4. `flutter build linux --release`
+4. `flutter build linux --release` → `build/linux/<x64|arm64>/release/bundle`
 5. `scripts/build_fouca.sh --release` → `bundle/lib/libfouca.so`
-6. Copy the bundle into the AppDir, package it with `appimagetool`
+6. Delete `bundle/lib/libcurl.so` (`flutter_curl` ships an x86_64 copy; Linux desktop shells out to `curl` instead)
+7. Tar the bundle as `Ecilaes-<version>-<arch>.tar.gz`
+8. Copy the bundle into the AppDir and package `Ecilaes-<version>-<arch>.AppImage` with `appimagetool`
+
+`uname -m` decides the bundle directory and artifact architecture: `x86_64` → `build/linux/x64`, `aarch64` → `build/linux/arm64`. The Flutter tool refuses Linux cross-builds, so the host architecture *is* the target architecture. The Android phase is refused on a non-x86_64 host because the NDK only ships an x86_64 Linux toolchain.
+
+`scripts/verify_linux_bundle.sh <arch> build/release` is the post-build check: it unpacks the tarball, asserts every bundled `.so` and the `ecilaes` executable match the expected arch, requires `libapp.so`, `libflutter_linux_gtk.so` and `libfouca.so`, rejects a lingering `libcurl.so`, and checks the `$ORIGIN/lib` runpath.
+
+### 9.2.1 `scripts/build_arch_pkg.sh`
+
+Builds an Arch Linux package from either a release tarball or a local bundle. It generates a `PKGBUILD` plus a `makepkg.conf` (`CARCH` from `--arch`, `PKGEXT=.pkg.tar.zst`, `OPTIONS=(!strip !debug !lto)`) and runs `makepkg --nodeps`. Only packaging happens — the bundle is already built, so there is no compiler and no source step.
+
+The package installs under `/opt/ecilaes`, symlinks `/usr/bin/ecilaes`, and adds `usr/share/applications/ecilaes.desktop` plus a 1024×1024 hicolor icon. Dependencies are `gtk3`, `alsa-lib` and `hicolor-icon-theme`. `makepkg` refuses to run as root, so inside the CI rootfs the script runs as a `builder` user.
 
 ### 9.3 CI (`.github/workflows/build-release.yml`)
 
 | Job | Toolchain | Native step |
 |---|---|---|
 | android | `dtolnay/rust-toolchain@stable` (3 android targets) + `cargo-ndk` | `bash scripts/build_fouca.sh --android --release` |
-| linux | `dtolnay/rust-toolchain@stable` | `scripts/build_all.sh --skip-android` builds the host library |
+| linux-x64 | `subosito/flutter-action@v2` + `dtolnay/rust-toolchain@stable` + `appimagetool-x86_64` | `scripts/build_all.sh --skip-android` builds the host library |
+| linux-aarch64 | `ubuntu-22.04-arm`; Flutter `3.50.2` cloned from the framework tag + `dtolnay/rust-toolchain@stable` + `appimagetool-aarch64` | same script; native arm64 |
+| arch-pkg | `makepkg` inside an Arch rootfs (`archlinux-bootstrap-x86_64.tar.zst` or `ArchLinuxARM-aarch64-latest.tar.gz`) | `scripts/build_arch_pkg.sh` archives the uploaded tarball |
 | windows | `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc`) | `cargo build --release --target x86_64-pc-windows-msvc` → copy `fouca.dll` into `build/windows/x64/runner/Release/` |
+
+The aarch64 job is needed because Flutter publishes no Linux arm64 SDK
+tarball (the release manifest only lists x64). Cloning the framework at a tag
+on an arm64 host makes `bin/internal/update_dart_sdk.sh` download
+`dart-sdk-linux-arm64.zip`, and the tool then fetches `linux-arm64*` engine
+artifacts for the pinned engine hash. The arm64 runner's glibc (Ubuntu 22.04,
+2.35) is the floor for the resulting binaries.
+
+The `arch-pkg` matrix job runs after both Linux jobs. It downloads the
+matching tarball, then builds the package inside a throwaway Arch rootfs of
+the same architecture — the x86_64 bootstrap tarball on `ubuntu-latest`, the
+Arch Linux ARM rootfs on `ubuntu-22.04-arm`. The rootfs is prepared with
+`SigLevel = Never` (its bundled keyring lags the mirrors), and `/proc`,
+`/sys` and `/dev` are bind-mounted for the chroot.
 
 The Android job runs `android-actions/setup-android@v3` with
 `packages: platform-tools`, overriding its default `tools platform-tools`
@@ -891,7 +919,11 @@ The Windows job derives its installer version from the tag, manual input, or
 `pubspec.yaml`. The file fallback uses a multiline regex because `version:`
 is not the first line; an empty result fails before Inno Setup runs.
 
-The linux job needs `libasound2-dev` for `cpal`'s ALSA backend.
+The linux jobs need `libasound2-dev` for `cpal`'s ALSA backend.
+
+The `release` job is guarded with `if: startsWith(github.ref, 'refs/tags/v')`,
+so a manual dispatch only leaves artifacts on the run. It attaches the APKs,
+both AppImages, both tarballs, both Arch packages, and the Windows installer.
 
 ### 9.4 CI (`.github/workflows/ci.yml`)
 

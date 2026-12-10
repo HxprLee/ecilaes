@@ -64,7 +64,15 @@ class _PlaybackInfoSheetBodyState extends State<PlaybackInfoSheetBody> {
 
     final engine = audioSignal.audioHandler.engine;
     if (engine == null) return const FoucaEngineStats();
-    return engine.stats();
+    try {
+      return await engine.stats();
+    } catch (e) {
+      // A stats read is a snapshot for display only; a decode failure must
+      // not take the sheet down. The Track card still comes from the
+      // audio signal, and the Engine card reports the real transport state.
+      debugPrint('Playback info: could not read engine stats: $e');
+      return const FoucaEngineStats();
+    }
   }
 
   @override
@@ -128,11 +136,11 @@ class _PlaybackInfoContent extends StatelessWidget {
             ),
           ),
           if (!stats.hasTrack)
-            const _InfoCard(
-              title: 'Engine',
-              rows: [
-                _InfoEntry('Status', 'Nothing is playing'),
-              ],
+            SignalBuilder(
+              builder: (context) => _InfoCard(
+                title: 'Engine',
+                rows: [_InfoEntry('Status', _engineStatusLabel())],
+              ),
             )
           else ...[
             _InfoCard(title: 'Decoder', rows: _decoderRows()),
@@ -321,6 +329,7 @@ class _InfoCard extends StatelessWidget {
                       Expanded(
                         child: SelectableText(
                           rows[i].value,
+                          scrollPhysics: const NeverScrollableScrollPhysics(),
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: theme.colorScheme.secondary,
                           ),
@@ -337,6 +346,15 @@ class _InfoCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The transport state as the audio handler sees it, so a failed stats read
+/// is distinguishable from real idleness.
+String _engineStatusLabel() {
+  final song = audioSignal.currentSong.value;
+  if (song == null) return 'Nothing is playing';
+  final state = audioSignal.isPlaying.value ? 'Playing' : 'Paused';
+  return '$state: ${song.title}';
 }
 
 /// Names a channel count the way a listener reads it.

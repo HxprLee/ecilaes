@@ -99,6 +99,7 @@ class SearchSignal {
 
   final _effectDisposals = <EffectCleanup>[];
   int _searchGeneration = 0;
+  int _suggestionsGeneration = 0;
 
   void dispose() {
     cancelSearches();
@@ -114,7 +115,7 @@ class SearchSignal {
       effect(() {
         final query = searchQuery.value;
         _suggestionsDebounce?.cancel();
-        final gen = ++_searchGeneration;
+        final gen = ++_suggestionsGeneration;
 
         if (query.isEmpty) {
           searchSuggestions.value = [];
@@ -128,7 +129,7 @@ class SearchSignal {
               final suggestions = await youtubeDatasource.getSearchSuggestions(
                 query.trim(),
               );
-              if (gen != _searchGeneration) return;
+              if (gen != _suggestionsGeneration) return;
               searchSuggestions.value = suggestions;
             } catch (e) {
               debugPrint('Search suggestions error: $e');

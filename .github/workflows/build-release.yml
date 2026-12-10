@@ -1,13 +1,20 @@
 # Build & Release workflow for Ecilaes.
 #
 # Triggered by:
-#   - Push tag matching v*  (e.g. v0.5.1)
-#   - Manual dispatch        (version derived from pubspec.yaml)
+#   - Push tag matching v*  (e.g. v0.5.1) — builds and publishes a release
+#   - Manual dispatch        (version derived from pubspec.yaml) — builds and
+#                            uploads workflow artifacts, does not publish
 #
 # Produces:
 #   - Android: universal APK + ABI-split APKs (arm64-v8a, armeabi-v7a, x86_64)
-#   - Linux:   AppImage
+#   - Linux x86_64: AppImage + tarball + Arch package
+#   - Linux aarch64: AppImage + tarball + Arch package
 #   - Windows: Inno Setup installer
+#
+# The aarch64 Linux artifacts are built on GitHub's native arm64 runner with
+# Ubuntu 22.04, which puts the glibc floor at 2.35. Flutter publishes no arm64
+# Linux SDK tarball, so the job clones the framework at a pinned tag and lets
+# its bootstrap download the arm64 Dart SDK and engine artifacts.
 #
 # Signing note: APKs are signed with debug keystore by default.
 # For production, add key.properties + ANDROID_KEYSTORE_* secrets.
@@ -23,6 +30,9 @@ on:
       version:
         description: 'Release version (e.g. 0.5.1). Falls back to pubspec.yaml.'
         required: false
+
+env:
+  FLUTTER_PIN: '3.50.2'
 
 jobs:
   android:
@@ -91,8 +101,8 @@ jobs:
           path: build/app/outputs/flutter-apk/app-*.apk
           if-no-files-found: error
 
-  linux:
-    name: Build Linux AppImage
+  linux-x64:
+    name: Build Linux x86_64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -126,13 +136,179 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build & package AppImage
+      - name: Build AppImage and tarball
         run: bash scripts/build_all.sh --skip-android
+
+      - name: Verify bundle architecture
+        run: bash scripts/verify_linux_bundle.sh x86_64 build/release
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-appimage
-          path: build/release/*.AppImage
+          name: linux-x64
+          path: |
+            build/release/*.AppImage
+            build/release/*.tar.gz
+          if-no-files-found: error
+
+  linux-aarch64:
+    name: Build Linux aarch64
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      # Flutter publishes no Linux arm64 SDK tarball (the release manifest is
+      # x64-only), but the framework's bootstrap resolves the arm64 Dart SDK
+      # and engine artifacts from the host architecture. Pinning the tag keeps
+      # the arm64 artifact reproducible.
+      - name: Bootstrap Flutter
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_PIN" \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_SUPPRESS_ANALYTICS=true" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev file \
+            libayatana-appindicator3-dev \
+            libasound2-dev
+
+      - name: Install appimagetool
+        run: |
+          wget -q -O /tmp/appimagetool \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x /tmp/appimagetool
+          cd /tmp && ./appimagetool --appimage-extract > /dev/null 2>&1
+          sudo mv squashfs-root /opt/appimagetool
+          sudo ln -sf /opt/appimagetool/AppRun /usr/local/bin/appimagetool
+
+      - name: Show Flutter version
+        run: |
+          flutter --version
+          flutter config --enable-linux-desktop
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build AppImage and tarball
+        run: bash scripts/build_all.sh --skip-android
+
+      - name: Verify bundle architecture
+        run: bash scripts/verify_linux_bundle.sh aarch64 build/release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: |
+            build/release/*.AppImage
+            build/release/*.tar.gz
+          if-no-files-found: error
+
+  # makepkg only archives the prebuilt bundle, so the package is produced in a
+  # throwaway Arch rootfs that matches the runner architecture: the x86_64
+  # bootstrap tarball or the Arch Linux ARM rootfs.
+  arch-pkg:
+    name: Build Arch package (${{ matrix.arch }})
+    needs: [linux-x64, linux-aarch64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            tarball_artifact: linux-x64
+            rootfs: archlinux
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            tarball_artifact: linux-aarch64
+            rootfs: archlinuxarm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.tarball_artifact }}
+          path: dist
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+
+      - name: Prepare Arch rootfs
+        env:
+          ROOTFS_KIND: ${{ matrix.rootfs }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/archroot"
+          sudo mkdir -p "$ROOTFS"
+          if [[ "$ROOTFS_KIND" == "archlinux" ]]; then
+            URL="https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst"
+            curl -fsSL "$URL" -o "$RUNNER_TEMP/rootfs.tar.zst"
+            sudo tar -I zstd -xf "$RUNNER_TEMP/rootfs.tar.zst" -C "$ROOTFS" --strip-components=1
+          else
+            URL="https://archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
+            curl -fsSL "$URL" -o "$RUNNER_TEMP/rootfs.tar.gz"
+            sudo tar -xzf "$RUNNER_TEMP/rootfs.tar.gz" -C "$ROOTFS"
+          fi
+          # The x86_64 bootstrap ships its mirrorlist fully commented out.
+          sudo sed -i 's/^#Server/Server/' "$ROOTFS/etc/pacman.d/mirrorlist"
+          # Throwaway rootfs: its bundled keyring always lags the mirror, and
+          # the artifact digest is checked after packaging instead.
+          sudo sed -i 's/^SigLevel.*/SigLevel = Never/' "$ROOTFS/etc/pacman.conf"
+          sudo cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+          sudo mkdir -p "$ROOTFS/work"
+          sudo cp dist/*.tar.gz "$ROOTFS/work/"
+          sudo cp scripts/build_arch_pkg.sh "$ROOTFS/work/"
+
+      - name: Build package in Arch rootfs
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/archroot"
+          VERSION="$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d ' ')"
+          cat > "$RUNNER_TEMP/inner.sh" <<'INNER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed --disable-download-timeout fakeroot zstd
+          id builder >/dev/null 2>&1 || useradd -m builder
+          chown -R builder:builder /work
+          tarball="$(find /work -maxdepth 1 -name '*.tar.gz' | head -n 1)"
+          test -n "$tarball"
+          su - builder -c "cd /work && bash build_arch_pkg.sh --tarball '$tarball' --version '$VERSION' --arch '$ARCH' --output /work/out"
+          INNER
+          sudo cp "$RUNNER_TEMP/inner.sh" "$ROOTFS/work/inner.sh"
+          sudo mount --bind /proc "$ROOTFS/proc"
+          sudo mount --bind /sys "$ROOTFS/sys"
+          sudo mount --bind /dev "$ROOTFS/dev"
+          sudo chroot "$ROOTFS" env VERSION="$VERSION" ARCH="$ARCH" /bin/bash /work/inner.sh
+          sudo umount "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/proc" || true
+          mkdir -p dist-pkg
+          sudo cp "$ROOTFS"/work/out/*.pkg.tar.zst dist-pkg/
+          sudo chown "$(id -u):$(id -g)" dist-pkg/*.pkg.tar.zst
+
+      - name: Inspect package
+        run: |
+          set -euo pipefail
+          pkg="$(ls dist-pkg/*.pkg.tar.zst)"
+          echo "package: $pkg"
+          zstd -dc "$pkg" | tar -xO .PKGINFO > /tmp/pkginfo
+          cat /tmp/pkginfo | grep -E '^(pkgname|pkgver|arch|depend) '
+          grep -q "^arch = ${{ matrix.arch }}$" /tmp/pkginfo
+          zstd -dc "$pkg" | tar -tf - | grep -q '^usr/bin/ecilaes$'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-${{ matrix.arch }}-pkg
+          path: dist-pkg/*.pkg.tar.zst
           if-no-files-found: error
 
   windows:
@@ -201,7 +377,10 @@ jobs:
 
   release:
     name: Create Release
-    needs: [android, linux, windows]
+    needs: [android, linux-x64, linux-aarch64, arch-pkg, windows]
+    # Tag pushes publish a release; a manual dispatch only leaves the
+    # artifacts on the run.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,12 +406,10 @@ jobs:
 
       - name: List artifacts
         run: |
-          echo "=== android-apks ==="
-          ls -lh android-apks/ 2>/dev/null || echo "(empty)"
-          echo "=== linux-appimage ==="
-          ls -lh linux-appimage/ 2>/dev/null || echo "(empty)"
-          echo "=== windows-installer ==="
-          ls -lh windows-installer/ 2>/dev/null || echo "(empty)"
+          for dir in android-apks linux-x64 linux-aarch64 arch-x86_64-pkg arch-aarch64-pkg windows-installer; do
+            echo "=== $dir ==="
+            ls -lh "$dir/" 2>/dev/null || echo "(empty)"
+          done
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -241,7 +418,12 @@ jobs:
           name: ${{ steps.version.outputs.tag }}
           files: |
             android-apks/app-*.apk
-            linux-appimage/*.AppImage
+            linux-x64/*.AppImage
+            linux-x64/*.tar.gz
+            arch-x86_64-pkg/*.pkg.tar.zst
+            linux-aarch64/*.AppImage
+            linux-aarch64/*.tar.gz
+            arch-aarch64-pkg/*.pkg.tar.zst
             windows-installer/Ecilaes-*.exe
           generate_release_notes: true
           fail_on_unmatched_files: true

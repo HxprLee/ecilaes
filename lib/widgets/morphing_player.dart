@@ -38,6 +38,7 @@ import '../services/share_intent_service.dart';
 import 'components/app_toast.dart';
 import '../theme/app_theme_tokens.dart';
 import 'package:marquee/marquee.dart';
+import 'package:path/path.dart' as p;
 import 'song_actions_sheet.dart';
 import 'player/queue_view.dart';
 import 'player/queue_list_core.dart';
@@ -408,16 +409,27 @@ class _MorphingPlayerState extends State<MorphingPlayer>
         s == FoucaEngineState.playing ||
         s == FoucaEngineState.error;
 
-    try {
-      await engine.stateStream
-          .firstWhere(settled)
-          .timeout(const Duration(seconds: 15));
-    } catch (_) {
-      return unknown;
+    // stateStream is a broadcast stream: if the engine settled before this
+    // wait began, no event is coming and firstWhere would block until the
+    // timeout with the previous track's badge still on screen. Only wait
+    // while the engine is actually still loading.
+    if (!settled(engine.state)) {
+      try {
+        await engine.stateStream
+            .firstWhere(settled)
+            .timeout(const Duration(seconds: 15));
+      } catch (_) {
+        return unknown;
+      }
     }
     if (!mounted || _currentSongPath != path) return unknown;
-    final stats = await engine.stats();
-    return (codec: stats.codec, kbps: stats.bitrateKbps);
+    try {
+      final stats = await engine.stats();
+      return (codec: stats.codec, kbps: stats.bitrateKbps);
+    } catch (e) {
+      debugPrint('Codec badge: could not read engine stats: $e');
+      return unknown;
+    }
   }
 
   void _handleSongChange(Song? song) async {
@@ -434,6 +446,10 @@ class _MorphingPlayerState extends State<MorphingPlayer>
 
     if (song.path == _currentSongPath) return;
     _currentSongPath = song.path;
+    // Drop the previous track's badge immediately; it is refilled below.
+    if (mounted && _codecBitrate != null) {
+      setState(() => _codecBitrate = null);
+    }
 
     // Load Art
     final art = await AlbumArtCache().getArt(song.path);
@@ -445,8 +461,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     // engine's stats, so the badge and the Playback info sheet show the
     // same number: the engine is the one decoder that knows them both.
     final info = await _engineTrackInfo(song.path);
-    final ext = song.path.split('.').last.toUpperCase();
-    final metadata = '${info.codec ?? ext} | ${info.kbps ?? '---'}Kbps';
+    final metadata = codecBadgeLabel(song, codec: info.codec, kbps: info.kbps);
 
     if (mounted && song.path == _currentSongPath) {
       setState(() => _codecBitrate = metadata);
@@ -2656,4 +2671,20 @@ class _BufferingRingPainter extends CustomPainter {
       old.buffering != buffering ||
       old.color != color ||
       old.backgroundColor != backgroundColor;
+}
+
+/// The codec/bitrate badge text for [song].
+///
+/// [codec] and [kbps] come from the engine's stats when they are readable.
+/// The fallback never prints a raw streaming id as a "codec": a local file
+/// falls back to its extension, a stream to its provider name.
+String codecBadgeLabel(Song song, {String? codec, int? kbps}) {
+  final String fallbackCodec;
+  if (song.isStreaming) {
+    fallbackCodec = song.isYt ? 'YouTube' : 'Stream';
+  } else {
+    final ext = p.extension(song.path).replaceFirst('.', '').toUpperCase();
+    fallbackCodec = ext.isEmpty ? 'Audio' : ext;
+  }
+  return '${codec ?? fallbackCodec} | ${kbps ?? '--'}Kbps';
 }

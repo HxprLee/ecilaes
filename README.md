@@ -1,3 +1,6 @@
+<p align="left">
+  <img width="70" src="assets/icons/foreground.png"/>
+</p>
 <div align="left">
 
 # Ecilaes
@@ -8,6 +11,8 @@
 [![Built with Flutter](https://img.shields.io/badge/Built%20with-Flutter-02569B.svg?logo=flutter)](https://flutter.dev)
 
 </div>
+
+![Preview](/.previews/image.png)
 
 Ecilaes is a music player built with Flutter that seamlessly unifies your local music library and YouTube Music.
 
@@ -27,9 +32,8 @@ Ecilaes is a music player built with Flutter that seamlessly unifies your local 
 
 ### Playback engine
 
-Audio is decoded and played by **`fouca`**, a pure-Rust engine (`symphonia` + `cpal` + `rubato` + `lofty`) that lives in [`rust/fouca/`](rust/fouca) and is exposed to Dart through `flutter_rust_bridge`. It is the **only** playback path — there is no MPV, no `just_audio`, and no second engine.
-
-The same engine resolves YouTube streams: its native InnerTube client replaces `yt-dlp` entirely, both for progressive playback and for the on-disk cache.
+Audio is now decoded and played by **`fouca`**, a pure-Rust engine (`symphonia` + `cpal` + `rubato` + `lofty`) that lives in [`rust/fouca/`](rust/fouca) and is exposed to Dart through `flutter_rust_bridge`, in favor of `just_audio`. It is the **only** playback engine now.
+`fouca` also resolves YouTube streams with its native InnerTube client now, replacing `yt-dlp`.
 
 > **The native library must be built before the app can play anything.** A bundle without `libfouca.so` / `fouca.dll` starts fine and then fails on the first track. See [Building from source](#building-from-source).
 
@@ -39,13 +43,14 @@ The same engine resolves YouTube streams: its native InnerTube client replaces `
 
 | Requirement | Version | Notes |
 |---|---|---|
-| [Flutter SDK](https://docs.flutter.dev/get-started/install) | **3.47.0+** stable | Hard floor: `material_ui` requires it. Use **3.50.2+** on Linux — see the Wayland note below. |
+| [Flutter SDK](https://docs.flutter.dev/get-started/install) | **3.47.0+** stable | Hard floor: `material_ui` requires it.|
 | [Rust](https://rustup.rs) | 1.99+ stable | Needed to build the `fouca` engine. |
 | [cargo-ndk](https://github.com/rust-lang/cargo-ndk) | 4.x | Android cross-compilation only. `cargo install cargo-ndk --locked` |
 | **Android:** Android SDK | NDK `28.2.13676358` | Must match `flutter.ndkVersion` in `android/app/build.gradle.kts`. |
 | **Android:** JDK | **≤ 25** | JDK 27 breaks the Gradle Kotlin DSL (`Unsupported class file major version 71`). |
 | **Linux:** Clang, CMake, Ninja, `pkg-config`, `libgtk-3-dev`, `libasound2-dev` | — | `libasound2-dev` is required by `cpal`'s ALSA backend. |
 | **Linux:** `appimagetool` | — | Only needed to package the AppImage. |
+| **Linux:** `makepkg` (pacman) | — | Only needed to build the Arch package with `scripts/build_arch_pkg.sh`. |
 | **Windows:** Visual Studio Build Tools (C++), Inno Setup | — | The MSVC toolchain builds `fouca.dll`; Inno Setup packages the installer. |
 
 > **Use Flutter 3.50.2 or newer on Linux/Wayland.** Flutter 3.50.1 keeps the Wayland subsurface synchronized, so the window shows a stale, mis-sized surface during a resize (a visible flicker). The fix landed in upstream Flutter [#197353](https://github.com/flutter/flutter/pull/197353) and ships in **3.50.2**.
@@ -74,7 +79,7 @@ The library lands where the app looks for it:
 
 | Platform | Destination |
 |---|---|
-| Linux | `build/linux/x64/release/bundle/lib/libfouca.so` |
+| Linux | `build/linux/x64` / `build/linux/arm64` → `release/bundle/lib/libfouca.so` |
 | macOS | `build/macos/.../bundle/lib/libfouca.dylib` |
 | Windows | `build/windows/x64/runner/Release/fouca.dll` |
 | Android | `android/app/src/main/jniLibs/<abi>/libfouca.so` |
@@ -115,30 +120,29 @@ flutter run
 
 ### One-shot release build
 
-`scripts/build_all.sh` does the whole Android + Linux pipeline — the engine, the APKs, and the AppImage:
+`scripts/build_all.sh` does the whole Android + Linux pipeline — the engine, the APKs, the AppImage, and a release tarball:
 
 ```bash
-bash scripts/build_all.sh                  # APK + AppImage
-bash scripts/build_all.sh --skip-android   # AppImage only
+bash scripts/build_all.sh                  # APK + AppImage + tarball (x86_64 host)
+bash scripts/build_all.sh --skip-android   # AppImage + tarball only
 ```
 
-Output lands in `build/release/`.
+Output lands in `build/release/`, named for the **host** architecture
+(`x86_64` or `aarch64`) — the Flutter tool cannot cross-build Linux, so an
+aarch64 release has to run on an aarch64 machine.
 
-### Releasing
+`scripts/build_arch_pkg.sh` turns either the release tarball or a local bundle
+into an Arch Linux package (installs under `/opt/ecilaes`, adds
+`/usr/bin/ecilaes`, a desktop entry, and an icon):
 
 ```bash
-git tag v0.5.5
-git push origin v0.5.5
+bash scripts/build_arch_pkg.sh --tarball build/release/Ecilaes-<ver>-x86_64.tar.gz
+bash scripts/build_arch_pkg.sh --bundle build/linux/arm64/release/bundle --arch aarch64
 ```
 
-The [Build & Release](.github/workflows/build-release.yml) workflow builds the engine for every platform, then produces the Android APKs, the Linux AppImage, and the Windows installer, and attaches them to a GitHub Release.
-
-CI signs the APKs with a **debug** keystore by default. For production signing, add these repository secrets:
-
-- `ANDROID_KEYSTORE_BASE64` — base64 of `android/app/upload-keystore.jks`
-- `ANDROID_KEYSTORE_PASSWORD`
-- `ANDROID_KEY_ALIAS`
-- `ANDROID_KEY_PASSWORD`
+CI produces both architectures: `ubuntu-latest` for x86_64 and
+`ubuntu-22.04-arm` for aarch64 (glibc 2.35 floor), plus an Arch package for
+each.
 
 ### Troubleshooting
 
