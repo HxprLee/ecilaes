@@ -296,7 +296,10 @@ jobs:
           cat > "$RUNNER_TEMP/inner.sh" <<'INNER'
           #!/usr/bin/env bash
           set -euo pipefail
-          pacman -Syu --noconfirm --needed --disable-download-timeout fakeroot zstd
+          # No full upgrade (-u): the rootfs only needs fakeroot and zstd, and a
+          # system upgrade runs hooks (mkinitcpio, systemd) that cannot detect
+          # a root filesystem inside the chroot.
+          pacman -Sy --noconfirm --needed --disable-download-timeout fakeroot zstd
           id builder >/dev/null 2>&1 || useradd -m builder
           chown -R builder:builder /work
           tarball="$(find /work -maxdepth 1 -name '*.tar.gz' | head -n 1)"
