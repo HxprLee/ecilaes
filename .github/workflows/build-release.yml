@@ -271,8 +271,13 @@ jobs:
           # Throwaway rootfs: its bundled keyring always lags the mirror, and
           # the artifact digest is checked after packaging instead.
           sudo sed -i 's/^SigLevel.*/SigLevel = Never/' "$ROOTFS/etc/pacman.conf"
+          # pacman's free-space check cannot resolve the cachedir's mount point
+          # inside a chroot and aborts the transaction, so turn it off.
+          sudo sed -i 's/^CheckSpace/#CheckSpace/' "$ROOTFS/etc/pacman.conf"
           # A stub resolver (127.0.0.53) is useless inside the chroot, so write
-          # public nameservers instead of copying the host file.
+          # public nameservers instead of copying the host file. The ALARM
+          # rootfs ships resolv.conf as a symlink, so replace it outright.
+          sudo rm -f "$ROOTFS/etc/resolv.conf"
           printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "$ROOTFS/etc/resolv.conf" >/dev/null
           # The extracted rootfs is large; drop the archive so the pacman
           # transaction inside it has room to run.

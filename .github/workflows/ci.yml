@@ -17,11 +17,12 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Install native build deps
-        run: |
-          sudo apt-get update
-          # cnativeapi (via nativeapi) builds a native asset that needs GTK/X11.
-          sudo apt-get install -y libgtk-3-dev libx11-dev libxi-dev
+      # cnativeapi (via nativeapi) builds a native asset that needs GTK/X11
+      # headers, which the test job does not have and does not need: no test
+      # touches nativeapi. Skip native-asset compilation for tests instead of
+      # pulling the whole GTK toolchain into CI.
+      - name: Disable native assets for tests
+        run: flutter config --no-enable-native-assets
 
       - name: Install dependencies
         run: flutter pub get
