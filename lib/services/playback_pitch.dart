@@ -32,3 +32,25 @@ double playbackPitchCents(double ratio, {required bool syncWithSpeed}) {
   if (syncWithSpeed || !ratio.isFinite || ratio <= 0.0) return 0.0;
   return 1200.0 * math.log(ratio) / math.ln2;
 }
+
+/// The pitch offset the engine can actually play for a UI [ratio] at
+/// [speed].
+///
+/// With sync off the shifter cancels the speed's own pitch shift and
+/// applies `pitch - speed` in cents, but the result only works between
+/// 0.25x and 4x. Outside that the WSOLA ratio is clamped and the pitch
+/// silently stops following the slider: speed 2 with pitch 0.25 needs
+/// 0.125x and plays 0.5x. Clamping the offset to +/- two octaves keeps
+/// the slider honest: it saturates at the edge instead of lying.
+double clampedPlaybackPitchCents(
+  double ratio, {
+  required bool syncWithSpeed,
+  required double speed,
+}) {
+  if (syncWithSpeed) return 0.0;
+  final cents = playbackPitchCents(ratio, syncWithSpeed: false);
+  final speedCents = speed.isFinite && speed > 0
+      ? 1200.0 * math.log(speed) / math.ln2
+      : 0.0;
+  return (cents - speedCents).clamp(-2400.0, 2400.0);
+}

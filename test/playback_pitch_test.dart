@@ -68,5 +68,63 @@ void main() {
       expect(playbackPitchCents(double.nan, syncWithSpeed: false), 0.0);
       expect(playbackPitchCents(double.infinity, syncWithSpeed: false), 0.0);
     });
+
+    test('leaves every in-range sync-off combination untouched', () {
+      // The shifter's reachable pitch is 0.25x..4x, which is exactly
+      // speed * pitch in the supported corner.
+      for (final speed in [1.0, 2.0]) {
+        for (final pitch in [0.5, 1.0, 2.0]) {
+          if (speed * pitch > 4.0 || speed * pitch < 0.25) continue;
+          expect(
+            clampedPlaybackPitchCents(
+              pitch,
+              syncWithSpeed: false,
+              speed: speed,
+            ),
+            closeTo(
+              playbackPitchCents(pitch, syncWithSpeed: false) -
+                  1200.0 * math.log(speed) / math.ln2,
+              1e-9,
+            ),
+            reason: 'speed $speed pitch $pitch is inside the range',
+          );
+        }
+      }
+    });
+
+    test('saturates at the shifter limit instead of lying at the corners', () {
+      // speed 2.0 with pitch 0.25 wants 0.125x total pitch; the shifter
+      // cannot go below 0.25x, so the offset saturates at -2400 cents
+      // (which the engine plays as 0.5x, the closest it can do).
+      expect(
+        clampedPlaybackPitchCents(0.25, syncWithSpeed: false, speed: 2.0),
+        closeTo(-2400.0, 1e-9),
+      );
+      // speed 0.25 with pitch 2.0 wants 8x; it saturates at +2400 cents.
+      expect(
+        clampedPlaybackPitchCents(2.0, syncWithSpeed: false, speed: 0.25),
+        closeTo(2400.0, 1e-9),
+      );
+      // Nothing ever exceeds the engine's +/- two-octave range.
+      for (final speed in [0.25, 0.5, 1.0, 2.0]) {
+        for (final ratio in [0.25, 0.5, 1.0, 2.0]) {
+          final cents = clampedPlaybackPitchCents(
+            ratio,
+            syncWithSpeed: false,
+            speed: speed,
+          );
+          expect(cents, inInclusiveRange(-2400.0, 2400.0));
+        }
+      }
+    });
+
+    test('sends no offset when sync is on, even at the corners', () {
+      for (final ratio in [0.25, 2.0]) {
+        expect(
+          clampedPlaybackPitchCents(ratio, syncWithSpeed: true, speed: 2.0),
+          0.0,
+        );
+      }
+    });
   });
 }

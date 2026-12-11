@@ -628,9 +628,10 @@ class MyAudioHandler extends BaseAudioHandler {
       final sync = settingsSignal.syncPitchWithSpeed.value;
       await engine.setPlaybackParams(
         speed: speed,
-        pitchCents: playbackPitchCents(
+        pitchCents: clampedPlaybackPitchCents(
           settingsSignal.playbackPitch.value,
           syncWithSpeed: sync,
+          speed: speed,
         ),
         syncPitch: sync,
       );
@@ -651,9 +652,10 @@ class MyAudioHandler extends BaseAudioHandler {
         // external change — and a stale speed makes the engine compute
         // the wrong pitch offset.
         speed: settingsSignal.playbackSpeed.value,
-        pitchCents: playbackPitchCents(
+        pitchCents: clampedPlaybackPitchCents(
           pitch,
           syncWithSpeed: settingsSignal.syncPitchWithSpeed.value,
+          speed: settingsSignal.playbackSpeed.value,
         ),
         syncPitch: settingsSignal.syncPitchWithSpeed.value,
       );
@@ -716,9 +718,10 @@ class MyAudioHandler extends BaseAudioHandler {
       reverbRoomSize: settingsSignal.reverbRoomSize.value,
       reverbDamping: settingsSignal.reverbDamping.value,
       speed: settingsSignal.playbackSpeed.value,
-      pitchCents: playbackPitchCents(
+      pitchCents: clampedPlaybackPitchCents(
         settingsSignal.playbackPitch.value,
         syncWithSpeed: settingsSignal.syncPitchWithSpeed.value,
+        speed: settingsSignal.playbackSpeed.value,
       ),
       syncPitch: settingsSignal.syncPitchWithSpeed.value,
       dseeEnabled: settingsSignal.dseeHxEnabled.value,
