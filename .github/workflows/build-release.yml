@@ -267,7 +267,17 @@ jobs:
             sudo tar -xzf "$RUNNER_TEMP/rootfs.tar.gz" -C "$ROOTFS"
           fi
           # The x86_64 bootstrap ships its mirrorlist fully commented out.
-          sudo sed -i 's/^#Server/Server/' "$ROOTFS/etc/pacman.d/mirrorlist"
+          if [[ "$ROOTFS_KIND" == "archlinux" ]]; then
+            # Prefer the CDN mirror already used for the bootstrap tarball over
+            # whatever sits first in the uncommented mirrorlist.
+            {
+              printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n'
+              sudo sed 's/^#Server/Server/' "$ROOTFS/etc/pacman.d/mirrorlist"
+            } | sudo tee "$ROOTFS/etc/pacman.d/mirrorlist.tmp" >/dev/null
+            sudo mv "$ROOTFS/etc/pacman.d/mirrorlist.tmp" "$ROOTFS/etc/pacman.d/mirrorlist"
+          else
+            sudo sed -i 's/^#Server/Server/' "$ROOTFS/etc/pacman.d/mirrorlist"
+          fi
           # Throwaway rootfs: its bundled keyring always lags the mirror, and
           # the artifact digest is checked after packaging instead.
           sudo sed -i 's/^SigLevel.*/SigLevel = Never/' "$ROOTFS/etc/pacman.conf"
@@ -282,9 +292,13 @@ jobs:
           # The extracted rootfs is large; drop the archive so the pacman
           # transaction inside it has room to run.
           rm -f "$RUNNER_TEMP/rootfs.tar.zst" "$RUNNER_TEMP/rootfs.tar.gz"
-          sudo mkdir -p "$ROOTFS/work"
+          # build_arch_pkg.sh resolves ROOT relative to scripts/.. and copies
+          # assets/icons/ic_launcher.png + LICENSE, so mirror that layout under /work.
+          sudo mkdir -p "$ROOTFS/work/scripts" "$ROOTFS/work/assets/icons"
           sudo cp dist/*.tar.gz "$ROOTFS/work/"
-          sudo cp scripts/build_arch_pkg.sh "$ROOTFS/work/"
+          sudo cp scripts/build_arch_pkg.sh "$ROOTFS/work/scripts/"
+          sudo cp assets/icons/ic_launcher.png "$ROOTFS/work/assets/icons/"
+          sudo cp LICENSE "$ROOTFS/work/"
 
       - name: Build package in Arch rootfs
         env:
@@ -296,6 +310,7 @@ jobs:
           cat > "$RUNNER_TEMP/inner.sh" <<'INNER'
           #!/usr/bin/env bash
           set -euo pipefail
+          chmod 1777 /tmp
           # No full upgrade (-u): the rootfs only needs fakeroot and zstd, and a
           # system upgrade runs hooks (mkinitcpio, systemd) that cannot detect
           # a root filesystem inside the chroot.
@@ -304,7 +319,7 @@ jobs:
           chown -R builder:builder /work
           tarball="$(find /work -maxdepth 1 -name '*.tar.gz' | head -n 1)"
           test -n "$tarball"
-          su - builder -c "cd /work && bash build_arch_pkg.sh --tarball '$tarball' --version '$VERSION' --arch '$ARCH' --output /work/out"
+          su - builder -c "cd /work && bash /work/scripts/build_arch_pkg.sh --tarball '$tarball' --version '$VERSION' --arch '$ARCH' --output /work/out"
           INNER
           sudo cp "$RUNNER_TEMP/inner.sh" "$ROOTFS/work/inner.sh"
           sudo mount --bind /proc "$ROOTFS/proc"
