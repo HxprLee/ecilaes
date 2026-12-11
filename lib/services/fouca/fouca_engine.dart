@@ -76,6 +76,11 @@ class DspSettings {
   final double speed;
 
   /// The independent pitch offset in cents.
+  ///
+  /// With [syncPitch] on this is an extra offset on top of the speed's
+  /// own pitch shift (so a plain speed change sends 0); with sync off
+  /// it is the absolute target pitch. Use `playbackPitchCents` from
+  /// `playback_pitch.dart` to convert a UI ratio.
   final double pitchCents;
 
   /// Whether the speed change also shifts the pitch.

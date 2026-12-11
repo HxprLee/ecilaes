@@ -263,6 +263,11 @@ class SettingsSignal {
     playbackSpeed.value = prefs.getDouble('playbackSpeed') ?? 1.0;
     playbackPitch.value = prefs.getDouble('playbackPitch') ?? 1.0;
     syncPitchWithSpeed.value = prefs.getBool('syncPitchWithSpeed') ?? true;
+    // With sync on the pitch slider mirrors the speed, so keep the
+    // loaded values consistent even if an older prefs file disagrees.
+    if (syncPitchWithSpeed.value) {
+      playbackPitch.value = playbackSpeed.value;
+    }
 
     lastFmSessionKey.value = prefs.getString('lastFmSessionKey');
     lastFmUsername.value = prefs.getString('lastFmUsername');

@@ -504,7 +504,10 @@ class _SpeedQuickAction extends StatelessWidget {
       final pitch = settingsSignal.playbackPitch.value;
       final isModified = speed != 1.0 || pitch != 1.0;
       if (isModified) {
-        final numberText = speed
+        // Show the value that actually changed; pitch-only changes
+        // would otherwise display "1x".
+        final displayed = speed != 1.0 ? speed : pitch;
+        final numberText = displayed
             .toStringAsFixed(2)
             .replaceAll(RegExp(r'0+$'), '')
             .replaceAll(RegExp(r'\.$'), '');
