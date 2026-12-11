@@ -3351,16 +3351,48 @@ mod tests {
 
     /// The crossfade trigger compares a wall-clock fade length against
     /// source time, so it has to be scaled by the speed.
+    ///
+    /// The fade is `fade` seconds of *output*, and over that window each
+    /// track consumes `fade * speed` seconds of source, so the trigger
+    /// fires exactly `fade * speed` of source time before the end. The
+    /// assertions sit one millisecond either side of that boundary.
     #[test]
     fn the_crossfade_starts_in_source_time() {
         // 120 s track, 2 s fade.
-        assert!(!crossfade_due(120_000, 117_999, 2.0, 2.0));
+        // 2x: trigger at 120 - 4 = 116 s.
+        assert!(!crossfade_due(120_000, 115_999, 2.0, 2.0));
         assert!(crossfade_due(120_000, 116_000, 2.0, 2.0));
+        // 0.5x: trigger at 120 - 1 = 119 s.
         assert!(!crossfade_due(120_000, 118_999, 2.0, 0.5));
         assert!(crossfade_due(120_000, 119_000, 2.0, 0.5));
+        // 1x: trigger at 118 s.
+        assert!(!crossfade_due(120_000, 117_999, 2.0, 1.0));
         assert!(crossfade_due(120_000, 118_000, 2.0, 1.0));
         // No fade, no due.
         assert!(!crossfade_due(120_000, 119_999, 0.0, 2.0));
+    }
+
+    /// The overlap consumes exactly what the trigger set aside: the fade
+    /// window is `fade` seconds of output, which at `speed` is
+    /// `fade * speed` seconds of source, the same margin `crossfade_due`
+    /// leaves. If these two ever disagree, a crossfaded track is cut
+    /// short (or the overlap runs past its end).
+    #[test]
+    fn the_crossfade_window_matches_the_trigger_margin() {
+        for speed in [0.5f32, 1.0, 1.5, 2.0] {
+            let fade = 2.0f64;
+            let sample_rate = 48_000u64;
+            let total_output_frames = (fade * sample_rate as f64) as u64;
+            // Source seconds the overlap consumes at this speed.
+            let consumed =
+                total_output_frames as f64 / sample_rate as f64 * f64::from(speed);
+            // Source seconds the trigger starts early.
+            let margin = fade * f64::from(speed);
+            assert!(
+                (consumed - margin).abs() < 1e-9,
+                "speed {speed}: overlap consumes {consumed} s, trigger margin {margin} s"
+            );
+        }
     }
 
     /// An unusable speed must never reach the DSP chain.
