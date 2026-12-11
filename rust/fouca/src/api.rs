@@ -341,6 +341,11 @@ impl FoucaBridge {
     ///
     /// The three values have to arrive as one set: the engine decides how
     /// the speed and the pitch interact, so it needs both at once.
+    ///
+    /// `pitch_cents` composes with the speed's own pitch shift when
+    /// `sync_pitch` is on (send `0` for a plain turntable-style speed
+    /// change), and is the absolute target pitch when it is off. See
+    /// `DspParams::pitch_cents`.
     pub fn set_playback_params(&self, speed: f32, pitch_cents: f32, sync_pitch: bool) {
         if let Ok(engine) = self.engine.lock() {
             engine.set_playback_params(speed, pitch_cents, sync_pitch);

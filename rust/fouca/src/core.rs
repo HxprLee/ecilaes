@@ -646,9 +646,7 @@ fn worker_loop(
                     Ok(mut s) => {
                         // Opened with defaults: give it the live params now,
                         // or it would start a crossfade with the wrong EQ.
-                        s.set_speed(dsp_params.speed);
-                        s.set_pitch(dsp_params.pitch_cents);
-                        s.set_dsp_params(dsp_params);
+                        apply_playback_params(&mut s, dsp_params);
                         mixer.queued = Some(s);
                     }
                     Err(e) => worker.emit(AudioEvent::Error(format!("{e}"))),
@@ -701,11 +699,13 @@ fn worker_loop(
                     // first.
                     if let Some(o) = output.as_mut() {
                         o.flush();
-                        o.rebase_played_frames(ms);
+                        o.rebase_played_frames(ms, dsp_params.speed);
                     }
                 }
             }
             Ok(Command::SetDsp(params)) => {
+                let old_speed = dsp_params.speed;
+                let position = output.as_ref().map(|o| o.played_source_ms(old_speed)).unwrap_or(0);
                 dsp_params = merge_dsp(dsp_params, params);
                 crate::flog!(
                     1,
@@ -717,6 +717,11 @@ fn worker_loop(
                     dsp_params.pitch_cents
                 );
                 mixer.apply_params(dsp_params);
+                if dsp_params.speed != old_speed {
+                    if let Some(o) = output.as_mut() {
+                        o.rebase_played_frames(position, dsp_params.speed);
+                    }
+                }
                 publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetVolume(v)) => {
@@ -725,10 +730,17 @@ fn worker_loop(
                 publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetSpeed(speed)) => {
-                dsp_params.speed = speed;
+                let old_speed = dsp_params.speed;
+                let position = output.as_ref().map(|o| o.played_source_ms(old_speed)).unwrap_or(0);
+                dsp_params.speed = sanitize_speed(speed);
                 // The speed changes the pitch when sync is on, so the
                 // chain has to be told about the new speed too.
                 mixer.apply_params(dsp_params);
+                if dsp_params.speed != old_speed {
+                    if let Some(o) = output.as_mut() {
+                        o.rebase_played_frames(position, dsp_params.speed);
+                    }
+                }
                 publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::SetPitch(cents)) => {
@@ -741,13 +753,20 @@ fn worker_loop(
                 pitch_cents,
                 sync_pitch,
             }) => {
+                let old_speed = dsp_params.speed;
+                let position = output.as_ref().map(|o| o.played_source_ms(old_speed)).unwrap_or(0);
                 // The speed and the pitch interact, so they are pushed
                 // into the DSP chain as one set.
-                dsp_params.speed = speed;
+                dsp_params.speed = sanitize_speed(speed);
                 dsp_params.pitch_cents = pitch_cents;
                 dsp_params.sync_pitch = sync_pitch;
 
                 mixer.apply_params(dsp_params);
+                if dsp_params.speed != old_speed {
+                    if let Some(o) = output.as_mut() {
+                        o.rebase_played_frames(position, dsp_params.speed);
+                    }
+                }
                 publish(&worker.stats, |s| s.dsp = dsp_params);
             }
             Ok(Command::Shutdown) => break,
@@ -774,7 +793,7 @@ fn worker_loop(
                 Ok(mut stream) => {
                     publish(&worker.stats, |s| stream.describe(s));
                     // The playhead continues where it was.
-                    stream.rebase_played_frames(position);
+                    stream.rebase_played_frames(position, dsp_params.speed);
                     output = Some(stream);
                     worker.emit(AudioEvent::Error(
                         "The sound output changed. Playback carried on.".to_string(),
@@ -800,7 +819,7 @@ fn worker_loop(
                     source,
                 );
                 if let Some(o) = output.as_mut() {
-                    o.rebase_played_frames(position);
+                    o.rebase_played_frames(position, dsp_params.speed);
                 }
             }
             wants_play = was_playing;
@@ -936,7 +955,7 @@ fn load_source(
                 dur
             );
 
-            new_session.set_dsp_params(dsp_params);
+            apply_playback_params(&mut new_session, dsp_params);
             publish(&worker.stats, |s| {
                 s.container = Some(new_session.container.clone());
                 s.codec = Some(new_session.codec.clone());
@@ -967,7 +986,7 @@ fn load_source(
             // the old one's samples.
             if let Some(o) = output.as_mut() {
                 o.flush();
-                o.rebase_played_frames(0);
+                o.rebase_played_frames(0, dsp_params.speed);
             }
             mixer.current = Some(Track {
                 session: new_session,
@@ -1004,7 +1023,7 @@ fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
         reverb_mix: incoming.reverb_mix,
         reverb_room_size: incoming.reverb_room_size,
         reverb_damping: incoming.reverb_damping,
-        speed: incoming.speed,
+        speed: sanitize_speed(incoming.speed),
         pitch_cents: incoming.pitch_cents,
         sync_pitch: incoming.sync_pitch,
         dsee_enabled: incoming.dsee_enabled,
@@ -1380,15 +1399,25 @@ impl OutputStream {
     ///
     /// After a seek the device continues playing from the new position, so
     /// the counter has to start from there instead of from zero.
-    fn rebase_played_frames(&mut self, position_ms: u64) {
+    fn rebase_played_frames(&mut self, position_ms: u64, speed: f32) {
         let channels = self.channels as usize;
         if channels == 0 || self.sample_rate == 0 {
             return;
         }
         // The counter counts frames, not samples. The channel count does
-        // not belong in this conversion.
-        let frames = (position_ms * self.sample_rate as u64) / 1000;
+        // not belong in this conversion. The speed does: at 2x a source
+        // position is reached after half as many output frames.
+        let frames = played_frames_for_source_ms(position_ms, self.sample_rate, speed);
         self.played_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// The source-track position the device has played to, at [speed].
+    ///
+    /// Used to rebase the counter when the speed changes mid-track, so
+    /// the readout does not jump by the speed ratio.
+    fn played_source_ms(&self, speed: f32) -> u64 {
+        let played = self.played_frames.load(Ordering::Relaxed);
+        source_ms_from_played_frames(played, self.sample_rate, speed)
     }
 
     /// Drops everything the decoder queued and restarts the playhead.
@@ -1538,11 +1567,12 @@ impl OutputStream {
         // Close enough to the end with the next track in hand, so the
         // overlap starts now.
         let fade = mixer.crossfade_secs as f64;
-        let duration_secs = track.session.duration_ms as f64 / 1000.0;
-        let at_secs = track.session.position_ms as f64 / 1000.0;
-        let due = fade > 0.05
-            && duration_secs > fade * 2.0
-            && at_secs >= duration_secs - fade;
+        let due = crossfade_due(
+            track.session.duration_ms,
+            track.session.position_ms,
+            fade,
+            track.session.speed,
+        );
 
         if due && mixer.queued.is_some() {
             if let Some(next) = mixer.queued.take() {
@@ -1789,10 +1819,19 @@ impl OutputStream {
         }
 
         let played_frames = self.played_frames.load(Ordering::Relaxed);
-        // The counter counts frames, not samples, so it is divided by the
-        // sample rate alone. Dividing by the channel count as well made
-        // the readout advance at half speed for a stereo track.
-        let played_ms = (played_frames * 1000) / self.sample_rate as u64;
+        // The counter counts output frames, not samples, so it is divided
+        // by the sample rate alone (dividing by the channel count as well
+        // made the readout advance at half speed for a stereo track).
+        // It is scaled by the speed: at 2x the source playhead advances
+        // twice as fast as the output counter, and the old unscaled value
+        // clamped the readout to wall clock, so a 2x track only reached
+        // half its duration.
+        let speed = mixer
+            .current
+            .as_ref()
+            .map(|t| t.session.speed)
+            .unwrap_or(1.0);
+        let played_ms = source_ms_from_played_frames(played_frames, self.sample_rate, speed);
 
         // The decoder position is the ceiling: the device cannot have
         // consumed more audio than was decoded.
@@ -1866,9 +1905,7 @@ impl Mixer {
             .chain(self.queued.as_mut())
             .chain(self.fade_next.as_mut())
         {
-            session.set_speed(params.speed);
-            session.set_pitch(params.pitch_cents);
-            session.set_dsp_params(params);
+            apply_playback_params(session, params);
         }
     }
 }
@@ -1971,6 +2008,74 @@ fn container_name(source: &SourceKind) -> String {
             .unwrap_or_default(),
         SourceKind::Stream(_) => "MP4".to_string(),
     }
+}
+
+/// Clamps a requested speed into the supported range.
+///
+/// A non-finite or out-of-range speed must never reach the DSP chain:
+/// `ratio_to_cents(0.0)` is `-inf`, which would poison the pitch
+/// shifter. Anything unusable falls back to unity.
+fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Pushes the live playback params into a session.
+///
+/// The tempo speed has to reach the decoder (`set_speed`) as well as the
+/// DSP chain (`set_dsp_params`): a fresh session defaults to 1x, so
+/// arming only the DSP would play the next track at unity tempo while
+/// still applying the configured speed's pitch shift. Every path that
+/// arms a session — load, queue, crossfade partner, live settings —
+/// goes through here so they cannot drift apart.
+fn apply_playback_params(session: &mut DecodeSession, params: DspParams) {
+    session.set_speed(params.speed);
+    session.set_pitch(params.pitch_cents);
+    session.set_dsp_params(params);
+}
+
+/// The source-track position for a number of device frames played.
+///
+/// The device consumes output frames (wall clock). At speed 2 the
+/// source playhead advances twice as fast as the output counter, so
+/// the played-frame count has to be scaled by the speed before it can
+/// be compared with the decoder's source position.
+fn source_ms_from_played_frames(played_frames: u64, sample_rate: u32, speed: f32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let speed = f64::from(sanitize_speed(speed));
+    (played_frames as f64 * 1000.0 * speed / f64::from(sample_rate)) as u64
+}
+
+/// The device frames that correspond to a source-track position.
+///
+/// Inverse of [`source_ms_from_played_frames`], used to rebase the
+/// played-frame counter after a seek or a speed change.
+fn played_frames_for_source_ms(position_ms: u64, sample_rate: u32, speed: f32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let speed = f64::from(sanitize_speed(speed));
+    (position_ms as f64 * f64::from(sample_rate) / (1000.0 * speed)) as u64
+}
+
+/// Whether the crossfade overlap should start now.
+///
+/// The fade length is a wall-clock (output) duration, but the track
+/// position is in source time. At speed 2 only `fade / 2` source
+/// seconds remain in a `fade`-second overlap, so the trigger has to
+/// compare `fade * speed` of source time.
+fn crossfade_due(duration_ms: u64, position_ms: u64, fade_secs: f64, speed: f32) -> bool {
+    let duration_secs = duration_ms as f64 / 1000.0;
+    let at_secs = position_ms as f64 / 1000.0;
+    let speed = f64::from(sanitize_speed(speed));
+    fade_secs > 0.05
+        && duration_secs > fade_secs * 2.0 * speed
+        && at_secs >= duration_secs - fade_secs * speed
 }
 
 /// The DSP parameters a session should really run with.
@@ -3213,6 +3318,60 @@ mod tests {
         let frames = (position_ms * sample_rate * channels) / 1000;
         let rebuilt_ms = (frames * 1000) / (sample_rate * channels);
         assert_eq!(rebuilt_ms, position_ms);
+    }
+
+    /// The reported playhead is in source time, so it scales with speed.
+    ///
+    /// `played_frames` counts output frames (wall clock); at 2x the source
+    /// position advances twice as fast, and reporting the raw count made
+    /// the bar only reach half the track.
+    #[test]
+    fn the_playhead_scales_with_speed() {
+        assert_eq!(source_ms_from_played_frames(44_100, 44_100, 1.0), 1000);
+        assert_eq!(source_ms_from_played_frames(44_100, 44_100, 2.0), 2000);
+        assert_eq!(source_ms_from_played_frames(44_100, 44_100, 0.5), 500);
+        assert_eq!(source_ms_from_played_frames(0, 44_100, 2.0), 0);
+        assert_eq!(source_ms_from_played_frames(44_100, 0, 2.0), 0);
+    }
+
+    /// Rebasing the played-frame counter must round-trip at every speed:
+    /// seek to a source position, play some output frames, read the
+    /// position back.
+    #[test]
+    fn rebasing_the_playhead_round_trips_at_every_speed() {
+        for speed in [0.25f32, 0.5, 1.0, 1.5, 2.0] {
+            let frames = played_frames_for_source_ms(42_000, 48_000, speed);
+            let back = source_ms_from_played_frames(frames, 48_000, speed);
+            assert!(
+                (41_999..=42_000).contains(&back),
+                "speed {speed}: 42000 ms round-tripped to {back} ms"
+            );
+        }
+    }
+
+    /// The crossfade trigger compares a wall-clock fade length against
+    /// source time, so it has to be scaled by the speed.
+    #[test]
+    fn the_crossfade_starts_in_source_time() {
+        // 120 s track, 2 s fade.
+        assert!(!crossfade_due(120_000, 117_999, 2.0, 2.0));
+        assert!(crossfade_due(120_000, 116_000, 2.0, 2.0));
+        assert!(!crossfade_due(120_000, 118_999, 2.0, 0.5));
+        assert!(crossfade_due(120_000, 119_000, 2.0, 0.5));
+        assert!(crossfade_due(120_000, 118_000, 2.0, 1.0));
+        // No fade, no due.
+        assert!(!crossfade_due(120_000, 119_999, 0.0, 2.0));
+    }
+
+    /// An unusable speed must never reach the DSP chain.
+    #[test]
+    fn sanitize_speed_rejects_garbage() {
+        assert_eq!(sanitize_speed(1.5), 1.5);
+        assert_eq!(sanitize_speed(0.0), 0.25);
+        assert_eq!(sanitize_speed(99.0), 4.0);
+        assert_eq!(sanitize_speed(f32::NAN), 1.0);
+        assert_eq!(sanitize_speed(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_speed(f32::NEG_INFINITY), 1.0);
     }
 
     /// Regression test for the "audio plays too fast" bug.
