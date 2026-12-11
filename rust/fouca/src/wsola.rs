@@ -196,6 +196,14 @@ impl Wsola {
         self.fallback_frames
     }
 
+    /// The source frames still waiting in the unshifted fallback queue.
+    ///
+    /// Kept for tests and diagnostics: in steady state this is drained
+    /// with every output frame, so it stays at most one chunk long.
+    pub fn queued_frames(&self) -> usize {
+        self.queue.len() / self.channels.max(1)
+    }
+
     /// Clears all internal state (used on seek).
     pub fn reset(&mut self) {
         self.input.clear();
@@ -450,6 +458,12 @@ impl Wsola {
         let mut out = Vec::with_capacity(in_frames * ch);
         for _ in 0..in_frames {
             if self.ready_frames > 0 {
+                // Drain one unshifted source frame per output frame even
+                // when the shifted frame is used. The queue then stays
+                // aligned with the output position, does not grow for the
+                // whole track, and a later fallback cannot replay audio
+                // from the start of the track.
+                self.take_source_frame();
                 for _ in 0..ch {
                     if let Some(value) = self.ready.pop_front() {
                         out.push(value);
@@ -470,8 +484,18 @@ impl Wsola {
     /// Drops the audio that has been consumed.
     fn trim(&mut self) {
         // The source is needed for the correlation search and for the
-        // window that is being assembled.
-        let keep = (self.nominal.round() as i64 - SEARCH).max(self.input_base as i64) as usize;
+        // window that is being assembled. The correlation reference is
+        // the previous window's tail at `found + HOP`; for ratios below
+        // ~2/3 the nominal position is more than `SEARCH` past that
+        // point, so keeping only from `nominal - SEARCH` would drop the
+        // reference and silently disable alignment. Keep from whichever
+        // is earlier.
+        let nominal = self.nominal.round() as i64;
+        let keep = self
+            .found
+            .map(|found| (nominal - SEARCH).min(found as i64 + HOP as i64))
+            .unwrap_or(nominal - SEARCH)
+            .max(self.input_base as i64) as usize;
         if keep > self.input_base {
             let drop = (keep - self.input_base) * self.channels;
             self.input.drain(..drop.min(self.input.len()));
@@ -654,6 +678,79 @@ mod tests {
                 "ratio {ratio}: expected ~{expected} Hz, measured {measured}"
         );
         }
+    }
+
+    /// The unshifted fallback queue has to be drained with every output
+    /// frame.
+    ///
+    /// It used to be consumed only by the fallback branch, so in steady
+    /// state it grew for the whole track (~10 MB/min) and a later
+    /// fallback would replay audio from the start of the track.
+    #[test]
+    fn the_fallback_queue_is_drained_every_call() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 2);
+        wsola.set_ratio(1.5);
+
+        let data = sine(440.0, sr, 44100, 2);
+        for chunk in data.chunks(4096 * 2) {
+            let out = wsola.process(chunk);
+            assert_eq!(out.len(), chunk.len());
+            assert_eq!(
+                wsola.queued_frames(),
+                0,
+                "the fallback queue must not accumulate across chunks"
+            );
+        }
+    }
+
+    /// At low ratios the trim must keep the correlation reference (the
+    /// previous window's tail at `found + HOP`).
+    ///
+    /// Keeping only from `nominal - SEARCH` dropped that reference for
+    /// ratios below ~2/3, so every correlation came back as -inf and
+    /// alignment was silently disabled across chunks.
+    #[test]
+    fn low_ratio_keeps_the_correlation_reference_across_chunks() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 1);
+        wsola.set_ratio(0.5);
+
+        let data = sine(440.0, sr, 44100, 1);
+        for chunk in data.chunks(4096) {
+            let _ = wsola.process(chunk);
+            let Some(found) = wsola.found else {
+                continue;
+            };
+            assert!(
+                wsola.input_at(found + HOP, OVER).is_some(),
+                "correlation reference at {} dropped (input_base {})",
+                found + HOP,
+                wsola.input_base
+            );
+        }
+        assert!(wsola.found.is_some(), "no window was ever analysed");
+    }
+
+    /// Pitching down across chunk boundaries still lands on the ratio.
+    #[test]
+    fn pitch_shift_down_across_chunks() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 1);
+        wsola.set_ratio(0.5);
+
+        let data = sine(440.0, sr, 44100, 1);
+        let mut out = Vec::new();
+        for chunk in data.chunks(4096) {
+            out.extend_from_slice(&wsola.process(chunk));
+        }
+        assert_eq!(out.len(), data.len());
+
+        let measured = estimate_freq(&out[out.len() - 8192..], sr);
+        assert!(
+            (209.0..=231.0).contains(&measured),
+            "expected ~220 Hz, measured {measured}"
+        );
     }
 
     #[test]

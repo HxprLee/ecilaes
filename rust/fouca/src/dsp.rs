@@ -52,10 +52,18 @@ pub struct DspParams {
     pub reverb_damping: f32,
     /// Playback speed multiplier (tempo + pitch when `sync_pitch` is on).
     pub speed: f32,
-    /// Independent pitch multiplier (cents).
+    /// Independent pitch offset (cents).
     ///
-    /// The offset is relative to the *original* pitch, so it composes
-    /// with the speed multiplier instead of replacing it.
+    /// The meaning depends on `sync_pitch`:
+    ///
+    /// - Sync on: an *extra* offset applied on top of the pitch shift
+    ///   the speed already produced (the decoder reads the source at a
+    ///   different rate). Total pitch is
+    ///   `speed × 2^(pitch_cents/1200)`, so a caller mirroring the
+    ///   speed slider into the pitch slider must send `0` here.
+    /// - Sync off: the *absolute* target pitch relative to the source.
+    ///   The shifter cancels the speed's own shift, so the total pitch
+    ///   is `2^(pitch_cents/1200)` regardless of speed.
     pub pitch_cents: f32,
     /// When true, speed changes also shift pitch (like a turntable).
     pub sync_pitch: bool,
@@ -374,7 +382,14 @@ impl DspChain {
     /// no-op, because sync is on by default.
     fn sync_pitch_shifter(&mut self) {
         // The pitch the speed change already produced, in cents.
-        let speed_pitch = ratio_to_cents(self.params.speed);
+        // Sanitized defensively: `ratio_to_cents(0.0)` is `-inf`, which
+        // would poison the shifter ratio for every later chunk.
+        let speed = if self.params.speed.is_finite() {
+            self.params.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let speed_pitch = ratio_to_cents(speed);
 
         // The offset the shifter still has to apply.
         let offset = if self.params.sync_pitch {

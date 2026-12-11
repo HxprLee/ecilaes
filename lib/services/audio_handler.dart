@@ -31,6 +31,7 @@ import 'youtube_datasource.dart';
 import 'album_art_cache.dart';
 import 'audio_cache_service.dart';
 import 'fouca/fouca_engine.dart';
+import 'playback_pitch.dart';
 import 'playback_history_service.dart';
 import '../widgets/components/app_toast.dart';
 
@@ -624,11 +625,19 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> setPlaybackSpeed(double speed) async {
     try {
       final engine = await _requireEngine();
+      final sync = settingsSignal.syncPitchWithSpeed.value;
       await engine.setPlaybackParams(
         speed: speed,
-        pitchCents: (settingsSignal.playbackPitch.value - 1.0) * 1200.0,
-        syncPitch: settingsSignal.syncPitchWithSpeed.value,
+        pitchCents: clampedPlaybackPitchCents(
+          settingsSignal.playbackPitch.value,
+          syncWithSpeed: sync,
+          speed: speed,
+        ),
+        syncPitch: sync,
       );
+      // Keep the media session's speed current so lock-screen /
+      // notification position extrapolation uses the live tempo.
+      playbackState.add(playbackState.value.copyWith(speed: speed));
     } catch (_) {
       // The engine may not be up yet; the settings effect re-applies it.
     }
@@ -643,7 +652,11 @@ class MyAudioHandler extends BaseAudioHandler {
         // external change — and a stale speed makes the engine compute
         // the wrong pitch offset.
         speed: settingsSignal.playbackSpeed.value,
-        pitchCents: (pitch - 1.0) * 1200.0,
+        pitchCents: clampedPlaybackPitchCents(
+          pitch,
+          syncWithSpeed: settingsSignal.syncPitchWithSpeed.value,
+          speed: settingsSignal.playbackSpeed.value,
+        ),
         syncPitch: settingsSignal.syncPitchWithSpeed.value,
       );
     } catch (_) {
@@ -705,7 +718,11 @@ class MyAudioHandler extends BaseAudioHandler {
       reverbRoomSize: settingsSignal.reverbRoomSize.value,
       reverbDamping: settingsSignal.reverbDamping.value,
       speed: settingsSignal.playbackSpeed.value,
-      pitchCents: (settingsSignal.playbackPitch.value - 1.0) * 1200.0,
+      pitchCents: clampedPlaybackPitchCents(
+        settingsSignal.playbackPitch.value,
+        syncWithSpeed: settingsSignal.syncPitchWithSpeed.value,
+        speed: settingsSignal.playbackSpeed.value,
+      ),
       syncPitch: settingsSignal.syncPitchWithSpeed.value,
       dseeEnabled: settingsSignal.dseeHxEnabled.value,
     );

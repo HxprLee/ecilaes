@@ -365,6 +365,8 @@ fn speed_shifts_the_pitch_when_sync_is_on() {
 
     // The source is a 440 Hz sine. Reading it at twice the rate doubles
     // the pitch, which is the "sync" behaviour of a turntable.
+    // `pitch_cents = 0` is exactly what the app sends with sync on: the
+    // speed's own shift is the whole pitch change.
     let (mono, rate) = decode_mono(&path, 2.0, true, 0.0);
 
     // The measurement window skips the algorithm's startup latency.
@@ -390,6 +392,47 @@ fn speed_keeps_the_pitch_when_sync_is_off() {
     assert!(
         (400.0..=480.0).contains(&measured),
         "the pitch must stay at 440 Hz, measured {measured}"
+    );
+}
+
+/// With sync off, `pitch_cents` is the absolute target pitch, even at a
+/// non-unity speed: the shifter cancels the speed's shift and applies
+/// the request. This combination was previously untested (the absolute
+/// pitch test only ran at speed 1.0).
+#[test]
+fn independent_pitch_is_absolute_at_a_non_unity_speed() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    // 1.5x absolute pitch (1200 * log2(1.5) cents) at 2x speed, sync off.
+    let cents = (1200.0f64 * 1.5f64.log2()) as f32;
+    let (mono, rate) = decode_mono(&path, 2.0, false, cents);
+
+    let measured = estimate_freq(&mono[8192..], rate);
+    assert!(
+        (620.0..=700.0).contains(&measured),
+        "expected ~660 Hz (absolute 1.5x), measured {measured}"
+    );
+}
+
+/// With sync on, `pitch_cents` composes on top of the speed's own shift:
+/// 2x speed plus an octave of extra offset is 4x pitch overall. Locks
+/// the contract so a future "always absolute" change is deliberate.
+#[test]
+fn sync_on_composes_the_pitch_request_with_the_speed() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    let (mono, rate) = decode_mono(&path, 2.0, true, 1200.0);
+
+    let measured = estimate_freq(&mono[8192..], rate);
+    assert!(
+        (1650.0..=1870.0).contains(&measured),
+        "expected ~1760 Hz (2x speed, +1 octave), measured {measured}"
     );
 }
 
