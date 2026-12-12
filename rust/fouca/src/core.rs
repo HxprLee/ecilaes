@@ -286,8 +286,6 @@ enum Command {
     SetCrossfade(f32),
     SetDsp(DspParams),
     SetVolume(f32),
-    SetSpeed(f32),
-    SetPitch(f32),
     /// The speed, the pitch offset and the sync flag, as one set.
     ///
     /// They have to arrive together: the engine decides how the speed and
@@ -516,13 +514,23 @@ impl FoucaEngine {
     }
 
     /// Sets the playback speed multiplier.
+    ///
+    /// Atomic-preserving wrapper: reads the currently published
+    /// `(speed, pitch, sync)` triple, substitutes the speed, and
+    /// sends the triple as one set. A split command would let the
+    /// worker apply an intermediate state where the pitch offset was
+    /// computed for the old speed.
     pub fn set_speed(&self, speed: f32) {
-        let _ = self.tx.send(Command::SetSpeed(speed));
+        let cur = self.stats().dsp;
+        self.set_playback_params(speed, cur.pitch_cents, cur.sync_pitch);
     }
 
     /// Sets the independent pitch offset in cents.
+    ///
+    /// Atomic-preserving wrapper, like `set_speed`.
     pub fn set_pitch(&self, pitch_cents: f32) {
-        let _ = self.tx.send(Command::SetPitch(pitch_cents));
+        let cur = self.stats().dsp;
+        self.set_playback_params(cur.speed, pitch_cents, cur.sync_pitch);
     }
 
     /// Sets the speed, the pitch offset and the sync flag together.
@@ -689,6 +697,17 @@ fn worker_loop(
             }
             Ok(Command::Seek(ms)) => {
                 crate::flog!(1, "seek: {ms} ms");
+                // A seek mid-fade cancels the overlap: its buffers hold
+                // pre-seek audio from both tracks. The incoming partner
+                // goes back to the queue so gapless/crossfade can re-arm.
+                if mixer.fade.is_some() {
+                    if let Some(next) = mixer.fade_next.take() {
+                        if mixer.queued.is_none() {
+                            mixer.queued = Some(next);
+                        }
+                    }
+                    mixer.fade = None;
+                }
                 if let Some(track) = mixer.current.as_mut() {
                     track.session.seek(ms);
                     worker.position_ms.store(ms, Ordering::Relaxed);
@@ -729,25 +748,6 @@ fn worker_loop(
                 mixer.apply_params(dsp_params);
                 publish(&worker.stats, |s| s.dsp = dsp_params);
             }
-            Ok(Command::SetSpeed(speed)) => {
-                let old_speed = dsp_params.speed;
-                let position = output.as_ref().map(|o| o.played_source_ms(old_speed)).unwrap_or(0);
-                dsp_params.speed = sanitize_speed(speed);
-                // The speed changes the pitch when sync is on, so the
-                // chain has to be told about the new speed too.
-                mixer.apply_params(dsp_params);
-                if dsp_params.speed != old_speed {
-                    if let Some(o) = output.as_mut() {
-                        o.rebase_played_frames(position, dsp_params.speed);
-                    }
-                }
-                publish(&worker.stats, |s| s.dsp = dsp_params);
-            }
-            Ok(Command::SetPitch(cents)) => {
-                dsp_params.pitch_cents = cents;
-                mixer.apply_params(dsp_params);
-                publish(&worker.stats, |s| s.dsp = dsp_params);
-            }
             Ok(Command::SetPlaybackParams {
                 speed,
                 pitch_cents,
@@ -758,7 +758,7 @@ fn worker_loop(
                 // The speed and the pitch interact, so they are pushed
                 // into the DSP chain as one set.
                 dsp_params.speed = sanitize_speed(speed);
-                dsp_params.pitch_cents = pitch_cents;
+                dsp_params.pitch_cents = sanitize_pitch(pitch_cents);
                 dsp_params.sync_pitch = sync_pitch;
 
                 mixer.apply_params(dsp_params);
@@ -1010,8 +1010,9 @@ fn load_source(
 /// Merges a DSP push into the current parameters.
 ///
 /// The push carries the EQ, the reverb and the gain. The master volume
-/// has its own command, so it is kept — otherwise every EQ tweak would
-/// jump the volume back to unity.
+/// and the `(speed, pitch, sync)` triple have their own commands, so
+/// they are kept — otherwise every EQ tweak would reset the volume to
+/// unity and the tempo/pitch to whatever defaults the push carried.
 fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
     DspParams {
         volume: current.volume,
@@ -1023,9 +1024,9 @@ fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
         reverb_mix: incoming.reverb_mix,
         reverb_room_size: incoming.reverb_room_size,
         reverb_damping: incoming.reverb_damping,
-        speed: sanitize_speed(incoming.speed),
-        pitch_cents: incoming.pitch_cents,
-        sync_pitch: incoming.sync_pitch,
+        speed: current.speed,
+        pitch_cents: current.pitch_cents,
+        sync_pitch: current.sync_pitch,
         dsee_enabled: incoming.dsee_enabled,
     }
 }
@@ -1494,6 +1495,20 @@ impl OutputStream {
         rest.len()
     }
 
+    /// Pushes samples and counts the frames actually queued.
+    ///
+    /// `produced_frames` is the epoch the callback compares
+    /// `switch_at` against, so every path that queues audio — normal
+    /// pump, EOF drains, fade mixes — must count through here.
+    /// Counting only the fade pump left `switch_at` at a stale epoch
+    /// for gapless switches.
+    fn push_counted(&mut self, samples: &[f32]) -> usize {
+        let dropped = self.push_samples(samples);
+        let pushed = (samples.len() - dropped) / self.channels.max(1) as usize;
+        self.produced_frames.fetch_add(pushed as u64, Ordering::Relaxed);
+        dropped
+    }
+
     /// How many output frames have been produced so far.
     ///
     /// The switch frame is counted against this, so the switch lands on an
@@ -1598,17 +1613,16 @@ impl OutputStream {
             // real frames out, and nothing past the source's final frame is
             // emitted. This runs at the source rate, before the resampler,
             // so it behaves the same whether the rates match or not.
-            let latency = track.session.dsp_latency_frames();
-            if latency > 0 {
-                let channels = track.session.channels as usize;
-                let mut drain = vec![0.0f32; latency * channels];
-                track.session.process(&mut drain);
+            // Drain the DSP chain at the source rate, before the
+            // resampler, exactly like the normal path.
+            let drain = track.session.drain_eof();
+            if !drain.is_empty() {
                 let drained = if track.session.sample_rate != self.sample_rate {
                     track.session.resample(&drain, self.sample_rate)
                 } else {
                     drain
                 };
-                self.push_samples(&remap_channels(
+                self.push_counted(&remap_channels(
                     &drained,
                     track.session.channels as usize,
                     self.channels as usize,
@@ -1616,13 +1630,15 @@ impl OutputStream {
             }
 
             // The source is exhausted. Flush whatever the resampler is
-            // still holding so the last frames are not dropped.
+            // still holding so the last frames are not dropped. This
+            // output is already device-rate and already processed:
+            // it must not re-enter the DSP chain (the old code ran
+            // `process()` here, applying EQ/reverb/pitch a second time
+            // at the wrong rate).
             if track.session.sample_rate != self.sample_rate {
                 let tail = track.session.resample_flush(self.sample_rate);
                 if !tail.is_empty() {
-                    let mut tail = tail;
-                    track.session.process(&mut tail);
-                    self.push_samples(&remap_channels(
+                    self.push_counted(&remap_channels(
                         &tail,
                         track.session.channels as usize,
                         self.channels as usize,
@@ -1666,7 +1682,7 @@ impl OutputStream {
         // Anything that did not fit is a shortfall, and it has to be
         // reported: a silent drop throws away audio that was never
         // played, which is an audible skip.
-        let dropped = self.push_samples(&samples);
+        let dropped = self.push_counted(&samples);
         if dropped > 0 {
             eprintln!(
                 "fouca: the output ring was too small, dropped {} samples",
@@ -1715,6 +1731,19 @@ impl OutputStream {
             let mut buf = vec![0.0f32; CHUNK_FRAMES * track.session.channels as usize];
             let decoded = track.session.decode_next(&mut buf)?;
             if decoded == 0 {
+                // Drain the chain so the withheld tail (WSOLA/DSEE
+                // latency) still enters the mix shifted/processed.
+                let drained = track.session.drain_eof();
+                if !drained.is_empty() {
+                    let drained = if track.session.sample_rate != self.sample_rate {
+                        track.session.resample(&drained, self.sample_rate)
+                    } else {
+                        drained
+                    };
+                    let drained =
+                        remap_channels(&drained, track.session.channels as usize, channels);
+                    fade.out.extend_from_slice(&drained);
+                }
                 fade.out_ended = true;
                 break;
             }
@@ -1740,6 +1769,17 @@ impl OutputStream {
             let mut buf = vec![0.0f32; CHUNK_FRAMES * track.channels as usize];
             let decoded = track.decode_next(&mut buf)?;
             if decoded == 0 {
+                let drained = track.drain_eof();
+                if !drained.is_empty() {
+                    let drained = if track.sample_rate != self.sample_rate {
+                        track.resample(&drained, self.sample_rate)
+                    } else {
+                        drained
+                    };
+                    let drained =
+                        remap_channels(&drained, track.channels as usize, channels);
+                    fade.inc.extend_from_slice(&drained);
+                }
                 fade.inc_ended = true;
                 break;
             }
@@ -1757,9 +1797,7 @@ impl OutputStream {
         // Mix the overlap.
         let (mixed, frames) = fade.mix(CHUNK_FRAMES, channels);
         if frames > 0 {
-            self.push_samples(&mixed);
-            self.produced_frames
-                .fetch_add(frames as u64, Ordering::Relaxed);
+            self.push_counted(&mixed);
             if let Some(track) = current.as_mut() {
                 track.frames += frames as u64;
             }
@@ -1769,7 +1807,7 @@ impl OutputStream {
         if fade.is_over() {
             let rest = std::mem::take(&mut fade.inc);
             if !rest.is_empty() {
-                self.push_samples(&rest);
+                self.push_counted(&rest);
             }
             if let Some(next) = fade_next.take() {
                 mixer.current = Some(Track {
@@ -1940,7 +1978,6 @@ pub struct DecodeSession {
     frames_consumed_frac: f64,
     dsp: DspChain,
     speed: f32,
-    pitch_cents: f32,
     /// The resampler, kept across chunks so its overlap state survives.
     resampler: Option<rubato::FftFixedInOut<f32>>,
     /// The resampler's input chunk size, in frames.
@@ -1968,6 +2005,17 @@ pub struct DecodeSession {
     /// Resetting it per call silently drops the packet tail, which plays
     /// as audible skipping and a too-fast track.
     packet_cursor: f32,
+    /// Anti-alias lowpass filters (3 cascaded biquads per channel),
+    /// built lazily for the current speed > 1.0 and dropped when the
+    /// speed changes. `None` at speed <= 1.0: no decimation happens
+    /// there, so no anti-alias filter is needed.
+    speed_lp: Option<Vec<[crate::dsp::Biquad; 3]>>,
+    /// The last frame of the previous packet.
+    ///
+    /// Cubic interpolation below 1.0x reads one frame behind the
+    /// cursor; at a packet boundary that frame lives in the previous
+    /// packet, which has already been replaced.
+    prev_frame: Vec<f32>,
     /// Whether the format reader hit end-of-file.
     ///
     /// Once set, `decode_next` returns `Ok(0)` instead of resurrecting the
@@ -2023,6 +2071,32 @@ fn sanitize_speed(speed: f32) -> f32 {
     }
 }
 
+/// Clamps a requested pitch offset into the supported range.
+///
+/// A non-finite pitch must never reach the DSP chain: `cents_to_ratio`
+/// propagates NaN through its clamp, and a NaN ratio poisons the
+/// shifter's nominal/read positions permanently. Anything unusable
+/// falls back to no offset, mirroring `sanitize_speed`'s fallback.
+fn sanitize_pitch(pitch_cents: f32) -> f32 {
+    if pitch_cents.is_finite() {
+        pitch_cents.clamp(-2400.0, 2400.0)
+    } else {
+        0.0
+    }
+}
+
+/// Four-point cubic Lagrange interpolation at `x` in `[0, 1)`, over
+/// the samples at -1, 0, 1, 2. Used for the fractional source cursor
+/// at speed < 1.0, where the old nearest-frame stepping repeated
+/// frames (zero-order hold) and produced staircase images.
+fn cubic_interp(p0: f32, p1: f32, p2: f32, p3: f32, x: f32) -> f32 {
+    let w0 = -x * (x - 1.0) * (x - 2.0) / 6.0;
+    let w1 = (x + 1.0) * (x - 1.0) * (x - 2.0) / 2.0;
+    let w2 = -(x + 1.0) * x * (x - 2.0) / 2.0;
+    let w3 = (x + 1.0) * x * (x - 1.0) / 6.0;
+    w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3
+}
+
 /// Pushes the live playback params into a session.
 ///
 /// The tempo speed has to reach the decoder (`set_speed`) as well as the
@@ -2033,7 +2107,6 @@ fn sanitize_speed(speed: f32) -> f32 {
 /// goes through here so they cannot drift apart.
 fn apply_playback_params(session: &mut DecodeSession, params: DspParams) {
     session.set_speed(params.speed);
-    session.set_pitch(params.pitch_cents);
     session.set_dsp_params(params);
 }
 
@@ -2066,9 +2139,13 @@ fn played_frames_for_source_ms(position_ms: u64, sample_rate: u32, speed: f32) -
 /// Whether the crossfade overlap should start now.
 ///
 /// The fade length is a wall-clock (output) duration, but the track
-/// position is in source time. At speed 2 only `fade / 2` source
-/// seconds remain in a `fade`-second overlap, so the trigger has to
-/// compare `fade * speed` of source time.
+/// position is in source time. During `fade_secs` of output at speed
+/// `s`, `fade_secs * s` source seconds are consumed, so the trigger
+/// fires when the remaining source time equals `fade_secs * speed`
+/// (at speed 2, `2 * fade` source seconds remain). The
+/// `2 * fade * speed` guard keeps the trigger point past the midpoint
+/// of short tracks, and the 0.05 s floor ignores degenerate fades.
+/// A track shorter than the guard never crossfades.
 fn crossfade_due(duration_ms: u64, position_ms: u64, fade_secs: f64, speed: f32) -> bool {
     let duration_secs = duration_ms as f64 / 1000.0;
     let at_secs = position_ms as f64 / 1000.0;
@@ -2347,7 +2424,6 @@ impl DecodeSession {
             frames_consumed_frac: 0.0,
             dsp: DspChain::new(sample_rate as f32, channels as usize),
             speed: 1.0,
-            pitch_cents: 0.0,
             resampler: None,
             resample_chunk,
             resample_target: None,
@@ -2356,6 +2432,8 @@ impl DecodeSession {
             packet_buffer: Vec::new(),
             packet_frames: 0,
             packet_cursor: 0.0,
+            speed_lp: None,
+            prev_frame: Vec::new(),
             reached_eof: false,
             source: source.clone(),
             track_gain_db,
@@ -2385,16 +2463,26 @@ impl DecodeSession {
             self.packet_buffer.clear();
             self.packet_frames = 0;
             self.packet_cursor = 0.0;
+            self.speed_lp = None;
+            self.prev_frame.clear();
             self.reached_eof = false;
+            // The resampler keeps pre-seek samples in its overlap and in
+            // `resample_pending`; leaving them splices audio from before
+            // the seek into the new position.
+            self.resampler = None;
+            self.resample_pending.clear();
             self.dsp.reset();
         }
     }
 
-    /// Sets the playback speed. v1 applies speed at the decode stage by
-    /// writing fewer or more output frames per decoded frame; the tempo
-    /// algorithm is refined in a later phase.
+    /// Sets the playback speed.
+    ///
+    /// Applied at the decode stage: the source cursor advances by
+    /// `speed` frames per output frame, interpolated below 1.0 and
+    /// anti-alias filtered above 1.0 (see `decode_next`).
     pub fn set_speed(&mut self, speed: f32) {
-        self.speed = speed.clamp(0.25, 4.0);
+        self.speed = sanitize_speed(speed);
+        self.speed_lp = None;
     }
 
     /// Pushes the DSP parameters into the chain.
@@ -2420,6 +2508,22 @@ impl DecodeSession {
     /// last real frames leave the chain instead of being dropped.
     pub fn dsp_latency_frames(&self) -> usize {
         self.dsp.latency_frames()
+    }
+
+    /// Drains the DSP chain at end of stream, at the source rate.
+    ///
+    /// Feeds exactly `dsp_latency_frames()` of silence through the
+    /// chain: the WSOLA lookahead and the DSEE queue release the real
+    /// tail shifted/processed, followed by silence. The result still
+    /// needs resampling to the device rate by the caller.
+    pub fn drain_eof(&mut self) -> Vec<f32> {
+        let latency = self.dsp_latency_frames();
+        if latency == 0 {
+            return Vec::new();
+        }
+        let mut drain = vec![0.0f32; latency * self.channels.max(1) as usize];
+        self.process(&mut drain);
+        drain
     }
 
     /// Runs the processing chain over [buffer].
@@ -2452,17 +2556,56 @@ impl DecodeSession {
         }
     }
 
-    /// Sets the independent pitch offset in cents.
-    fn set_pitch(&mut self, pitch_cents: f32) {
-        self.pitch_cents = pitch_cents.clamp(-2400.0, 2400.0);
+    /// Filters a freshly decoded packet for decimation at `speed`.
+    ///
+    /// Above 1.0 the cursor skips source frames, which aliases any
+    /// content above `sample_rate / (2 * speed)` back into the audible
+    /// band. Three cascaded Butterworth biquads per channel at
+    /// `0.45 * sample_rate / speed` suppress that before the skip.
+    /// State carries across packets; the filters are dropped when the
+    /// speed changes.
+    fn apply_speed_lp(&mut self, channels: usize, speed: f32) {
+        let stale = self
+            .speed_lp
+            .as_ref()
+            .map(|f| f.len() != channels)
+            .unwrap_or(true);
+        if stale {
+            let cutoff = 0.45 * self.sample_rate as f32 / speed;
+            let sr = self.sample_rate as f32;
+            self.speed_lp = Some(
+                (0..channels)
+                    .map(|_| {
+                        [
+                            crate::dsp::Biquad::lowpass(cutoff, sr),
+                            crate::dsp::Biquad::lowpass(cutoff, sr),
+                            crate::dsp::Biquad::lowpass(cutoff, sr),
+                        ]
+                    })
+                    .collect(),
+            );
+        }
+        let mut filters = self.speed_lp.take().unwrap();
+        for frame in self.packet_buffer.chunks_exact_mut(channels) {
+            for c in 0..channels {
+                let mut x = frame[c];
+                for b in filters[c].iter_mut() {
+                    x = b.process(x);
+                }
+                frame[c] = x;
+            }
+        }
+        self.speed_lp = Some(filters);
     }
 
     /// Decodes the next chunk into `out`, returning the number of samples.
     ///
     /// The loop keeps pulling packets until the output buffer is full or the
-    /// source is exhausted. The speed ratio is applied by consuming source
-    /// frames at `1 / speed` intervals, so a speed of 2.0 emits half as many
-    /// frames and a speed of 0.5 emits twice as many.
+    /// source is exhausted. The speed ratio is applied by advancing the
+    /// source cursor by `speed` frames per output frame: 2.0 consumes two
+    /// source frames per output frame, 0.5 consumes half a frame. Between
+    /// integer positions the value is cubic-interpolated, and packets are
+    /// anti-alias filtered before decimation above 1.0.
     pub fn decode_next(&mut self, out: &mut [f32]) -> Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -2470,7 +2613,7 @@ impl DecodeSession {
 
         let channels = self.channels as usize;
         let mut total = 0usize;
-        let speed = self.speed.max(0.01);
+        let speed = sanitize_speed(self.speed);
         // Source frames consumed per output frame.
         //
         // A speed of 2.0 consumes two source frames per output frame, so the
@@ -2523,6 +2666,9 @@ impl DecodeSession {
                 sample_buf.copy_interleaved_ref(decoded);
 
                 self.packet_buffer = sample_buf.samples().to_vec();
+                if speed > 1.0 && frame_count > 0 {
+                    self.apply_speed_lp(channels, speed);
+                }
                 self.packet_frames = frame_count as usize;
                 self.packet_cursor = 0.0;
                 have_packet = true;
@@ -2541,16 +2687,41 @@ impl DecodeSession {
             let idx = self.packet_cursor as usize;
             if idx >= self.packet_frames {
                 // Packet spent: clear it so the next iteration fetches a
-                // fresh packet instead of re-reading this one.
+                // fresh packet instead of re-reading this one. Keep its
+                // last frame for interpolation across the boundary.
+                if self.packet_frames > 0 {
+                    let start = (self.packet_frames - 1) * channels;
+                    self.prev_frame = self.packet_buffer[start..start + channels].to_vec();
+                }
                 have_packet = false;
                 self.packet_frames = 0;
                 self.packet_cursor = 0.0;
                 continue;
             }
 
-            let base = idx * channels;
+            let frac = self.packet_cursor - idx as f32;
+            // Packet index for interpolation taps: the previous packet's
+            // last frame stands in for -1 (handled in `at`), and the
+            // last frame is clamped for +1/+2 past the end — the next
+            // packet has not been decoded yet, and one clamped frame
+            // per packet is below audibility.
+            let last = self.packet_frames as i64 - 1;
             for c in 0..channels {
-                out[total + c] = self.packet_buffer[base + c];
+                let at = |i: i64| -> f32 {
+                    if i < 0 {
+                        self.prev_frame
+                            .get(c)
+                            .copied()
+                            .unwrap_or_else(|| self.packet_buffer[c])
+                    } else {
+                        self.packet_buffer[i.clamp(0, last) as usize * channels + c]
+                    }
+                };
+                out[total + c] = if frac == 0.0 {
+                    self.packet_buffer[idx * channels + c]
+                } else {
+                    cubic_interp(at(idx as i64 - 1), at(idx as i64), at(idx as i64 + 1), at(idx as i64 + 2), frac)
+                };
             }
             total += channels;
 
@@ -2570,6 +2741,10 @@ impl DecodeSession {
                 // engine would replay this packet from the start. That
                 // duplicated a quarter of every FLAC and AAC track, which
                 // is the stutter.
+                if self.packet_frames > 0 {
+                    let start = (self.packet_frames - 1) * channels;
+                    self.prev_frame = self.packet_buffer[start..start + channels].to_vec();
+                }
                 have_packet = false;
                 self.packet_frames = 0;
                 self.packet_cursor = 0.0;
@@ -3393,6 +3568,29 @@ mod tests {
                 "speed {speed}: overlap consumes {consumed} s, trigger margin {margin} s"
             );
         }
+    }
+
+    /// A non-finite pitch must never reach the DSP chain.
+    #[test]
+    fn sanitize_pitch_rejects_garbage() {
+        assert_eq!(sanitize_pitch(1200.0), 1200.0);
+        assert_eq!(sanitize_pitch(9999.0), 2400.0);
+        assert_eq!(sanitize_pitch(-9999.0), -2400.0);
+        assert_eq!(sanitize_pitch(f32::NAN), 0.0);
+        assert_eq!(sanitize_pitch(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_pitch(f32::NEG_INFINITY), 0.0);
+    }
+
+    /// Cubic interpolation passes through its centre samples exactly
+    /// and stays smooth between them.
+    #[test]
+    fn cubic_interp_hits_the_samples_and_stays_bounded() {
+        assert!((cubic_interp(0.0, 1.0, 2.0, 3.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((cubic_interp(0.0, 1.0, 2.0, 3.0, 0.5) - 1.5).abs() < 1e-6);
+        // A linear ramp is reproduced exactly at any fraction.
+        assert!((cubic_interp(0.0, 10.0, 20.0, 30.0, 0.25) - 12.5).abs() < 1e-4);
+        // Constant input stays constant (weights sum to 1).
+        assert!((cubic_interp(2.0, 2.0, 2.0, 2.0, 0.37) - 2.0).abs() < 1e-6);
     }
 
     /// An unusable speed must never reach the DSP chain.

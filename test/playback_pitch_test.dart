@@ -69,41 +69,37 @@ void main() {
       expect(playbackPitchCents(double.infinity, syncWithSpeed: false), 0.0);
     });
 
-    test('leaves every in-range sync-off combination untouched', () {
-      // The shifter's reachable pitch is 0.25x..4x, which is exactly
-      // speed * pitch in the supported corner.
-      for (final speed in [1.0, 2.0]) {
+    test('sends the absolute pitch for every sync-off combination', () {
+      // The engine subtracts the speed's own pitch shift itself, so
+      // Dart must send the absolute target. Pre-subtracting `speed`
+      // here cancelled the speed twice: speed 2, pitch 1.0x played at
+      // 0.5x instead of 1.0x.
+      for (final speed in [0.5, 1.0, 2.0]) {
         for (final pitch in [0.5, 1.0, 2.0]) {
-          if (speed * pitch > 4.0 || speed * pitch < 0.25) continue;
           expect(
             clampedPlaybackPitchCents(
               pitch,
               syncWithSpeed: false,
               speed: speed,
             ),
-            closeTo(
-              playbackPitchCents(pitch, syncWithSpeed: false) -
-                  1200.0 * math.log(speed) / math.ln2,
-              1e-9,
-            ),
-            reason: 'speed $speed pitch $pitch is inside the range',
+            closeTo(playbackPitchCents(pitch, syncWithSpeed: false), 1e-9),
+            reason: 'speed $speed pitch $pitch must be absolute',
           );
         }
       }
     });
 
-    test('saturates at the shifter limit instead of lying at the corners', () {
-      // speed 2.0 with pitch 0.25 wants 0.125x total pitch; the shifter
-      // cannot go below 0.25x, so the offset saturates at -2400 cents
-      // (which the engine plays as 0.5x, the closest it can do).
+    test('saturates at the total-pitch limit instead of lying at the corners', () {
+      // Absolute pitch 0.25x is -2400 cents at any speed: the engine
+      // derives the shifter offset from it.
       expect(
         clampedPlaybackPitchCents(0.25, syncWithSpeed: false, speed: 2.0),
         closeTo(-2400.0, 1e-9),
       );
-      // speed 0.25 with pitch 2.0 wants 8x; it saturates at +2400 cents.
+      // Absolute pitch 2.0x is +1200 cents at any speed.
       expect(
         clampedPlaybackPitchCents(2.0, syncWithSpeed: false, speed: 0.25),
-        closeTo(2400.0, 1e-9),
+        closeTo(1200.0, 1e-9),
       );
       // Nothing ever exceeds the engine's +/- two-octave range.
       for (final speed in [0.25, 0.5, 1.0, 2.0]) {
@@ -125,6 +121,27 @@ void main() {
           0.0,
         );
       }
+    });
+
+    test('a mirrored pitch does not double the pitch when sync is on', () {
+      // The UI mirrors pitch = speed while sync is on. If that mirrored
+      // value were sent as an offset the total pitch would be
+      // speed x speed: 2x speed sounded like 4x.
+      for (final speed in [0.25, 0.5, 1.0, 1.5, 2.0]) {
+        expect(
+          clampedPlaybackPitchCents(speed, syncWithSpeed: true, speed: speed),
+          0.0,
+          reason: 'speed $speed must be a plain tempo change',
+        );
+      }
+    });
+
+    test('unchecking sync keeps the absolute pitch', () {
+      // With sync off the pitch slider is absolute, whatever the speed.
+      expect(
+        clampedPlaybackPitchCents(1.5, syncWithSpeed: false, speed: 2.0),
+        closeTo(1200.0 * math.log(1.5) / math.ln2, 1e-9),
+      );
     });
   });
 }

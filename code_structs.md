@@ -358,7 +358,14 @@ InnerTube client.
 ```
 <appSupport>/ecilaes_cache/songs/<SongSource.name>/<providerId>.audio
 <appSupport>/ecilaes_cache/songs/<SongSource.name>/<providerId>.loudness
+<platformCacheDir>/ecilaes/innertube_visitor
 ```
+
+- `innertube_visitor` — the InnerTube visitor id, cached by the Rust resolver
+  so it survives restarts. It lives under the platform cache directory
+  (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `Library/Caches` on macOS,
+  `%LOCALAPPDATA%` on Windows), not the app-support root, and is deleted
+  whenever the resolver resets it after a bot check.
 
 - `songs/youtubeMusic/` — YouTube Music cached streams
 

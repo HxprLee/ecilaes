@@ -55,13 +55,14 @@
 //!
 //! # The output is always exactly as long as the input
 //!
-//! The shifter needs a whole analysis window before it can align
-//! anything, so the first frames cannot be shifted yet. The shifter
-//! therefore lags the source by its lookahead, and the frames it has not
-//! shifted yet stay in a queue. The caller always gets exactly as many
-//! frames back as it put in, and every one of them is shifted — a chunk
-//! that mixes shifted and unshifted audio is what made the pitch sound
-//! like it was only applied to some of the track.
+//! The shifter needs a whole analysis window plus the search margin
+//! before it can align anything, so the first frames cannot be shifted
+//! yet. While the shifted queue is empty those frames are played
+//! unshifted (counted in `fallback_frames`); once the shifter catches
+//! up, output is shifted-only. The caller always gets exactly as many
+//! frames back as it put in. `latency_frames()` reports the lookahead
+//! the caller must feed as silence at end of stream (see `flush()`)
+//! for the tail to come out shifted instead of being dropped.
 //!
 //! `ponytail:` the correlation search is O(window * search) per window,
 //! which is the standard cost of WSOLA. Upgrade path: the search can be
@@ -170,8 +171,14 @@ impl Wsola {
     /// Sets the pitch ratio. `1.0` is the original pitch.
     ///
     /// A ratio above one raises the pitch, a ratio below one lowers it.
+    /// A non-finite ratio falls back to 1.0: `NaN.clamp` propagates NaN,
+    /// which would poison every later position update.
     pub fn set_ratio(&mut self, ratio: f32) {
-        let ratio = ratio.clamp(0.25, 4.0);
+        let ratio = if ratio.is_finite() {
+            ratio.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         if (ratio - self.ratio).abs() < 1e-6 {
             return;
         }
@@ -202,6 +209,34 @@ impl Wsola {
     /// with every output frame, so it stays at most one chunk long.
     pub fn queued_frames(&self) -> usize {
         self.queue.len() / self.channels.max(1)
+    }
+
+    /// Frames withheld before the first shifted output frame.
+    ///
+    /// A window needs `FRAME + SEARCH` source frames of lookahead
+    /// (`next_window`), so at end of stream the caller feeds this many
+    /// frames of silence (or calls `flush()`) to push the real tail
+    /// through shifted. Zero at unity ratio: pass-through has no lag.
+    pub fn latency_frames(&self) -> usize {
+        if (self.ratio - 1.0).abs() < 1e-4 {
+            0
+        } else {
+            FRAME + SEARCH as usize
+        }
+    }
+
+    /// Pushes the withheld tail out at end of stream.
+    ///
+    /// Feeds `latency_frames()` of silence through `process()`, which
+    /// completes the final windows so the real tail is emitted shifted,
+    /// followed by that much silence. Returns the drained samples.
+    pub fn flush(&mut self) -> Vec<f32> {
+        let frames = self.latency_frames();
+        if frames == 0 {
+            return Vec::new();
+        }
+        let silence = vec![0.0f32; frames * self.channels.max(1)];
+        self.process(&silence)
     }
 
     /// Clears all internal state (used on seek).
@@ -257,8 +292,9 @@ impl Wsola {
     /// blended with: the closer the two waveforms are, the quieter the
     /// splice.
     ///
-    /// Only the first channel is correlated. That is enough to locate the
-    /// alignment, and it halves the cost.
+    /// Only the first channel is correlated (strided by `channels` over
+    /// the interleaved slices). That is enough to locate the alignment,
+    /// and it cuts the cost by the channel count.
     fn correlation(&self, candidate: usize) -> f32 {
         let Some(previous) = self.found else {
             return f32::NEG_INFINITY;
@@ -272,16 +308,17 @@ impl Wsola {
             return f32::NEG_INFINITY;
         };
 
-            let mut num = 0.0f32;
-            let mut den_a = 0.0f32;
-            let mut den_b = 0.0f32;
+        let mut num = 0.0f32;
+        let mut den_a = 0.0f32;
+        let mut den_b = 0.0f32;
+        let ch = self.channels.max(1);
         for i in 0..OVER {
-            let (a, b) = (reference[i], segment[i]);
-                num += a * b;
-                den_a += a * a;
-                den_b += b * b;
-            }
-            let den = (den_a * den_b).sqrt();
+            let (a, b) = (reference[i * ch], segment[i * ch]);
+            num += a * b;
+            den_a += a * a;
+            den_b += b * b;
+        }
+        let den = (den_a * den_b).sqrt();
         if den > f32::EPSILON {
             num / den
         } else {
@@ -450,11 +487,11 @@ impl Wsola {
 
         // Hand out the frames the caller asked for.
         //
-        // Every frame comes out of the shifted queue, so the output never
-        // mixes shifted and unshifted audio. The queue runs one window
-        // behind the source, so at the very start of a track it is still
-        // empty — those frames are the source, played unchanged until the
-        // shifter has caught up.
+        // Steady-state frames come out of the shifted queue. The queue
+        // runs one window behind the source, so at the very start of a
+        // track (and after a seek or ratio change) it is still empty —
+        // those frames are the source, played unchanged until the
+        // shifter has caught up, and counted in `fallback_frames`.
         let mut out = Vec::with_capacity(in_frames * ch);
         for _ in 0..in_frames {
             if self.ready_frames > 0 {
@@ -751,6 +788,65 @@ mod tests {
             (209.0..=231.0).contains(&measured),
             "expected ~220 Hz, measured {measured}"
         );
+    }
+
+    #[test]
+    fn flush_pushes_the_withheld_tail_out_shifted() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 1);
+        wsola.set_ratio(1.5);
+        assert_eq!(wsola.latency_frames(), FRAME + SEARCH as usize);
+
+        // Two seconds of tone, fed in chunks. Without a flush the last
+        // lookahead-worth of frames would never be windowed.
+        let data = sine(440.0, sr, 88200, 1);
+        let mut out = Vec::new();
+        for chunk in data.chunks(4096) {
+            out.extend_from_slice(&wsola.process(chunk));
+        }
+        let tail = wsola.flush();
+        assert_eq!(tail.len(), wsola.latency_frames());
+        out.extend_from_slice(&tail);
+
+        // The flushed tail is shifted audio (660 Hz), not silence and
+        // not the unshifted fallback. The second half of the tail is
+        // past the real signal (silence), so measure its first half.
+        let half = tail.len() / 2;
+        let tail_freq = estimate_freq(&tail[..half], sr);
+        assert!(
+            (tail_freq - 660.0).abs() < 40.0,
+            "flush tail should be shifted to 660 Hz, measured {tail_freq}"
+        );
+        assert!(freq_energy(&tail[..half], sr, 660.0) > freq_energy(&tail[..half], sr, 440.0));
+    }
+
+    #[test]
+    fn non_finite_ratio_falls_back_to_unity_instead_of_poisoning() {
+        let sr = 44100.0;
+        let mut wsola = Wsola::new(sr, 1);
+        wsola.set_ratio(f32::NAN);
+        assert_eq!(wsola.ratio(), 1.0);
+        wsola.set_ratio(f32::INFINITY);
+        assert_eq!(wsola.ratio(), 1.0);
+
+        // And the shifter still works afterwards.
+        wsola.set_ratio(1.5);
+        let data = sine(440.0, sr, 16384, 1);
+        let out = wsola.process(&data);
+        assert_eq!(out.len(), data.len());
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    /// Goertzel energy at `freq` — used to tell shifted content from
+    /// fallback content in the flush test.
+    fn freq_energy(samples: &[f32], sample_rate: f32, freq: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * freq / sample_rate;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (n, s) in samples.iter().enumerate() {
+            re += s * (w * n as f32).cos();
+            im -= s * (w * n as f32).sin();
+        }
+        re * re + im * im
     }
 
     #[test]

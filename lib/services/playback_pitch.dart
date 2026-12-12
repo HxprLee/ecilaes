@@ -33,15 +33,24 @@ double playbackPitchCents(double ratio, {required bool syncWithSpeed}) {
   return 1200.0 * math.log(ratio) / math.ln2;
 }
 
-/// The pitch offset the engine can actually play for a UI [ratio] at
-/// [speed].
+/// The pitch offset the engine should apply for a UI [ratio] at [speed].
 ///
-/// With sync off the shifter cancels the speed's own pitch shift and
-/// applies `pitch - speed` in cents, but the result only works between
-/// 0.25x and 4x. Outside that the WSOLA ratio is clamped and the pitch
-/// silently stops following the slider: speed 2 with pitch 0.25 needs
-/// 0.125x and plays 0.5x. Clamping the offset to +/- two octaves keeps
-/// the slider honest: it saturates at the edge instead of lying.
+/// With sync on the decoder's speed change already shifts the pitch and
+/// the pitch slider mirrors the speed, so any extra offset would shift it
+/// a second time: speed 2 with a mirrored pitch of 2 came out at 4x. The
+/// slider is disabled in that mode, so the offset is 0 and the speed is a
+/// plain tempo change.
+///
+/// With sync off the engine owns the speed cancellation: it receives
+/// the absolute target pitch in cents and subtracts the speed's own
+/// pitch shift itself (`dsp.rs` `sync_pitch_shifter`). Sending a
+/// pre-subtracted offset here would cancel the speed a second time, so
+/// speed 2 with pitch 1.0 plays at 0.5x instead of 1.0x.
+///
+/// The total pitch is clamped to +/- two octaves. Saturation is
+/// impossible in the UI range at speed 1, but the clamp keeps direct
+/// callers honest. `speed` is retained for call-site compatibility and
+/// is deliberately unused.
 double clampedPlaybackPitchCents(
   double ratio, {
   required bool syncWithSpeed,
@@ -49,8 +58,5 @@ double clampedPlaybackPitchCents(
 }) {
   if (syncWithSpeed) return 0.0;
   final cents = playbackPitchCents(ratio, syncWithSpeed: false);
-  final speedCents = speed.isFinite && speed > 0
-      ? 1200.0 * math.log(speed) / math.ln2
-      : 0.0;
-  return (cents - speedCents).clamp(-2400.0, 2400.0);
+  return cents.clamp(-2400.0, 2400.0);
 }

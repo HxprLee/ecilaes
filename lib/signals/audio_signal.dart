@@ -570,23 +570,15 @@ class AudioSignal {
       }),
     );
 
-    // Push settings → audio handler whenever the user changes speed/pitch.
+    // Push settings → audio handler whenever the user changes speed,
+    // pitch, or the sync flag. One effect for the whole triple: the
+    // three values interact inside the engine, so they are pushed as
+    // one set. Separate per-field effects fired duplicate pushes (and
+    // the pitch mirror fired a second one) for a single slider move.
     _effectDisposals.add(
       effect(() {
-        final s = settingsSignal.playbackSpeed.value;
-        audioHandler.setPlaybackSpeed(s);
-      }),
-    );
-    _effectDisposals.add(
-      effect(() {
-        final p = settingsSignal.playbackPitch.value;
-        audioHandler.setPlaybackPitch(p);
-      }),
-    );
-    // Toggling the sync flag changes how the speed and the pitch
-    // interact, so the engine has to be told about it too.
-    _effectDisposals.add(
-      effect(() {
+        settingsSignal.playbackSpeed.value;
+        settingsSignal.playbackPitch.value;
         settingsSignal.syncPitchWithSpeed.value;
         audioHandler.setPlaybackSpeed(settingsSignal.playbackSpeed.value);
       }),

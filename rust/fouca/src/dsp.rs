@@ -96,9 +96,9 @@ pub const EQ_BAND_FREQUENCIES: [f32; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
 
-/// One biquad peaking filter.
+/// One biquad filter (peaking EQ, or the decoder's anti-alias lowpass).
 #[derive(Debug, Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -135,15 +135,38 @@ impl Biquad {
         }
     }
 
+    /// A Butterworth lowpass (Q = 1/√2). Used by the decoder stage as
+    /// the anti-alias filter before decimation at speed > 1.
+    pub(crate) fn lowpass(freq: f32, sample_rate: f32) -> Self {
+        let omega = 2.0 * PI * freq / sample_rate;
+        let cos_omega = omega.cos();
+        let alpha = omega.sin() / (2.0 * 0.7071);
+        let b0 = (1.0 - cos_omega) / 2.0;
+        let b1 = 1.0 - cos_omega;
+        let b2 = (1.0 - cos_omega) / 2.0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_omega;
+        let a2 = 1.0 - alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
     }
@@ -280,7 +303,6 @@ pub struct DspChain {
     /// (unity pitch) costs nothing.
     wsola: Option<Wsola>,
     /// The ratio the shifter was last configured with.
-    wsola_ratio: f32,
     /// The high-frequency restoration stage.
     ///
     /// Built on first use and kept across chunks, because its overlap-add
@@ -302,7 +324,6 @@ impl DspChain {
             preamp: None,
             reverb: None,
             wsola: None,
-            wsola_ratio: 1.0,
             dsee: None,
             dsee_last_enabled: false,
             sample_rate,
@@ -312,6 +333,21 @@ impl DspChain {
 
     /// Replaces the parameters and rebuilds any filter that depends on them.
     pub fn set_params(&mut self, params: DspParams) {
+        // Boundary sanitization, mirroring the worker's: a non-finite
+        // pitch would propagate NaN into the shifter ratio and poison
+        // its positions permanently. The worker already sanitizes;
+        // this keeps direct chain callers (tests, future paths) safe.
+        let mut params = params;
+        params.pitch_cents = if params.pitch_cents.is_finite() {
+            params.pitch_cents.clamp(-2400.0, 2400.0)
+        } else {
+            0.0
+        };
+        params.speed = if params.speed.is_finite() {
+            params.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         let needs_rebuild = self.params.eq_enabled != params.eq_enabled
             || self.params.eq_gains_db != params.eq_gains_db
             || self.params.eq_preamp_db != params.eq_preamp_db
@@ -401,14 +437,12 @@ impl DspChain {
         let ratio = cents_to_ratio(offset);
         if (ratio - 1.0).abs() < 1e-4 {
             self.wsola = None;
-            self.wsola_ratio = 1.0;
             return;
         }
 
         if self.wsola.is_none() {
             self.wsola = Some(Wsola::new(self.sample_rate, self.channels));
         }
-        self.wsola_ratio = ratio;
         if let Some(w) = self.wsola.as_mut() {
             w.set_ratio(ratio);
         }
@@ -451,14 +485,17 @@ impl DspChain {
 
     /// How many frames the chain delays its input by.
     ///
-    /// Only DSEE introduces latency (its overlap-add queue); every other
-    /// stage is zero-delay. The caller feeds this many frames of silence at
+    /// DSEE delays by its overlap-add queue and the pitch shifter by
+    /// its analysis lookahead; both can be active at once, so the
+    /// latencies add. The caller feeds this many frames of silence at
     /// end of stream so the tail is not dropped.
     pub fn latency_frames(&self) -> usize {
-        match self.dsee.as_ref() {
+        let dsee = match self.dsee.as_ref() {
             Some(d) if self.params.dsee_enabled => d.latency_frames(),
             _ => 0,
-        }
+        };
+        let wsola = self.wsola.as_ref().map(|w| w.latency_frames()).unwrap_or(0);
+        dsee + wsola
     }
 
     /// Clears all filter state (used on seek).
@@ -490,14 +527,17 @@ impl DspChain {
         // shifted signal.
         if let Some(w) = self.wsola.as_mut() {
             let shifted = w.process(buffer);
-            // The shifter returns exactly as many frames as it was given,
-            // but a mismatch must not throw the whole chunk away: that
-            // would play the unshifted audio instead and make the pitch
-            // sound like it was only applied to part of the track.
+            // The shifter returns exactly as many frames as it was given.
+            // On a mismatch, copy the shifted prefix and zero the tail:
+            // leaving the input in place would play the suffix unshifted
+            // (part-shifted audio), which is what the guard must prevent.
             let frames = (shifted.len() / self.channels).min(buffer.len() / self.channels);
             if frames > 0 {
                 buffer[..frames * self.channels]
                     .copy_from_slice(&shifted[..frames * self.channels]);
+            }
+            if frames * self.channels < buffer.len() {
+                buffer[frames * self.channels..].fill(0.0);
             }
         }
 
