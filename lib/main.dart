@@ -32,9 +32,7 @@ import 'package:audio_service/audio_service.dart';
 import 'services/audio_handler.dart';
 import 'services/platform_service.dart';
 import 'services/mpris_helper.dart';
-import 'services/streaming/provider_registry.dart';
-import 'services/streaming/youtube_stream_service.dart';
-import 'models/song.dart';
+import 'services/streaming/providers.dart';
 import 'services/youtube_datasource.dart';
 import 'package:ecilaes/theme/app_theme_builder.dart';
 import 'utils/platform_utils.dart';
@@ -84,11 +82,7 @@ Future<void> main() async {
   await PlatformService().init();
 
   // Register streaming providers with the central registry.
-  providerRegistry.register(
-    SongSource.youtubeMusic,
-    youtubeDatasource,
-    youtubeStreamService,
-  );
+  registerProviders();
 
   // Initialize the streaming provider.
   // NOT awaited: YoutubeDatasource.init() performs a network request, and

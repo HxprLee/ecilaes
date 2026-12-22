@@ -27,6 +27,12 @@ import 'streaming_stream_service.dart';
 /// the active implementations.
 final providerRegistry = ProviderRegistry();
 
+/// Display names for providers that may not register a catalog datasource.
+const _audioOnlyNames = {
+  SongSource.youtubeMusic: 'YouTube Music',
+  SongSource.monochrome: 'Monochrome',
+};
+
 class ProviderRegistry {
   final Map<SongSource, StreamingDatasource> _datasources = {};
   final Map<SongSource, StreamingStreamService> _streamServices = {};
@@ -35,6 +41,12 @@ class ProviderRegistry {
   /// Each [SongSource] may only be registered once.
   void register(SongSource source, StreamingDatasource ds, StreamingStreamService ss) {
     _datasources[source] = ds;
+    _streamServices[source] = ss;
+  }
+
+  /// Registers an audio-only provider: it can serve bytes but has no catalog,
+  /// so it never appears as a nav tab or a search cache.
+  void registerAudio(SongSource source, StreamingStreamService ss) {
     _streamServices[source] = ss;
   }
 
@@ -60,12 +72,34 @@ class ProviderRegistry {
     return ss;
   }
 
-  /// All registered [SongSource]s.
+  /// All registered [SongSource]s that have a catalog.
+  ///
+  /// This is what the navigation and search UI enumerate: an audio-only
+  /// provider is deliberately absent.
   List<SongSource> get sources => _datasources.keys.toList();
 
-  /// Whether [source] is registered.
+  /// Every source that can serve audio, catalog or not.
+  List<SongSource> get audioSources => _streamServices.keys.toList();
+
+  /// Whether [source] is registered as a catalog provider.
   bool has(SongSource source) => _datasources.containsKey(source);
 
+  /// Whether [source] can serve audio, whether or not it has a catalog.
+  bool canServeAudio(SongSource source) => _streamServices.containsKey(source);
+
+  /// Filters [sources] down to the ones with a catalog.
+  ///
+  /// The UI enumerates enabled providers, but an audio-only provider must
+  /// never become a nav tab or a search cache.
+  List<SongSource> catalogOf(Iterable<SongSource> sources) =>
+      sources.where(has).toList();
+
   /// Returns the display name for [source].
-  String displayName(SongSource source) => datasource(source).displayName;
+  ///
+  /// Answers for an audio-only provider from the name map instead of calling
+  /// [datasource], which would throw.
+  String displayName(SongSource source) =>
+      _datasources[source]?.displayName ??
+      _audioOnlyNames[source] ??
+      source.name;
 }

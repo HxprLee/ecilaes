@@ -97,8 +97,11 @@ class ShareIntentService {
     final path = song.path;
     if (path.isStreaming) {
       try {
-        final ds = providerRegistry.datasource(song.streamingSource!);
-        final url = ds.getSongShareUrl(song);
+        final source = path.streamingSource!;
+        final ds = providerRegistry.has(source)
+            ? providerRegistry.datasource(source)
+            : null;
+        final url = ds?.getSongShareUrl(song) ?? '';
         if (url.isNotEmpty) {
           await shareText(url, subject: '${song.title} – ${song.artist}', hint: 'URL');
         }
@@ -116,7 +119,7 @@ class ShareIntentService {
   /// share URL is always music.youtube.com.
   @Deprecated('Use providerRegistry.datasource(source).getSongShareUrl(song) instead.')
   static String buildMusicUrl(String path) {
-    final videoId = path.isYt ? path.substring(3) : path;
+    final videoId = path.isYt ? path.streamingId : path;
     return 'https://music.youtube.com/watch?v=$videoId';
   }
 

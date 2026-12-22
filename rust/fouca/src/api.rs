@@ -27,6 +27,10 @@ use crate::core::{AudioEvent, EngineState, FoucaEngine};
 use crate::dsp::DspParams;
 use crate::metadata::{self, TagInfo};
 
+/// Re-exported so the FFI surface names it: a loudness number is meaningless
+/// without the mode that says how to read it.
+pub use crate::stream::LoudnessMode;
+
 /// The state of the engine, mirrored into Dart as an enum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EngineStatus {
@@ -407,11 +411,17 @@ impl Drop for FoucaBridge {
 ///
 /// The engine's own thread never touches the network, so the runtime is
 /// global rather than part of the engine.
+///
+/// The worker count is not a tuning knob: a download loop spends most of its
+/// life awaiting a chunk, and a prefetch starts several at once next to the
+/// playing stream. With two workers every download shares one thread, a
+/// chunk that waits in that queue can outlive the per-chunk timeout in
+/// `download.rs`, and the transfer gives up as if the link had died.
 fn network_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(8)
             .enable_all()
             .build()
             .expect("the network runtime could not be started")
@@ -443,12 +453,16 @@ pub async fn open_progressive_stream(
     let handle = crate::stream::register(Arc::clone(&buffer));
 
     if let Some(total) = info.content_length {
+        buffer.expect_total();
         buffer.set_total(total);
     }
     // The player says how loud the track is, so the engine can undo the
     // boost YouTube applied. The bitrate travels with it, because a
     // stream has no tags to read it from later.
-    buffer.set_loudness_db(info.loudness_db);
+    buffer.set_loudness(
+        info.loudness_db
+            .map(|db| (db, crate::stream::LoudnessMode::UndoAppliedBoost)),
+    );
     buffer.set_bitrate_kbps(info.bitrate_kbps());
 
     let cache = if cache_path.is_empty() {
@@ -499,22 +513,119 @@ pub async fn download_to_file(
     // cached path.
     let buffer = crate::stream::StreamBuffer::new();
     if let Some(total) = info.content_length {
+        buffer.expect_total();
         buffer.set_total(total);
     }
-    buffer.set_loudness_db(info.loudness_db);
+    buffer.set_loudness(
+        info.loudness_db
+            .map(|db| (db, crate::stream::LoudnessMode::UndoAppliedBoost)),
+    );
     buffer.set_bitrate_kbps(info.bitrate_kbps());
 
     let inner_tube = crate::innertube::shared();
-    crate::download::download(inner_tube, video_id, info, buffer, Some(cache)).await;
+    crate::download::download(
+        inner_tube,
+        video_id,
+        info,
+        Arc::clone(&buffer),
+        Some(cache),
+    )
+    .await;
 
     // The cache writer renames the `.part` file only when the download
     // finished cleanly, so the file's presence is the success signal.
     if std::path::Path::new(&output_path).exists() {
         Ok(())
     } else {
+        // The downloader knows why it stopped (a dead link, a stall, a
+        // different file); a bare "was not written" hides that from the
+        // user.
+        let reason = buffer
+            .error()
+            .unwrap_or_else(|| "the download did not finish".to_string());
         Err(anyhow::anyhow!(
-            "the download did not finish, so {} was not written",
-            output_path
+            "{reason}, so {output_path} was not written"
+        ))
+    }
+}
+
+/// Opens a progressive stream from a list of media fragments.
+///
+/// This is the DASH path: the manifest named many URLs instead of one, so
+/// there is no InnerTube resolution and no single total. The fragments are
+/// fetched in order into a buffer the decoder reads as they arrive.
+///
+/// `loudness` is the correction to carry (with its mode), and `proxy_prefix`
+/// is the instance origin a refused segment is retried through.
+pub async fn open_progressive_urls(
+    urls: Vec<String>,
+    headers: Vec<(String, String)>,
+    cache_path: String,
+    loudness: Option<(f64, crate::stream::LoudnessMode)>,
+    proxy_prefix: Option<String>,
+) -> anyhow::Result<u64> {
+    if urls.is_empty() {
+        return Err(anyhow::anyhow!("the manifest named no audio segments"));
+    }
+
+    let buffer = crate::stream::StreamBuffer::new();
+    buffer.set_loudness(loudness);
+
+    let handle = crate::stream::register(Arc::clone(&buffer));
+
+    let cache = if cache_path.is_empty() {
+        None
+    } else {
+        match crate::download::CacheWriter::create(std::path::Path::new(&cache_path)) {
+            Ok(writer) => Some(writer),
+            // The cache is an optimization; playback works without it.
+            Err(e) => {
+                eprintln!("fouca: could not open the cache file {cache_path}: {e}");
+                None
+            }
+        }
+    };
+
+    network_runtime().spawn(async move {
+        crate::download::fetch_segments(urls, headers, buffer, cache, proxy_prefix).await;
+    });
+
+    Ok(handle)
+}
+
+/// Downloads a list of media fragments straight to a file.
+///
+/// The file lands at `output_path` through the cache writer, so a
+/// half-written file is never mistaken for a complete one.
+pub async fn download_urls_to_file(
+    urls: Vec<String>,
+    headers: Vec<(String, String)>,
+    output_path: String,
+    loudness: Option<(f64, crate::stream::LoudnessMode)>,
+    proxy_prefix: Option<String>,
+) -> anyhow::Result<()> {
+    if urls.is_empty() {
+        return Err(anyhow::anyhow!("the manifest named no audio segments"));
+    }
+
+    let path = std::path::Path::new(&output_path);
+    let cache = crate::download::CacheWriter::create(path)
+        .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
+
+    let buffer = crate::stream::StreamBuffer::new();
+    buffer.set_loudness(loudness);
+
+    crate::download::fetch_segments(urls, headers, Arc::clone(&buffer), Some(cache), proxy_prefix)
+        .await;
+
+    if std::path::Path::new(&output_path).exists() {
+        Ok(())
+    } else {
+        let reason = buffer
+            .error()
+            .unwrap_or_else(|| "the download did not finish".to_string());
+        Err(anyhow::anyhow!(
+            "{reason}, so {output_path} was not written"
         ))
     }
 }

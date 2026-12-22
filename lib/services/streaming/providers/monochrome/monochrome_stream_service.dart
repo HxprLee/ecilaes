@@ -1,0 +1,306 @@
+// Ecilaes - Cross-platform music player
+// Copyright (C) 2024  hxprlee
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../../../../models/song.dart';
+import '../../../../signals/settings_signal.dart';
+import '../../../../services/monochrome_session_resolver.dart';
+import '../../../../services/monochrome_stream_service_session.dart';
+import '../../../fouca/fouca_engine.dart';
+import '../../../fouca/frb_generated/stream.dart' show LoudnessMode;
+import '../../streaming_stream_service.dart';
+import 'hifi_client.dart';
+import 'tidal_manifest.dart';
+
+/// What a 42-byte probe needs to see to be a FLAC stream.
+final _flacMagic = [0x66, 0x4c, 0x61, 0x43]; // fLaC
+
+/// A resolved direct URL and the playback metadata tied to that answer.
+///
+/// Conductor's signed URLs are short-lived, so this is process-local only:
+/// the durable cache is the audio file under `songs/monochrome/`.
+class CachedPlay {
+  final TidalPlayResponse play;
+  final TidalDirect manifest;
+  final TidalQuality? quality;
+  final (double, LoudnessMode)? loudness;
+
+  const CachedPlay({
+    required this.play,
+    required this.manifest,
+    required this.quality,
+    required this.loudness,
+  });
+
+  bool isValidAt(DateTime now) {
+    final exp = play.expiresAt;
+    return exp == null || now.add(const Duration(seconds: 30)).isBefore(exp);
+  }
+}
+
+/// Monochrome's in-memory play-response cache.
+///
+/// Skipping repeat `/v2/play` + FLAC probe calls makes a queued track that
+/// was already warmed start from the disk cache without session work.
+class MonochromePlayCache {
+  final Map<String, CachedPlay> _entries = {};
+
+  /// Injected clock lets tests exercise expiry without waiting.
+  final DateTime Function() now;
+
+  /// Injectable for tests. Each entry is snapshot metadata, not a promise
+  /// that the URL will still work next week.
+  MonochromePlayCache({DateTime Function()? now}) : now = now ?? DateTime.now;
+
+  CachedPlay? peek(String id) {
+    final entry = _entries[id];
+    if (entry == null) return null;
+    if (!entry.isValidAt(now())) {
+      _entries.remove(id);
+      return null;
+    }
+    return entry;
+  }
+
+  void put(String id, CachedPlay entry) => _entries[id] = entry;
+
+  void invalidate(String id) => _entries.remove(id);
+
+  void clear() => _entries.clear();
+}
+
+/// [StreamingStreamService] for Monochrome, the Tidal-backed audio backend.
+///
+/// Mochy Music's Conductor v2 returns a signed, direct FLAC URL. Rust opens
+/// that URL list progressively, so playback starts before the file is complete.
+class MonochromeStreamService implements StreamingStreamService {
+  @override
+  SongSource get source => SongSource.monochrome;
+
+  @override
+  String? lastStreamMimeType;
+
+  @override
+  int? lastStreamBitrateKbps;
+
+  /// Process-local play answers, so pre-cached/repeated tracks skip the
+  /// session + FLAC probe round trip. Disk caching is handled separately.
+  final MonochromePlayCache playCache;
+
+  Future<HifiClient> Function()? clientFactory;
+
+  MonochromeStreamService({MonochromePlayCache? playCache, this.clientFactory})
+      : playCache = playCache ?? MonochromePlayCache();
+
+  Future<HifiClient> _client() async => clientFactory?.call() ??
+      HifiClient(
+        instances: settingsSignal.hifiInstances.value.toList(),
+        store: await monochromeHifiStateStore(),
+        sessionResolver: MonochromeSessionResolver(),
+      );
+
+  @override
+  Future<ProgressiveStream?> openStream(
+    String id, {
+    String cachePath = '',
+  }) async {
+    final cached = playCache.peek(id);
+    var manifest = await _resolve(id);
+    try {
+      return await _openResolved(id, manifest, cachePath: cachePath);
+    } catch (_) {
+      if (cached == null) rethrow;
+      playCache.invalidate(id);
+      manifest = await _resolve(id, forceFresh: true);
+      return _openResolved(id, manifest, cachePath: cachePath);
+    }
+  }
+
+  Future<ProgressiveStream?> _openResolved(
+    String id,
+    TidalDirect manifest, {
+    required String cachePath,
+  }) async {
+    final handle = await FoucaEngine.openStreamUrls(
+      urls: [manifest.url.toString()],
+      headers: _headers(manifest),
+      cachePath: cachePath,
+      loudness: lastResolvedLoudness,
+      proxyPrefix: manifest.proxyPrefix,
+    );
+
+    lastStreamMimeType = 'audio/flac';
+    return ProgressiveStream(id: id, handle: handle);
+  }
+
+  @override
+  Future<File?> downloadAudioToFile(String id, String outputPath) async {
+    final cached = playCache.peek(id);
+    var manifest = await _resolve(id);
+    try {
+      return await _downloadResolved(id, manifest, outputPath: outputPath);
+    } catch (_) {
+      if (cached == null) rethrow;
+      playCache.invalidate(id);
+      manifest = await _resolve(id, forceFresh: true);
+      return _downloadResolved(id, manifest, outputPath: outputPath);
+    }
+  }
+
+  Future<File?> _downloadResolved(
+    String id,
+    TidalDirect manifest, {
+    required String outputPath,
+  }) async {
+    await FoucaEngine.downloadToFileUrls(
+      urls: [manifest.url.toString()],
+      headers: _headers(manifest),
+      outputPath: outputPath,
+      loudness: lastResolvedLoudness,
+      proxyPrefix: manifest.proxyPrefix,
+    );
+
+    final file = File(outputPath);
+    return file.existsSync() ? file : null;
+  }
+
+  /// The FRB surface takes records, not map entries.
+  List<(String, String)> _headers(TidalManifest manifest) =>
+      manifest.headers.entries.map((e) => (e.key, e.value)).toList();
+
+  /// Resolves an opaque Conductor id, probes the audio link, retries with the
+  /// same server's `failed={rid}` when the link is stale, and reports outcomes.
+  ///
+  /// A live cached answer skips the network work and restores the metadata
+  /// the handler reads after [openStream] / [downloadAudioToFile].
+  Future<TidalDirect> _resolve(String tidalId, {bool forceFresh = false}) async {
+    if (!forceFresh) {
+      final cached = playCache.peek(tidalId);
+      if (cached != null) {
+        lastResolvedQuality = cached.quality;
+        lastResolvedBitrateKbps = null;
+        lastResolvedLoudness = cached.loudness;
+        return cached.manifest;
+      }
+    }
+    final client = await _client();
+    TidalPlayResponse? play;
+    bool ok = false;
+    bool lossless = false;
+    final started = DateTime.now();
+    final tried = <String>{};
+    final probeBytes = <int>[];
+    try {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        play = await client.play(
+          tidalId,
+          failedRid: tried.isEmpty ? null : tried.last,
+        );
+        if (play.rid != null) tried.add(play.rid!);
+        final probe = await client.probeAudio(play);
+        final bytes = probe.bodyBytes;
+        probeBytes.addAll(bytes);
+        final isFlac = bytes.length >= 4 &&
+            _flacMagic.asMap().entries.every((e) => bytes[e.key] == e.value);
+        lossless = isFlac ||
+            play.lossless == true ||
+            play.quality?.toUpperCase().contains('LOSSLESS') == true;
+        if (probe.statusCode == 206 && isFlac ||
+            probe.statusCode == 200 && isFlac) {
+          ok = true;
+          break;
+        }
+        if (probe.statusCode != 410 && !isFlac) {
+          throw Exception(
+            'Monochrome stream failed: the audio link was not FLAC',
+          );
+        }
+      }
+      if (!ok) {
+        throw Exception(
+          'Monochrome stream failed: the audio link was not playable',
+        );
+      }
+      lastResolvedQuality = TidalQuality.fromResponse(
+        play!.quality,
+        lossless: play.lossless ?? lossless,
+      );
+      final bitDepth = _flacBitDepth(Uint8List.fromList(probeBytes));
+      if (bitDepth > 16) {
+        lastResolvedQuality = TidalQuality.hiResLossless;
+      }
+      lastResolvedBitrateKbps = null;
+      final manifest = TidalDirect(
+        Uri.parse(play.absoluteUrl ?? play.url),
+        headers: {
+          'User-Agent': 'Ecilaes/0.6.0',
+        },
+      );
+      playCache.put(
+        tidalId,
+        CachedPlay(
+          play: play,
+          manifest: manifest,
+          quality: lastResolvedQuality,
+          loudness: lastResolvedLoudness,
+        ),
+      );
+      return manifest;
+    } finally {
+      if (play != null) {
+        unawaited(client.report(
+          play,
+          ok: ok,
+          elapsedMs: DateTime.now().difference(started).inMilliseconds,
+          lossless: lossless,
+        ));
+      }
+    }
+  }
+
+  /// The loudness of the last resolved track (for the handler's info).
+  (double, LoudnessMode)? lastResolvedLoudness;
+
+  /// The quality rung the last resolve landed on (for the badge).
+  TidalQuality? lastResolvedQuality;
+
+  int? lastResolvedBitrateKbps;
+
+  /// Reads the bits-per-sample nibble from a FLAC STREAMINFO block, if present.
+  int _flacBitDepth(Uint8List? bytes) {
+    if (bytes == null || bytes.length < 51) return 0;
+    var i = 4;
+    while (i + 4 <= bytes.length) {
+      final last = bytes[i] & 0x80 != 0;
+      final type = bytes[i] & 0x7f;
+      final length = bytes[i + 1] << 16 | bytes[i + 2] << 8 | bytes[i + 3];
+      if (type == 0 && i + 4 + length <= bytes.length) {
+        // STREAMINFO: min/max blocksize (4), min/max framesize (8), then
+        // 20 bits rate / 3 bits channels-1 / 5 bits bps-1 / 36 bits frames.
+        final packed = bytes[i + 4 + 10 + 7];
+        return (((packed >> 4) & 0x0f) + 1).toInt();
+      }
+      if (last) break;
+      i += 4 + length;
+    }
+    return 0;
+  }
+}
+
+final monochromeStreamService = MonochromeStreamService();

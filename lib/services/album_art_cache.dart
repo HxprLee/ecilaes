@@ -157,7 +157,7 @@ class AlbumArtCache {
   /// Get art file URI for MPRIS (returns file path, not bytes)
   Future<Uri?> getArtUri(String songPath) async {
     if (songPath.isYt) {
-      final videoId = songPath.substring(3);
+      final videoId = songPath.streamingId;
       return Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
 
@@ -185,7 +185,7 @@ class AlbumArtCache {
     // YouTube paths - download thumbnail
     if (songPath.isYt) {
       try {
-        final videoId = songPath.substring(3);
+        final videoId = songPath.streamingId;
         final url = youtubeDatasource.getArtworkUrl(videoId);
         if (url.isEmpty) return null;
 

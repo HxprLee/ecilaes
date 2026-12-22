@@ -11,6 +11,7 @@ import 'frb_generated.io.dart' if (dart.library.js_interop) 'frb_generated.web.d
 import 'lib.dart';
 import 'metadata.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'stream.dart';
 
 /// Main entrypoint of the Rust API
 class FoucaCore extends BaseEntrypoint<FoucaCoreApi, FoucaCoreApiImpl, FoucaCoreWire> {
@@ -64,7 +65,7 @@ class FoucaCore extends BaseEntrypoint<FoucaCoreApi, FoucaCoreApiImpl, FoucaCore
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -26191451;
+  int get rustContentHash => 1800714940;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'fouca',
@@ -136,6 +137,14 @@ abstract class FoucaCoreApi extends BaseApi {
 
   Future<void> crateApiDownloadToFile({required String videoId, required String outputPath});
 
+  Future<void> crateApiDownloadUrlsToFile({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    required String outputPath,
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
+  });
+
   Future<DspSettings> crateApiDspSettingsDefault();
 
   Future<EngineStats> crateApiEngineStatsDefault();
@@ -143,6 +152,14 @@ abstract class FoucaCoreApi extends BaseApi {
   Future<BigInt> crateApiOpenProgressiveStream({
     required String videoId,
     required String cachePath,
+  });
+
+  Future<BigInt> crateApiOpenProgressiveUrls({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    required String cachePath,
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
   });
 
   Future<Uint8List?> crateApiReadCover({required String path});
@@ -731,12 +748,47 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       const TaskConstMeta(debugName: "download_to_file", argNames: ["videoId", "outputPath"]);
 
   @override
+  Future<void> crateApiDownloadUrlsToFile({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    required String outputPath,
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(urls, serializer);
+          sse_encode_list_record_string_string(headers, serializer);
+          sse_encode_String(outputPath, serializer);
+          sse_encode_opt_box_autoadd_record_f_64_loudness_mode(loudness, serializer);
+          sse_encode_opt_String(proxyPrefix, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiDownloadUrlsToFileConstMeta,
+        argValues: [urls, headers, outputPath, loudness, proxyPrefix],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDownloadUrlsToFileConstMeta => const TaskConstMeta(
+    debugName: "download_urls_to_file",
+    argNames: ["urls", "headers", "outputPath", "loudness", "proxyPrefix"],
+  );
+
+  @override
   Future<DspSettings> crateApiDspSettingsDefault() {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
         },
         codec: SseCodec(decodeSuccessData: sse_decode_dsp_settings, decodeErrorData: null),
         constMeta: kCrateApiDspSettingsDefaultConstMeta,
@@ -755,7 +807,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26, port: port_);
         },
         codec: SseCodec(decodeSuccessData: sse_decode_engine_stats, decodeErrorData: null),
         constMeta: kCrateApiEngineStatsDefaultConstMeta,
@@ -779,7 +831,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(videoId, serializer);
           sse_encode_String(cachePath, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_64,
@@ -796,13 +848,48 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       const TaskConstMeta(debugName: "open_progressive_stream", argNames: ["videoId", "cachePath"]);
 
   @override
+  Future<BigInt> crateApiOpenProgressiveUrls({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    required String cachePath,
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(urls, serializer);
+          sse_encode_list_record_string_string(headers, serializer);
+          sse_encode_String(cachePath, serializer);
+          sse_encode_opt_box_autoadd_record_f_64_loudness_mode(loudness, serializer);
+          sse_encode_opt_String(proxyPrefix, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_64,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiOpenProgressiveUrlsConstMeta,
+        argValues: [urls, headers, cachePath, loudness, proxyPrefix],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiOpenProgressiveUrlsConstMeta => const TaskConstMeta(
+    debugName: "open_progressive_urls",
+    argNames: ["urls", "headers", "cachePath", "loudness", "proxyPrefix"],
+  );
+
+  @override
   Future<Uint8List?> crateApiReadCover({required String path}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
@@ -825,7 +912,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(path, serializer);
-          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28, port: port_);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30, port: port_);
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_box_autoadd_tag_info,
@@ -901,6 +988,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   double dco_decode_box_autoadd_f_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as double;
+  }
+
+  @protected
+  (double, LoudnessMode) dco_decode_box_autoadd_record_f_64_loudness_mode(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_record_f_64_loudness_mode(raw);
   }
 
   @protected
@@ -996,6 +1089,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  double dco_decode_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as double;
+  }
+
+  @protected
   FoucaEvent dco_decode_fouca_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     switch (raw[0]) {
@@ -1023,6 +1122,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  List<String> dco_decode_list_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_String).toList();
+  }
+
+  @protected
   List<FoucaEvent> dco_decode_list_fouca_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_fouca_event).toList();
@@ -1041,6 +1146,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_record_string_string).toList();
+  }
+
+  @protected
+  LoudnessMode dco_decode_loudness_mode(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return LoudnessMode.values[raw as int];
+  }
+
+  @protected
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
@@ -1050,6 +1167,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   double? dco_decode_opt_box_autoadd_f_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_f_32(raw);
+  }
+
+  @protected
+  (double, LoudnessMode)? dco_decode_opt_box_autoadd_record_f_64_loudness_mode(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_record_f_64_loudness_mode(raw);
   }
 
   @protected
@@ -1080,6 +1203,26 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
+  }
+
+  @protected
+  (double, LoudnessMode) dco_decode_record_f_64_loudness_mode(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2) {
+      throw Exception('Expected 2 elements, got ${arr.length}');
+    }
+    return (dco_decode_f_64(arr[0]), dco_decode_loudness_mode(arr[1]));
+  }
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2) {
+      throw Exception('Expected 2 elements, got ${arr.length}');
+    }
+    return (dco_decode_String(arr[0]), dco_decode_String(arr[1]));
   }
 
   @protected
@@ -1211,6 +1354,14 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  (double, LoudnessMode) sse_decode_box_autoadd_record_f_64_loudness_mode(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_record_f_64_loudness_mode(deserializer));
+  }
+
+  @protected
   TagInfo sse_decode_box_autoadd_tag_info(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_tag_info(deserializer));
@@ -1327,6 +1478,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  double sse_decode_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getFloat64();
+  }
+
+  @protected
   FoucaEvent sse_decode_fouca_event(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1361,6 +1518,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <String>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_String(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<FoucaEvent> sse_decode_list_fouca_event(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1387,6 +1556,25 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  List<(String, String)> sse_decode_list_record_string_string(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <(String, String)>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_record_string_string(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  LoudnessMode sse_decode_loudness_mode(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return LoudnessMode.values[inner];
+  }
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1403,6 +1591,19 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_f_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  (double, LoudnessMode)? sse_decode_opt_box_autoadd_record_f_64_loudness_mode(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_record_f_64_loudness_mode(deserializer));
     } else {
       return null;
     }
@@ -1461,6 +1662,22 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     } else {
       return null;
     }
+  }
+
+  @protected
+  (double, LoudnessMode) sse_decode_record_f_64_loudness_mode(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_field0 = sse_decode_f_64(deserializer);
+    var var_field1 = sse_decode_loudness_mode(deserializer);
+    return (var_field0, var_field1);
+  }
+
+  @protected
+  (String, String) sse_decode_record_string_string(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_field0 = sse_decode_String(deserializer);
+    var var_field1 = sse_decode_String(deserializer);
+    return (var_field0, var_field1);
   }
 
   @protected
@@ -1597,6 +1814,15 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_box_autoadd_record_f_64_loudness_mode(
+    (double, LoudnessMode) self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_record_f_64_loudness_mode(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_tag_info(TagInfo self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_tag_info(self, serializer);
@@ -1681,6 +1907,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_f_64(double self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putFloat64(self);
+  }
+
+  @protected
   void sse_encode_fouca_event(FoucaEvent self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     switch (self) {
@@ -1711,6 +1943,15 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_String(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_fouca_event(List<FoucaEvent> self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
@@ -1734,6 +1975,21 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_list_record_string_string(List<(String, String)> self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_record_string_string(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_loudness_mode(LoudnessMode self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1750,6 +2006,19 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_f_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_record_f_64_loudness_mode(
+    (double, LoudnessMode)? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_record_f_64_loudness_mode(self, serializer);
     }
   }
 
@@ -1801,6 +2070,20 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     if (self != null) {
       sse_encode_list_prim_u_8_strict(self, serializer);
     }
+  }
+
+  @protected
+  void sse_encode_record_f_64_loudness_mode((double, LoudnessMode) self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_f_64(self.$1, serializer);
+    sse_encode_loudness_mode(self.$2, serializer);
+  }
+
+  @protected
+  void sse_encode_record_string_string((String, String) self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.$1, serializer);
+    sse_encode_String(self.$2, serializer);
   }
 
   @protected
@@ -1949,6 +2232,11 @@ class FoucaBridgeImpl extends RustOpaque implements FoucaBridge {
   ///
   /// The three values have to arrive as one set: the engine decides how
   /// the speed and the pitch interact, so it needs both at once.
+  ///
+  /// `pitch_cents` composes with the speed's own pitch shift when
+  /// `sync_pitch` is on (send `0` for a plain turntable-style speed
+  /// change), and is the absolute target pitch when it is off. See
+  /// `DspParams::pitch_cents`.
   Future<void> setPlaybackParams({
     required double speed,
     required double pitchCents,

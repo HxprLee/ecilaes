@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::innertube::{InnerTube, StreamInfo};
-use crate::stream::StreamBuffer;
+use crate::stream::{LoudnessMode, StreamBuffer};
 
 /// Songs arrive a megabyte at a time, because YouTube slows down long open
 /// ended reads.
@@ -51,6 +51,15 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How long a single chunk request may take.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many times one fragment is tried before the whole track fails.
+const SEGMENT_TRIES: usize = 3;
+
+/// The prefix that marks a ReplayGain sidecar value.
+///
+/// A bare number is the legacy YouTube boost, so old cache files keep their
+/// meaning. The prefix is what tells the two apart.
+pub const REPLAY_GAIN_PREFIX: &str = "rg:";
 
 /// What the size guard decided about a newly reported total.
 #[derive(Debug, PartialEq)]
@@ -102,14 +111,13 @@ pub struct CacheWriter {
     /// The bytes land in a `.part` file first, so a half-written file is
     /// never mistaken for a complete one.
     final_path: std::path::PathBuf,
-    /// The boost YouTube applied to the encoded audio, in dB.
+    /// The loudness correction, in dB, and how to read it.
     ///
-    /// It travels next to the cached file, because the engine has to undo
-    /// that boost on every play — and a cached file arrives through the
-    /// file path, where the player answer is long gone. Without the
-    /// sidecar the same track would play 6 dB louder from the cache than
-    /// it does while it is downloading.
-    loudness_db: Option<f64>,
+    /// It travels next to the cached file, because the engine has to apply
+    /// it on every play — and a cached file arrives through the file path,
+    /// where the player answer is long gone. Without the sidecar the same
+    /// track would play at a different level from the cache.
+    loudness: Option<(f64, LoudnessMode)>,
     /// The encoded bitrate, in kbps.
     ///
     /// It travels next to the cached file for the same reason as the
@@ -129,14 +137,14 @@ impl CacheWriter {
         Ok(Self {
             writer: BufWriter::new(File::create(&part_path)?),
             final_path: path.to_path_buf(),
-            loudness_db: None,
+            loudness: None,
             bitrate_kbps: None,
         })
     }
 
-    /// Remembers the boost YouTube applied to the encoded audio.
-    pub fn set_loudness_db(&mut self, loudness_db: Option<f64>) {
-        self.loudness_db = loudness_db;
+    /// Remembers the loudness correction and how to read it.
+    pub fn set_loudness(&mut self, loudness: Option<(f64, LoudnessMode)>) {
+        self.loudness = loudness;
     }
 
     /// Remembers the encoded bitrate.
@@ -159,18 +167,23 @@ impl CacheWriter {
 
     /// Writes the loudness next to the cached file.
     ///
-    /// The sidecar is a plain text file with one number in it. It is
+    /// The sidecar is a plain text file with one value in it: a bare number
+    /// for the legacy YouTube boost, `rg:<number>` for a plain gain. It is
     /// written next to the audio, so the engine can find it from the path
-    /// alone and undo YouTube's boost on a cached track as well.
+    /// alone and apply the same correction on a cached track.
     ///
     /// A failure here is not fatal: the track still plays, it just plays
     /// at the level the encoded audio carries.
     fn write_loudness_sidecar(&self) {
-        let Some(loudness_db) = self.loudness_db else {
+        let Some((db, mode)) = self.loudness else {
             return;
         };
         let path = loudness_sidecar_path(&self.final_path);
-        if let Err(e) = std::fs::write(&path, format!("{loudness_db}\n")) {
+        let text = match mode {
+            LoudnessMode::UndoAppliedBoost => format!("{db}\n"),
+            LoudnessMode::ApplyReplayGain => format!("{REPLAY_GAIN_PREFIX}{db}\n"),
+        };
+        if let Err(e) = std::fs::write(&path, text) {
             eprintln!(
                 "fouca: could not write the loudness sidecar {}: {e}",
                 path.display()
@@ -211,16 +224,31 @@ pub fn loudness_sidecar_path(audio_path: &std::path::Path) -> std::path::PathBuf
 
 /// Reads the loudness that was saved next to a cached audio file.
 ///
-/// Returns `None` when there is no sidecar or it cannot be read, so a
+/// Returns the value and how to read it. A bare number is the legacy
+/// YouTube boost, so old cache files keep their meaning; `rg:<number>` is a
+/// plain gain. `None` when there is no sidecar or it cannot be read, so a
 /// missing sidecar means "no correction", not a failure.
-pub fn read_loudness_sidecar(audio_path: &std::path::Path) -> Option<f64> {
+pub fn read_loudness_sidecar(audio_path: &std::path::Path) -> Option<(f64, LoudnessMode)> {
     let path = loudness_sidecar_path(audio_path);
     let text = std::fs::read_to_string(path).ok()?;
+    parse_loudness_sidecar(&text)
+}
+
+/// Parses a sidecar's text into a value and its mode.
+fn parse_loudness_sidecar(text: &str) -> Option<(f64, LoudnessMode)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+    let (number, mode) = match trimmed.strip_prefix(REPLAY_GAIN_PREFIX) {
+        Some(rest) => (rest.trim(), LoudnessMode::ApplyReplayGain),
+        None => (trimmed, LoudnessMode::UndoAppliedBoost),
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| (v, mode))
 }
 
 /// The path of the bitrate sidecar that belongs to a cached audio file.
@@ -256,10 +284,16 @@ pub async fn download(
     let mut refreshes = 0;
     let mut stalls = 0;
 
+    // This path always expects a total: it arrives with the first response.
+    // Flagging it here (not when the size lands) keeps the decoder's wait
+    // identical to before for a stream that is opened before any byte has
+    // arrived.
+    buffer.expect_total();
+
     // The boost YouTube applied travels with the file, so the engine can
     // undo it when the cached track is played back.
     if let Some(writer) = cache.as_mut() {
-        writer.set_loudness_db(info.loudness_db);
+        writer.set_loudness(info.loudness_db.map(|db| (db, LoudnessMode::UndoAppliedBoost)));
         writer.set_bitrate_kbps(info.bitrate_kbps());
     }
 
@@ -396,6 +430,119 @@ pub async fn download(
     }
 }
 
+/// Fetches a list of media fragments, in order, into `buffer`.
+///
+/// This is the DASH path: a manifest names many small files instead of one,
+/// so there is no single total to check and no link to refresh. Each fragment
+/// is fetched in turn and its bytes are pushed into the buffer (and the cache)
+/// as they arrive, so the decoder plays while the rest downloads.
+///
+/// `headers` are the manifest's request headers, and `proxy_prefix` is the
+/// instance origin: when a segment host refuses the direct request, the same
+/// URL is retried through the instance once.
+///
+/// A failure here is final. Refreshing the manifest is something only the
+/// Dart side can do, so Rust reports the reason and lets the caller retry the
+/// whole resolution.
+pub async fn fetch_segments(
+    urls: Vec<String>,
+    headers: Vec<(String, String)>,
+    buffer: Arc<StreamBuffer>,
+    mut cache: Option<CacheWriter>,
+    proxy_prefix: Option<String>,
+) {
+    let client = reqwest::Client::new();
+    let mut written = 0u64;
+
+    for (index, url) in urls.iter().enumerate() {
+        let mut last_status = None;
+        let mut fetched = false;
+
+        for attempt in 0..SEGMENT_TRIES {
+            // The first tries go direct; a refused host is retried through
+            // the instance origin.
+            let target = match (&proxy_prefix, attempt) {
+                (Some(prefix), a) if a > 0 => format!("{prefix}{url}"),
+                _ => url.clone(),
+            };
+
+            let mut request = client.get(&target).timeout(CHUNK_TIMEOUT);
+            for (k, v) in &headers {
+                request = request.header(k, v);
+            }
+
+            match request.send().await {
+                Ok(mut response) if response.status().is_success() => {
+                    let expected = response.content_length();
+                    // Collect the whole segment before writing any of it: a
+                    // retry after a mid-segment drop must not append the
+                    // same bytes twice.
+                    let mut body = Vec::with_capacity(expected.unwrap_or(0) as usize);
+                    let mut failed = false;
+                    loop {
+                        match response.chunk().await {
+                            Ok(Some(bytes)) => body.extend_from_slice(&bytes),
+                            Ok(None) => break,
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // The fragment guard: the size the server promised has
+                    // to arrive, and the segment has to carry something. A
+                    // short read means the connection died mid-segment,
+                    // which a retry can fix.
+                    if !failed && expected.is_none_or(|e| e == body.len() as u64) && !body.is_empty()
+                    {
+                        written += body.len() as u64;
+                        buffer.push(&body);
+                        if let Some(writer) = cache.as_mut() {
+                            if !writer.write(&body) {
+                                // The disk is unhappy; the stream still
+                                // works, so the cache is dropped rather
+                                // than the track.
+                                cache = None;
+                            }
+                        }
+                        fetched = true;
+                        break;
+                    }
+                    last_status = Some("the audio segment stopped arriving".to_string());
+                }
+                Ok(response) => {
+                    last_status = Some(format!("HTTP {}", response.status()));
+                }
+                Err(e) => {
+                    last_status = Some(e.to_string());
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+        }
+
+        if !fetched {
+            let reason = last_status.unwrap_or_else(|| "unknown error".to_string());
+            buffer.fail(format!(
+                "segment {} of {} failed ({reason})",
+                index + 1,
+                urls.len()
+            ));
+            if let Some(writer) = cache.as_mut() {
+                writer.abort();
+            }
+            return;
+        }
+    }
+
+    buffer.finish(true);
+    if let Some(writer) = cache.as_mut() {
+        writer.finish();
+    }
+    crate::flog!(1, "segments: {} fragments, {} bytes", urls.len(), written);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,11 +565,99 @@ mod tests {
         assert_eq!(DOWNLOAD_CHUNK, 1024 * 1024);
     }
 
+    /// Serves a fixed set of bodies over HTTP, counting the requests.
+    ///
+    /// A real socket is the only way to exercise the segment fetcher: its
+    /// whole job is HTTP behaviour (a short body, a 403, a retry).
+    fn serve(bodies: Vec<Vec<u8>>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let addr = listener.local_addr().expect("an address");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+
+        std::thread::spawn(move || {
+            for body in bodies {
+                let Ok((mut socket, _)) = listener.accept() else { return };
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request);
+                counter.fetch_add(1, Ordering::Relaxed);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&body);
+            }
+        });
+
+        (format!("http://{addr}"), hits)
+    }
+
+    /// The fragments are fetched in order and concatenated.
+    ///
+    /// This is the DASH path's core contract: the bytes the decoder reads
+    /// are exactly the manifest's segments, in order.
+    #[test]
+    fn the_segments_arrive_in_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (base, hits) = serve(vec![b"abc".to_vec(), b"def".to_vec()]);
+        let buffer = StreamBuffer::new();
+        let reader_buffer = Arc::clone(&buffer);
+
+        runtime.block_on(fetch_segments(
+            vec![format!("{base}/1"), format!("{base}/2")],
+            Vec::new(),
+            buffer,
+            None,
+            None,
+        ));
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(!reader_buffer.failed(), "both segments should have arrived");
+        let mut reader = crate::stream::StreamReader::new(reader_buffer);
+        let mut all = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut all).unwrap();
+        assert_eq!(all, b"abcdef");
+    }
+
+    /// A segment that never arrives fails the whole track, with its index.
+    ///
+    /// The reason has to name which segment broke, because the manifest can
+    /// be hundreds of them.
+    #[test]
+    fn a_failed_segment_names_itself() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Nothing listens on this port, so every attempt is refused.
+        let buffer = StreamBuffer::new();
+        let reader_buffer = Arc::clone(&buffer);
+
+        runtime.block_on(fetch_segments(
+            vec!["http://127.0.0.1:1/1".to_string(), "http://127.0.0.1:1/2".to_string()],
+            Vec::new(),
+            buffer,
+            None,
+            None,
+        ));
+
+        let reason = reader_buffer.error().expect("the failure has a reason");
+        assert!(reason.contains("segment 1 of 2"), "got {reason}");
+    }
+
     /// The loudness has to survive the trip to the disk and back.
     ///
     /// A cached track arrives through the file path, where the player
     /// answer is long gone. Without the sidecar the same track would play
-    /// 6 dB louder from the cache than it does while it is downloading.
+    /// at a different level from the cache than it does while it is
+    /// downloading.
     #[test]
     fn the_loudness_survives_a_cache_round_trip() {
         let dir = std::env::temp_dir().join("fouca_loudness_sidecar_test");
@@ -430,19 +665,47 @@ mod tests {
         let audio = dir.join("track.audio");
         std::fs::write(&audio, b"not really audio").expect("the file should write");
 
-        let mut writer = CacheWriter::create(&audio).expect("the writer should open");
-        writer.set_loudness_db(Some(6.69));
-        writer.finish();
+        // Both modes round-trip: the legacy bare number and the rg: form.
+        for (value, mode, expected_text) in [
+            (6.69, LoudnessMode::UndoAppliedBoost, "6.69\n".to_string()),
+            (-3.5, LoudnessMode::ApplyReplayGain, "rg:-3.5\n".to_string()),
+        ] {
+            let mut writer = CacheWriter::create(&audio).expect("the writer should open");
+            writer.set_loudness(Some((value, mode)));
+            writer.finish();
 
-        assert_eq!(
-            read_loudness_sidecar(&audio),
-            Some(6.69),
-            "the loudness must be readable next to the cached file"
-        );
+            assert_eq!(
+                read_loudness_sidecar(&audio),
+                Some((value, mode)),
+                "the loudness and its mode must be readable next to the cached file"
+            );
+            assert_eq!(
+                std::fs::read_to_string(loudness_sidecar_path(&audio)).unwrap(),
+                expected_text,
+                "the sidecar text is the compatibility contract"
+            );
 
-        // The sidecar sits next to the audio, not on top of it.
-        assert!(audio.exists(), "the cached audio must survive");
+            // The sidecar sits next to the audio, not on top of it.
+            assert!(audio.exists(), "the cached audio must survive");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A legacy sidecar keeps its YouTube meaning.
+    ///
+    /// Old cache files hold a bare number, which meant "undo this boost".
+    /// Re-reading them as a plain gain would flip the sign of every cached
+    /// track.
+    #[test]
+    fn a_legacy_sidecar_reads_as_youtube_boost() {
+        assert_eq!(
+            parse_loudness_sidecar("6.69\n"),
+            Some((6.69, LoudnessMode::UndoAppliedBoost))
+        );
+        assert_eq!(
+            parse_loudness_sidecar("rg:6.69\n"),
+            Some((6.69, LoudnessMode::ApplyReplayGain))
+        );
     }
 
     /// A file without a sidecar has no correction.

@@ -24,7 +24,11 @@ import 'package:home_widget/home_widget.dart';
 import '../models/song.dart';
 import '../models/song_extensions.dart';
 import '../signals/audio_signal.dart';
+import 'tidal_match_service.dart';
+import 'provider_priority_service.dart';
 import 'streaming/provider_registry.dart';
+import 'streaming/providers/monochrome/hifi_client.dart';
+import 'streaming/providers/monochrome/monochrome_stream_service.dart';
 import '../signals/settings_signal.dart';
 import '../signals/queue_signal.dart';
 import 'youtube_datasource.dart';
@@ -286,7 +290,7 @@ class MyAudioHandler extends BaseAudioHandler {
     if (current != null &&
         current.id.isYt &&
         audioSignal.isRadioMode.value) {
-      audioSignal.advanceRadioSeed(current.id.substring(3));
+      audioSignal.advanceRadioSeed(current.id.streamingId);
     }
 
     // Repeat-one reopens the same index (see _getNextIndex), repeat-all
@@ -371,7 +375,7 @@ class MyAudioHandler extends BaseAudioHandler {
       artUri = Uri.file(cached);
     } else if (song.isYt) {
       artUri = Uri.parse(
-        youtubeDatasource.getArtworkUrl(song.path.substring(3)),
+        youtubeDatasource.getArtworkUrl(song.path.streamingId),
       );
     }
 
@@ -770,6 +774,7 @@ class MyAudioHandler extends BaseAudioHandler {
     );
 
     _scheduleRadioFill();
+    _preCacheUpcoming();
   }
 
   /// Push [path] onto the played-history signal (newest first), deduped
@@ -808,7 +813,7 @@ class MyAudioHandler extends BaseAudioHandler {
     try {
       // Drain the prefetch batch first — no API call needed.
       if (audioSignal.radioPrefetchBatch.value.isNotEmpty) {
-        _lastRadioSeedVideoId = current.id.substring(3);
+        _lastRadioSeedVideoId = current.id.streamingId;
         _radioFillAttempts = 0;
         final batch = audioSignal.radioPrefetchBatch.value.toList();
         audioSignal.radioPrefetchBatch.clear();
@@ -819,7 +824,7 @@ class MyAudioHandler extends BaseAudioHandler {
       }
 
       // Prefetch batch is empty — need to fetch from API.
-      final videoId = current.id.substring(3);
+      final videoId = current.id.streamingId;
 
       // Cancel if the queue has drifted away from radio (user skipped/seeked).
       if (_lastRadioSeedVideoId != null && _lastRadioSeedVideoId != videoId) {
@@ -849,7 +854,7 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> _addRadioBatchItems(List<Song> songs) async {
     final items = songs.map((song) {
       final songVideoId = song.isYt
-          ? song.path.substring(3)
+          ? song.path.streamingId
           : '';
       final artUri = Uri.parse(youtubeDatasource.getArtworkUrl(songVideoId));
       return MediaItem(
@@ -975,11 +980,12 @@ class MyAudioHandler extends BaseAudioHandler {
         }
       }
     } finally {
-      // Pre-cache the next track only if this load is still the active one.
+      // Pre-cache the next tracks only if this load is still the active one.
       if (_activeToken == token &&
           !_isDisposed &&
+          _currentIndex < queue.value.length &&
           settingsSignal.enablePreCaching.value) {
-        _preCacheNext();
+        _preCacheUpcoming();
       }
     }
   }
@@ -1008,7 +1014,7 @@ class MyAudioHandler extends BaseAudioHandler {
     }
 
     if (item.id.isYt) {
-      final videoId = item.id.substring(3);
+      final videoId = item.id.streamingId;
       final cached = _artCache.getArtPathSync(item.id);
       if (cached != null) return item.copyWith(artUri: Uri.file(cached));
 
@@ -1026,83 +1032,128 @@ class MyAudioHandler extends BaseAudioHandler {
     MediaItem item,
     _LoadToken token,
   ) async {
-    if (item.id.isStreaming) {
-      final id = item.id;
-      // Every streaming source is YouTube Music now — SoundCloud is gone.
-      const source = SongSource.youtubeMusic;
-      final providerId = id.substring(id.indexOf(':') + 1);
-
-      // Cache hit → play cached file directly.
-      final cached = audioCacheService.getCachedPath(source, providerId);
-      if (cached != null) {
-        debugPrint('MyAudioHandler: cache hit for $providerId');
-        _throwIfCancelled(token);
-        return _ResolvedSource.file(cached);
-      }
-
-      _throwIfCancelled(token);
-
-      // Decide download base path.
-      final String downloadBase;
-      final bool useCache;
-      if (settingsSignal.enableStreamCaching.value) {
-        await audioCacheService.init();
-        downloadBase = await audioCacheService.filePathFor(source, providerId);
-        useCache = true;
-      } else {
-        final tmp = Directory.systemTemp;
-        downloadBase = '${tmp.path}/ecilaes_stream_$providerId';
-        useCache = false;
-      }
-      _throwIfCancelled(token);
-
-      // The engine plays a track straight from the download buffer, so the
-      // first samples come out long before the whole track was fetched.
-      final progressive = await _openProgressive(
-        source,
-        providerId,
-        useCache ? downloadBase : '',
-      );
-      _throwIfCancelled(token);
-      if (progressive != null) {
-        debugPrint(
-          'MyAudioHandler: streaming $providerId progressively '
-          '(handle ${progressive.handle})',
-        );
-        return _ResolvedSource.stream(progressive.handle);
-      }
-      // The native resolver could not handle it, so the file-first path
-      // takes over.
-      debugPrint(
-        'MyAudioHandler: progressive streaming unavailable for $providerId, '
-        'falling back to a full download',
-      );
-
-      // No provider is registered for this prefix.
-      if (!providerRegistry.has(source)) {
-        throw UnimplementedError(
-          'Streaming provider for ${item.id} is not registered. '
-          'Register it in main.dart with providerRegistry.register().',
-        );
-      }
-
-      final file = await providerRegistry
-          .streamService(source)
-          .downloadAudioToFile(providerId, downloadBase);
-      _throwIfCancelled(token);
-      if (file == null) {
-        audioSignal.lastPlaybackError.value =
-            'could not download $providerId';
-        throw Exception('download failed for $providerId');
-      }
-      audioSignal.lastPlaybackError.value = null;
-      debugPrint(
-        'MyAudioHandler: ✓ downloaded ${file.path} '
-        '(${(await file.length() ~/ 1024)} KB)',
-      );
-      return _ResolvedSource.file(file.path);
+    if (!item.id.isStreaming) {
+      audioSignal.servingAudioAsset.value = null;
+      audioSignal.servingQualityLabel.value = null;
+      return _ResolvedSource.file(item.id);
     }
-    return _ResolvedSource.file(item.id);
+
+    // 1. A downloaded copy is an ordinary local file and wins.
+    final twin = await tidalMatchService.localTwinFor(item.id);
+    _throwIfCancelled(token);
+    if (twin != null) {
+      audioSignal.servingAudioAsset.value = null;
+      audioSignal.servingQualityLabel.value = null;
+      return _ResolvedSource.file(twin);
+    }
+
+    // 2. Ask the priority resolver for concrete assets. An unmatched
+    //    provider is simply absent, so the next one gets its chance.
+    final assets = await providerPriorityService.resolveStreaming(
+      item.id,
+      item.title,
+      item.artist ?? '',
+      item.duration?.inMilliseconds ?? 0,
+    );
+    _throwIfCancelled(token);
+
+    final failures = <String>[];
+    for (final asset in assets) {
+      _throwIfCancelled(token);
+      try {
+        final source = await _resolveFrom(asset, item, token);
+        audioSignal.servingAudioAsset.value = asset;
+        audioSignal.servingQualityLabel.value =
+            asset.source == SongSource.monochrome
+                ? switch (monochromeStreamService.lastResolvedQuality) {
+                    TidalQuality.hiResLossless => 'Hi-Res Lossless',
+                    TidalQuality.lossless => 'Lossless',
+                    TidalQuality.high => 'High',
+                    TidalQuality.low => 'Low',
+                    null => null,
+                  }
+                : null;
+        return source;
+      } on _LoadCancelled {
+        rethrow; // a superseded load must not fall through to another provider
+      } catch (e) {
+        failures.add('${asset.source.name}: $e');
+      }
+    }
+    if (failures.isEmpty) {
+      throw Exception('no audio provider could serve ${item.id}');
+    }
+    throw Exception(failures.join('; '));
+  }
+
+  /// Resolves one audio asset: cache hit → progressive → full download.
+  ///
+  /// The cache is keyed by the *serving* asset, not the YouTube id, because
+  /// one Tidal recording can serve several songs and a re-match must not
+  /// orphan the old entry.
+  Future<_ResolvedSource> _resolveFrom(
+    AudioAssetRef asset,
+    MediaItem item,
+    _LoadToken token,
+  ) async {
+    final source = asset.source;
+    final providerId = asset.providerId;
+
+    final cached = audioCacheService.getCachedPath(source, providerId);
+    if (cached != null) {
+      debugPrint('MyAudioHandler: cache hit for ${asset.path}');
+      return _ResolvedSource.file(cached);
+    }
+
+    final String downloadBase;
+    final bool useCache;
+    if (settingsSignal.enableStreamCaching.value) {
+      await audioCacheService.init();
+      downloadBase = await audioCacheService.filePathFor(source, providerId);
+      useCache = true;
+    } else {
+      final tmp = Directory.systemTemp;
+      downloadBase = '${tmp.path}/ecilaes_stream_${source.name}_$providerId';
+      useCache = false;
+    }
+    _throwIfCancelled(token);
+
+    final progressive = await _openProgressive(
+      source,
+      providerId,
+      useCache ? downloadBase : '',
+    );
+    _throwIfCancelled(token);
+    if (progressive != null) {
+      debugPrint(
+        'MyAudioHandler: streaming ${asset.path} progressively '
+        '(handle ${progressive.handle})',
+      );
+      return _ResolvedSource.stream(progressive.handle);
+    }
+
+    // The provider has no progressive path, so the file-first path takes
+    // over. `canServeAudio` is the capability check: Monochrome deliberately
+    // has no catalog datasource.
+    if (!providerRegistry.canServeAudio(source)) {
+      throw UnimplementedError(
+        'Streaming provider $source is not registered for audio. '
+        'Register it in providers.dart with registerAudio().',
+      );
+    }
+
+    final file = await providerRegistry
+        .streamService(source)
+        .downloadAudioToFile(providerId, downloadBase);
+    _throwIfCancelled(token);
+    if (file == null) {
+      throw Exception('download failed for ${asset.path}');
+    }
+    debugPrint(
+      'MyAudioHandler: ✓ downloaded ${file.path} '
+      '(${(await file.length() ~/ 1024)} KB)',
+    );
+    return _ResolvedSource.file(file.path);
   }
 
   /// Tells the engine which track plays next, so it can crossfade into it.
@@ -1152,19 +1203,42 @@ class MyAudioHandler extends BaseAudioHandler {
     }
   }
 
-  void _preCacheNext() {
-    if (_isDisposed || queue.value.isEmpty) return;
+  /// Resolves the next tracks' first assets and caches them, without
+  /// blocking the UI. A failed match simply leaves the later play to
+  /// resolve again.
+  void _preCacheUpcoming({int limit = 2}) {
+    if (_isDisposed ||
+        queue.value.isEmpty ||
+        !settingsSignal.enablePreCaching.value) {
+      return;
+    }
+    for (var offset = 1; offset <= limit; offset++) {
+      final index = _currentIndex + offset;
+      if (index >= queue.value.length) break;
+      final next = queue.value[index];
+      if (!next.id.isStreaming) continue;
+      unawaited(_preCacheAsset(next));
+    }
+  }
 
-    final nextIndex = _getNextIndex();
-    if (nextIndex == _currentIndex) return;
-
-    final next = queue.value[nextIndex];
-    if (!next.id.isYt) return;
-
-    final videoId = next.id.substring(3);
-    if (audioCacheService.getCachedPath(SongSource.youtubeMusic, videoId) != null) return;
-    if (audioCacheService.isCaching(SongSource.youtubeMusic, videoId)) return;
-    audioCacheService.cacheStream(SongSource.youtubeMusic, videoId);
+  Future<void> _preCacheAsset(MediaItem next) async {
+    try {
+      final asset = await providerPriorityService.firstForDownload(
+        next.id,
+        next.title,
+        next.artist ?? '',
+        next.duration?.inMilliseconds ?? 0,
+      );
+      if (asset == null || _isDisposed) return;
+      if (audioCacheService.getCachedPath(asset.source, asset.providerId) !=
+          null) {
+        return;
+      }
+      if (audioCacheService.isCaching(asset.source, asset.providerId)) return;
+      await audioCacheService.cacheStream(asset.source, asset.providerId);
+    } catch (e) {
+      debugPrint('MyAudioHandler: pre-cache failed for ${next.id}: $e');
+    }
   }
 
   // ---------------------------------------------------------------------------

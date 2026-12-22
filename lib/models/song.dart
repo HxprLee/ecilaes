@@ -14,12 +14,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-/// The origin of a song — local filesystem, YouTube Music, etc.
+/// The origin of a song's bytes, or of its catalog row.
 enum SongSource {
   /// Local file on the device's music directories.
   local,
   /// YouTube Music stream (`yt:<videoId>`).
   youtubeMusic,
+  /// Monochrome audio backend (`mono:<tidalId>`).
+  ///
+  /// Audio-only: it has no catalog, so it never appears as a nav tab or a
+  /// search cache. Its path scheme names an audio asset, not a song.
+  monochrome,
 }
 
 class Song {

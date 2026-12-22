@@ -47,6 +47,7 @@ import '../services/album_art_cache.dart';
 import '../services/artist_art_cache.dart';
 import '../services/discord_artwork_resolver.dart';
 import '../services/audio_cache_service.dart';
+import '../services/streaming/provider_registry.dart';
 import '../services/lyrics_service.dart';
 import '../services/share_intent_service.dart';
 import '../services/scrobble_service.dart';
@@ -106,6 +107,14 @@ class AudioSignal {
   /// and [ToastService] when non-null so the user knows *why* a YT track
   /// silently skipped instead of playing.
   final lastPlaybackError = signal<String?>(null);
+
+  /// The audio asset actually serving the current track, set by the
+  /// priority resolver. This is the provenance line in the playback info
+  /// sheet: a `yt:` request may be served by a `mono:` asset.
+  final servingAudioAsset = signal<AudioAssetRef?>(null);
+
+  /// The quality rung the serving provider selected, shown in the badge.
+  final servingQualityLabel = signal<String?>(null);
 
   final allSongs = listSignal<Song>([]);
   final playlists = listSignal<Playlist>([]);
@@ -210,7 +219,8 @@ class AudioSignal {
     for (final s in ytRadioSongs.value) {
       set.add(s.path);
     }
-    for (final src in settingsSignal.enabledStreamingProviders.value) {
+    for (final src in settingsSignal.enabledStreamingProviders.value
+        .where(providerRegistry.has)) {
       for (final s in searchSignal.streamingBrowseResults[src]!.value) {
         set.add(s.path);
       }
@@ -231,9 +241,11 @@ class AudioSignal {
                 ...searchSignal.ytBrowseResults.value,
                 ...searchSignal.youtubeSearchResults.value,
                 // Include all provider browse results
-                for (final src in settingsSignal.enabledStreamingProviders.value)
+                for (final src in settingsSignal.enabledStreamingProviders.value
+                    .where(providerRegistry.has))
                   ...searchSignal.streamingBrowseResults[src]!.value,
-                for (final src in settingsSignal.enabledStreamingProviders.value)
+                for (final src in settingsSignal.enabledStreamingProviders.value
+                    .where(providerRegistry.has))
                   ...searchSignal.streamingSearchResults[src]!.value,
               ].firstWhere(
                 (s) => s.path == path,
@@ -1224,7 +1236,7 @@ class AudioSignal {
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
     } else if (song.isYt) {
-      final videoId = song.path.substring(3);
+      final videoId = song.path.streamingId;
       initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
 
@@ -1254,7 +1266,7 @@ class AudioSignal {
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
     } else if (song.isYt) {
-      final videoId = song.path.substring(3);
+      final videoId = song.path.streamingId;
       initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
     }
 
@@ -1302,7 +1314,7 @@ class AudioSignal {
   /// from YouTube Music's radio endpoint and seeding the prefetch buffer.
   Future<void> startRadio(Song seedSong) async {
     if (!seedSong.path.isStreaming) return;
-    final videoId = seedSong.path.substring(3);
+    final videoId = seedSong.path.streamingId;
 
     isRadioMode.value = true;
     q.queueSignal.updateRadioSeed(videoId);
@@ -1331,7 +1343,7 @@ class AudioSignal {
         artUri = Uri.file(cachedPath);
       } else if (song.isYt) {
         artUri = Uri.parse(
-          youtubeDatasource.getArtworkUrl(song.path.substring(3)),
+          youtubeDatasource.getArtworkUrl(song.path.streamingId),
         );
       }
       return MediaItem(
@@ -1512,7 +1524,7 @@ class AudioSignal {
 
       if (song.isYt) {
         // Use YouTube Music thumbnail for palette generation (square, hi-res)
-        final videoId = song.path.substring(3);
+        final videoId = song.path.streamingId;
         imageProvider = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
       } else {
         // Use AlbumArtCache to get the file (handles extraction if needed)

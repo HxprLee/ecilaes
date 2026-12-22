@@ -8,6 +8,7 @@ import 'lib.dart';
 import 'metadata.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
+import 'stream.dart';
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `network_runtime`
@@ -35,6 +36,46 @@ Future<BigInt> openProgressiveStream({required String videoId, required String c
 /// with YouTube's own reason.
 Future<void> downloadToFile({required String videoId, required String outputPath}) =>
     FoucaCore.instance.api.crateApiDownloadToFile(videoId: videoId, outputPath: outputPath);
+
+/// Opens a progressive stream from a list of media fragments.
+///
+/// This is the DASH path: the manifest named many URLs instead of one, so
+/// there is no InnerTube resolution and no single total. The fragments are
+/// fetched in order into a buffer the decoder reads as they arrive.
+///
+/// `loudness` is the correction to carry (with its mode), and `proxy_prefix`
+/// is the instance origin a refused segment is retried through.
+Future<BigInt> openProgressiveUrls({
+  required List<String> urls,
+  required List<(String, String)> headers,
+  required String cachePath,
+  (double, LoudnessMode)? loudness,
+  String? proxyPrefix,
+}) => FoucaCore.instance.api.crateApiOpenProgressiveUrls(
+  urls: urls,
+  headers: headers,
+  cachePath: cachePath,
+  loudness: loudness,
+  proxyPrefix: proxyPrefix,
+);
+
+/// Downloads a list of media fragments straight to a file.
+///
+/// The file lands at `output_path` through the cache writer, so a
+/// half-written file is never mistaken for a complete one.
+Future<void> downloadUrlsToFile({
+  required List<String> urls,
+  required List<(String, String)> headers,
+  required String outputPath,
+  (double, LoudnessMode)? loudness,
+  String? proxyPrefix,
+}) => FoucaCore.instance.api.crateApiDownloadUrlsToFile(
+  urls: urls,
+  headers: headers,
+  outputPath: outputPath,
+  loudness: loudness,
+  proxyPrefix: proxyPrefix,
+);
 
 /// Reads tags from `path`. Returns `None` when the file has no tags.
 Future<TagInfo?> readTags({required String path}) =>
@@ -115,6 +156,11 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   ///
   /// The three values have to arrive as one set: the engine decides how
   /// the speed and the pitch interact, so it needs both at once.
+  ///
+  /// `pitch_cents` composes with the speed's own pitch shift when
+  /// `sync_pitch` is on (send `0` for a plain turntable-style speed
+  /// change), and is the absolute target pitch when it is off. See
+  /// `DspParams::pitch_cents`.
   Future<void> setPlaybackParams({
     required double speed,
     required double pitchCents,

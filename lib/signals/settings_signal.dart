@@ -19,6 +19,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:signals/signals_flutter.dart';
 import '../models/song.dart';
+import '../services/provider_priority_service.dart';
+import '../services/streaming/providers/monochrome/default_instances.dart';
 import '../theme/app_theme_style.dart';
 
 class SettingsSignal {
@@ -148,6 +150,23 @@ class SettingsSignal {
 
   /// The default provider used when adding from the generic "add song" flow.
   final defaultStreamingProvider = signal<SongSource?>(SongSource.youtubeMusic);
+
+  /// The HiFi instances Monochrome may talk to, in the user's order.
+  ///
+  /// Starts from the bundled list only when the key is absent; an empty list
+  /// the user saved stays empty (Monochrome then simply cannot serve).
+  final hifiInstances = listSignal<String>(defaultHifiInstances);
+
+  /// The single authority for which providers serve audio, in priority
+  /// order. `enabledStreamingProviders` only gates catalog tabs.
+  final providerPriorityStream = listSignal<SongSource>([
+    SongSource.youtubeMusic,
+    SongSource.monochrome,
+  ]);
+  final providerPriorityDownload = listSignal<SongSource>([
+    SongSource.youtubeMusic,
+    SongSource.monochrome,
+  ]);
 
   // Discord Rich Presence
   final enableDiscordRpc = signal<bool>(true);
@@ -290,6 +309,61 @@ class SettingsSignal {
         (e) => e.name == defaultProvider,
         orElse: () => SongSource.youtubeMusic,
       );
+    }
+
+    final hifi = prefs.getStringList('hifiInstances');
+    if (hifi != null) {
+      hifiInstances.value = hifi;
+    }
+    // One-shot refresh of the stale bundled list. A user-edited list is
+    // never touched.
+    const legacy = legacyHifiInstances;
+    if (prefs.getBool('hifiDefaultsMigrated') != true) {
+      if (hifiInstances.value.length == legacy.length &&
+          hifiInstances.value.every(legacy.contains)) {
+        hifiInstances.value = List<String>.from(defaultHifiInstances);
+        await prefs.setStringList('hifiInstances', hifiInstances.value);
+      }
+      await prefs.setBool('hifiDefaultsMigrated', true);
+    }
+
+    // One-shot migration. The old enabled/default settings become the
+    // priority order the audio resolver uses from now on; the flag keeps a
+    // user's reordered list from being reseeded on the next launch.
+    if (prefs.getBool('providerPriorityMigrated') != true) {
+      final seeded = <SongSource>[];
+      final defaultProvider = defaultStreamingProvider.value;
+      if (defaultProvider != null) seeded.add(defaultProvider);
+      for (final source in enabledStreamingProviders.value) {
+        if (!seeded.contains(source)) seeded.add(source);
+      }
+      if (hifiInstances.value.isNotEmpty) seeded.add(SongSource.monochrome);
+      providerPriorityStream.value = seeded;
+      providerPriorityDownload.value = List.of(seeded);
+      await prefs.setBool('providerPriorityMigrated', true);
+      await prefs.setStringList(
+        'providerPriorityStream',
+        seeded.map((s) => s.name).toList(),
+      );
+      await prefs.setStringList(
+        'providerPriorityDownload',
+        seeded.map((s) => s.name).toList(),
+      );
+    } else {
+      const priorityKeys = ['providerPriorityStream', 'providerPriorityDownload'];
+      for (final key in priorityKeys) {
+        final saved = prefs.getStringList(key);
+        if (saved == null) continue;
+        final target = key == 'providerPriorityStream'
+            ? providerPriorityStream
+            : providerPriorityDownload;
+        target.value = saved
+            .map((s) => SongSource.values.firstWhere(
+                  (e) => e.name == s,
+                  orElse: () => SongSource.youtubeMusic,
+                ))
+            .toList();
+      }
     }
 
     enableStreamCaching.value = prefs.getBool('enableStreamCaching') ?? true;
@@ -654,6 +728,29 @@ class SettingsSignal {
     } else {
       await prefs.remove('defaultStreamingProvider');
     }
+  }
+
+  Future<void> updateHifiInstances(List<String> instances) async {
+    hifiInstances.value = instances;
+    final prefs = await _getPrefs();
+    await prefs.setStringList('hifiInstances', instances);
+  }
+
+  Future<void> updateProviderPriority(
+    AudioIntent intent,
+    List<SongSource> order,
+  ) async {
+    final signal = intent == AudioIntent.stream
+        ? providerPriorityStream
+        : providerPriorityDownload;
+    signal.value = order;
+    final prefs = await _getPrefs();
+    await prefs.setStringList(
+      intent == AudioIntent.stream
+          ? 'providerPriorityStream'
+          : 'providerPriorityDownload',
+      order.map((s) => s.name).toList(),
+    );
   }
 
   Future<void> updateStreamCaching(bool value) async {

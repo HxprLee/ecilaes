@@ -36,6 +36,7 @@ import 'frb_generated/api.dart'
         FoucaEvent_Metadata,
         FoucaEvent_Position,
         FoucaEvent_StatusChanged;
+import 'frb_generated/stream.dart' show LoudnessMode;
 import 'frb_generated/frb_generated.dart' show FoucaCore;
 import 'frb_generated/lib.dart' show F32Array10;
 import 'frb_generated/metadata.dart' show TagInfo;
@@ -436,6 +437,65 @@ class FoucaEngine {
     await api.downloadToFile(
       videoId: videoId,
       outputPath: outputPath,
+    );
+  }
+
+  /// Opens a progressive stream from a list of media fragments.
+  ///
+  /// This is the DASH path: a manifest named many small URLs instead of one,
+  /// so there is no single total and no InnerTube resolution. The handle is
+  /// what [loadStream] plays.
+  ///
+  /// [loudness] is the level correction and how to read it (a boost already
+  /// applied, or a plain gain). [proxyPrefix] is the instance origin a
+  /// refused segment is retried through.
+  static Future<int> openStreamUrls({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    String cachePath = '',
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
+  }) async {
+    if (!await _ensureBridgeInitialized()) {
+      throw StateError(
+        'the fouca native library is missing — run scripts/build_fouca.sh',
+      );
+    }
+
+    final handle = await api.openProgressiveUrls(
+      urls: urls,
+      headers: headers,
+      cachePath: cachePath,
+      loudness: loudness,
+      proxyPrefix: proxyPrefix,
+    );
+    return handle.toInt();
+  }
+
+  /// Downloads a list of media fragments straight to a file.
+  ///
+  /// Same contract as [downloadToFile]: a `.part` file is renamed on
+  /// success, so the file's presence means it is complete. Throws with the
+  /// native reason when a segment failed.
+  static Future<void> downloadToFileUrls({
+    required List<String> urls,
+    required List<(String, String)> headers,
+    required String outputPath,
+    (double, LoudnessMode)? loudness,
+    String? proxyPrefix,
+  }) async {
+    if (!await _ensureBridgeInitialized()) {
+      throw StateError(
+        'the fouca native library is missing — run scripts/build_fouca.sh',
+      );
+    }
+
+    await api.downloadUrlsToFile(
+      urls: urls,
+      headers: headers,
+      outputPath: outputPath,
+      loudness: loudness,
+      proxyPrefix: proxyPrefix,
     );
   }
 

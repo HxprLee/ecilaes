@@ -27,11 +27,36 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+/// The largest up-front reservation `set_total` will make.
+///
+/// A hi-res track can be hundreds of megabytes; reserving all of it at once
+/// is a big resident spike for a buffer that grows on its own anyway.
+const MAX_RESERVE: usize = 64 << 20;
+
+/// How to read a loudness number.
+///
+/// Two providers report loudness with opposite meanings, so the number alone
+/// is not enough: the mode travels with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoudnessMode {
+    /// The number is a boost the provider already applied to the encoded
+    /// audio (YouTube's `loudnessDb`), so the engine has to undo it.
+    UndoAppliedBoost,
+    /// The number is a plain gain to apply (Tidal's ReplayGain).
+    ApplyReplayGain,
+}
+
 #[derive(Default)]
 struct Bytes {
     data: Vec<u8>,
     /// The whole file's size, once the first answer says it.
     total: Option<u64>,
+    /// Whether a total is expected at all.
+    ///
+    /// A single-URL download learns its size from the first response, so the
+    /// decoder may wait for it. A fragment list has no single total, so
+    /// waiting there would hang forever.
+    total_expected: bool,
     done: bool,
     failed: bool,
     /// Why the download failed.
@@ -47,11 +72,12 @@ struct Bytes {
 pub struct StreamBuffer {
     bytes: Mutex<Bytes>,
     arrived: Condvar,
-    /// The track's loudness in dB, once the player answered.
+    /// The track's loudness, once the player answered.
     ///
-    /// The engine uses it to undo the boost YouTube applied, so the track
-    /// arrives at the same level as the local library.
-    loudness_db: Mutex<Option<f64>>,
+    /// The engine uses it to correct the level, so the track arrives at the
+    /// same level as the local library. The mode travels with the number
+    /// because a boost already applied and a plain gain are opposite.
+    loudness: Mutex<Option<(f64, LoudnessMode)>>,
     /// The encoded bitrate in kbps, once the player answered.
     ///
     /// A stream has no tags to read it from, so it travels here instead.
@@ -63,10 +89,10 @@ impl StreamBuffer {
         Arc::new(Self::default())
     }
 
-    /// Announces the track's loudness.
-    pub fn set_loudness_db(&self, loudness_db: Option<f64>) {
-        if let Ok(mut v) = self.loudness_db.lock() {
-            *v = loudness_db;
+    /// Announces the track's loudness and how to read it.
+    pub fn set_loudness(&self, loudness: Option<(f64, LoudnessMode)>) {
+        if let Ok(mut v) = self.loudness.lock() {
+            *v = loudness;
         }
     }
 
@@ -82,16 +108,36 @@ impl StreamBuffer {
         self.bitrate_kbps.lock().ok().and_then(|v| *v)
     }
 
-    /// The track's loudness in dB, if it is known.
-    pub fn loudness_db(&self) -> Option<f64> {
-        self.loudness_db.lock().ok().and_then(|v| *v)
+    /// The track's loudness and how to read it, if it is known.
+    pub fn loudness(&self) -> Option<(f64, LoudnessMode)> {
+        self.loudness.lock().ok().and_then(|v| *v)
+    }
+
+    /// Announces that a total size will arrive, so the decoder may wait
+    /// for it.
+    ///
+    /// Only the single-URL downloader calls this: it learns the size from
+    /// the first response. A fragment list has no total, and waiting for
+    /// one would hang.
+    pub fn expect_total(&self) {
+        if let Ok(mut b) = self.bytes.lock() {
+            b.total_expected = true;
+        }
     }
 
     /// Announces the total size, so the decoder knows the track's length.
+    ///
+    /// The up-front reservation is capped: the buffer still grows to hold the
+    /// whole track, but it does not claim hundreds of megabytes for a file
+    /// that may never finish downloading.
+    ///
+    /// `ponytail:` the cap bounds only the initial reservation, not the
+    /// buffer itself, which keeps the whole track resident. Upgrade path: a
+    /// ring buffer if memory ever matters.
     pub fn set_total(&self, total: u64) {
         if let Ok(mut b) = self.bytes.lock() {
             b.total = Some(total);
-            b.data.reserve(total as usize);
+            b.data.reserve((total as usize).min(MAX_RESERVE));
         }
         self.arrived.notify_all();
     }
@@ -163,9 +209,16 @@ impl StreamReader {
         Self { buffer, pos: 0 }
     }
 
-    /// The total size, waiting for the download to report it.
+    /// The total size, if it is known (or if the download has finished).
+    ///
+    /// A single-URL stream is expected to have one, so the decoder waits for
+    /// it exactly as before. A fragment stream has none, so this answers
+    /// immediately instead of blocking until the download ends.
     fn total(&self) -> Option<u64> {
         let mut b = self.buffer.bytes.lock().ok()?;
+        if !b.total_expected {
+            return b.total.or(if b.done { Some(b.data.len() as u64) } else { None });
+        }
         while b.total.is_none() && !b.done {
             b = self
                 .buffer
@@ -273,6 +326,17 @@ pub fn get(id: u64) -> Option<Arc<StreamBuffer>> {
     registry().lock().ok()?.get(&id).cloned()
 }
 
+/// Forgets a stream's handle.
+///
+/// Called when the engine session that owned the handle is torn down, so the
+/// buffer can be freed. A missing entry is a no-op, because a session may end
+/// after the handle was already taken or never registered.
+pub fn unregister(id: u64) {
+    if let Ok(mut map) = registry().lock() {
+        map.remove(&id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +344,7 @@ mod tests {
     #[test]
     fn reads_wait_for_bytes_still_on_their_way() {
         let buffer = StreamBuffer::new();
+        buffer.expect_total();
         buffer.set_total(6);
         buffer.push(b"abc");
         let feeder = buffer.clone();
@@ -320,5 +385,75 @@ mod tests {
             error.to_string(),
             "YouTube said this track is not available"
         );
+    }
+
+    /// A single-URL stream still waits for its total.
+    ///
+    /// The size arrives after the first response, so `byte_len` must block
+    /// for it instead of answering "unknown" and changing the seek behaviour
+    /// of the YouTube path.
+    #[test]
+    fn a_single_url_stream_waits_for_its_total() {
+        let buffer = StreamBuffer::new();
+        buffer.expect_total();
+        buffer.push(b"abc");
+        let feeder = buffer.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            feeder.set_total(6);
+        });
+        let reader = StreamReader::new(buffer);
+        assert_eq!(symphonia::core::io::MediaSource::byte_len(&reader), Some(6));
+        t.join().unwrap();
+    }
+
+    /// A fragment stream has no total, so it must not block.
+    ///
+    /// Waiting here would hang the decoder until the whole track arrived,
+    /// which is exactly what progressive playback is meant to avoid.
+    #[test]
+    fn a_url_list_stream_answers_without_a_total() {
+        let buffer = StreamBuffer::new();
+        buffer.push(b"abc");
+        let reader = StreamReader::new(buffer);
+        assert_eq!(symphonia::core::io::MediaSource::byte_len(&reader), None);
+    }
+
+    /// A finished fragment stream reports what it actually has.
+    #[test]
+    fn a_finished_url_list_stream_reports_its_length() {
+        let buffer = StreamBuffer::new();
+        buffer.push(b"abc");
+        buffer.finish(true);
+        let reader = StreamReader::new(buffer);
+        assert_eq!(symphonia::core::io::MediaSource::byte_len(&reader), Some(3));
+    }
+
+    /// A handle is gone from the registry once its session ends.
+    ///
+    /// Otherwise every streamed track's buffer lives until the process
+    /// exits, and a long session grows without bound.
+    #[test]
+    fn unregister_removes_the_handle() {
+        let id = register(StreamBuffer::new());
+        assert!(get(id).is_some());
+        unregister(id);
+        assert!(get(id).is_none());
+        // Idempotent: a second teardown is a no-op.
+        unregister(id);
+        assert!(get(id).is_none());
+    }
+
+    /// The reservation is capped, but the size is still recorded.
+    ///
+    /// Reserving a whole hi-res track up front is a big resident spike for a
+    /// buffer that grows anyway.
+    #[test]
+    fn set_total_caps_the_reservation() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(1 << 30);
+        let b = buffer.bytes.lock().unwrap();
+        assert_eq!(b.total, Some(1 << 30));
+        assert!(b.data.capacity() <= MAX_RESERVE);
     }
 }

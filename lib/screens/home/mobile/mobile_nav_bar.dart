@@ -76,8 +76,9 @@ class MobileNavBar extends StatelessWidget {
                                 '/',
                                 0,
                               ),
-                              ...settingsSignal.enabledStreamingProviders.value
-                                  .toList()
+                              ...providerRegistry
+                                  .catalogOf(settingsSignal
+                                      .enabledStreamingProviders.value)
                                   .asMap()
                                   .entries
                                   .map((e) {
@@ -96,7 +97,10 @@ class MobileNavBar extends StatelessWidget {
                                 FontAwesomeIcons.recordVinyl,
                                 'Library',
                                 '/library',
-                                settingsSignal.enabledStreamingProviders.value.length + 1,
+                                settingsSignal.enabledStreamingProviders.value
+                                        .where((s) => providerRegistry.has(s))
+                                        .length +
+                                    1,
                               ),
                             ],
                           ),
@@ -115,7 +119,7 @@ class MobileNavBar extends StatelessWidget {
     if (loc == '/') return 0;
     // Check dynamic streaming provider routes
     var providerIndex = 1;
-    for (final src in settingsSignal.enabledStreamingProviders.value) {
+    for (final src in settingsSignal.enabledStreamingProviders.value.where(providerRegistry.has)) {
       if (loc == '/${src.name}' || loc.startsWith('/${src.name}/')) {
         return providerIndex;
       }

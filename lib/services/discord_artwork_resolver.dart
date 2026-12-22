@@ -196,6 +196,7 @@ class DiscordArtworkResolver {
   static String? _defaultStreamingArtwork(Song song) {
     final source = song.streamingSource;
     if (source == null) return null;
+    if (!providerRegistry.has(source)) return null;
     try {
       return providerRegistry.datasource(source).getSongArtworkUrl(song);
     } catch (e) {

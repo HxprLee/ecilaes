@@ -595,7 +595,8 @@ class DiscordRpcService {
       final listenEnabled = settingsSignal.enableDiscordListenButton.value;
       final projectEnabled = settingsSignal.enableDiscordProjectLink.value;
 
-      if (listenEnabled && song.isStreaming && song.streamingSource != null) {
+      if (listenEnabled && song.isStreaming && song.streamingSource != null &&
+          providerRegistry.has(song.streamingSource!)) {
         final ds = providerRegistry.datasource(song.streamingSource!);
         final url = ds.getSongShareUrl(song);
         if (_isHttpUrl(url)) {

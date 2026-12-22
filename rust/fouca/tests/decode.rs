@@ -508,6 +508,37 @@ fn decodes_while_the_stream_is_still_arriving() {
     assert!(total > 0);
 }
 
+/// A fragment stream has no total, so the decoder must not wait for one.
+///
+/// This is the DASH shape: many small files, no single Content-Length. If
+/// `byte_len()` blocked for a total that never arrives, opening the track
+/// would hang until the whole download finished, which is the opposite of
+/// progressive playback.
+#[test]
+fn a_fragment_stream_opens_without_a_total() {
+    let Some(path) = asset("test.mp3") else {
+        eprintln!("skipping: /tmp/fouca_test/test.mp3 not generated");
+        return;
+    };
+
+    let bytes = std::fs::read(&path).expect("the test file should read");
+
+    // No set_total: exactly what the segment fetcher does.
+    let buffer = fouca::stream::StreamBuffer::new();
+    buffer.push(&bytes);
+    buffer.finish(true);
+
+    let handle = fouca::stream::register(buffer.clone());
+    let mut session =
+        fouca::core::DecodeSession::open_source(&fouca::core::SourceKind::Stream(handle))
+            .expect("the stream should open");
+
+    let channels = session.channels as usize;
+    let mut out = vec![0.0f32; 4096 * channels];
+    let decoded = session.decode_next(&mut out).expect("the stream should decode");
+    assert!(decoded > 0, "a stream without a total still decodes");
+}
+
 /// A track that reports its loudness has to be turned down.
 ///
 /// YouTube's `loudnessDb` is the boost it *already applied* to the encoded
@@ -529,7 +560,9 @@ fn the_track_loudness_boost_is_undone() {
     let decode_with_loudness = |loudness: Option<f64>| -> f32 {
         let buffer = fouca::stream::StreamBuffer::new();
         buffer.set_total(bytes.len() as u64);
-        buffer.set_loudness_db(loudness);
+        buffer.set_loudness(
+            loudness.map(|db| (db, fouca::stream::LoudnessMode::UndoAppliedBoost)),
+        );
         buffer.push(&bytes);
         buffer.finish(true);
 
@@ -573,7 +606,9 @@ fn a_reported_loudness_never_boosts_the_signal() {
     let peak_with = |loudness: Option<f64>| -> f32 {
         let buffer = fouca::stream::StreamBuffer::new();
         buffer.set_total(bytes.len() as u64);
-        buffer.set_loudness_db(loudness);
+        buffer.set_loudness(
+            loudness.map(|db| (db, fouca::stream::LoudnessMode::UndoAppliedBoost)),
+        );
         buffer.push(&bytes);
         buffer.finish(true);
 
@@ -625,7 +660,7 @@ fn a_cached_track_gets_the_same_correction_as_a_downloading_one() {
     let bytes = std::fs::read(&path).expect("the test file should read");
     let buffer = fouca::stream::StreamBuffer::new();
     buffer.set_total(bytes.len() as u64);
-    buffer.set_loudness_db(Some(6.0));
+    buffer.set_loudness(Some((6.0, fouca::stream::LoudnessMode::UndoAppliedBoost)));
     buffer.push(&bytes);
     buffer.finish(true);
     let handle = fouca::stream::register(buffer.clone());

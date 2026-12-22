@@ -112,7 +112,7 @@ class _SongInfoContent extends StatelessWidget {
 
     if (song.isYt) {
       info['Source'] = 'YouTube';
-      info['Video ID'] = song.path.substring(3);
+      info['Video ID'] = song.path.streamingId;
     } else {
       info['Source'] = 'Local File';
       final file = File(song.path);

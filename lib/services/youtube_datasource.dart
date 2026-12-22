@@ -110,7 +110,7 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   String getSongArtworkUrl(Song song) {
     if (!song.isYt) return '';
-    return song.thumbnailUrl ?? getArtworkUrl(song.path.substring(3));
+    return song.thumbnailUrl ?? getArtworkUrl(song.path.streamingId);
   }
 
   @override

@@ -16,127 +16,168 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-
-import '../signals/audio_signal.dart';
-import '../signals/settings_signal.dart';
+import 'package:ecilaes/services/webview_platform.dart';
+import 'package:material_ui/material_ui.dart';
+import '../../signals/settings_signal.dart';
 import 'youtube_datasource.dart';
 
 class YtLoginResult {
-  YtLoginResult({
-    required this.success,
-    this.cookieString,
-    this.username,
-    this.error,
-  });
-
   final bool success;
-  final String? cookieString;
-  final String? username;
   final String? error;
+  final String? username;
+
+  const YtLoginResult(this.success, {this.error, this.username});
+
+  static const invalid = YtLoginResult(
+    false,
+    error: 'Cookie string invalid. Expected SAPISID, __Secure-1PAPISID, '
+        'or __Secure-3PAPISID.',
+  );
 }
 
-/// Drives the YouTube Music sign-in flow.
-///
-/// On Android, iOS, macOS, Windows, and web the screen renders an embedded
-/// `flutter_inappwebview` and the coordinator reads the session cookies out
-/// of `CookieManager`. On Linux `flutter_inappwebview` has no native
-/// implementation ([MissingPluginException] at runtime), so the screen
-/// surfaces a manual-paste path and never touches `CookieManager`.
+/// Reads and validates the YouTube Music cookies from the embedded WebView.
 class YtLoginCoordinator {
-  static final YtLoginCoordinator _instance = YtLoginCoordinator._();
-  factory YtLoginCoordinator() => _instance;
-  YtLoginCoordinator._();
+  static final Uri signInUri = Uri.parse(
+    'https://accounts.google.com/ServiceLogin?continue='
+    'https%3A%2F%2Fmusic.youtube.com',
+  );
 
-  static final Uri signInUri = Uri.parse('https://music.youtube.com/signin');
+  /// Origins whose cookie jars hold the sign-in cookies.
+  ///
+  /// Google sets the auth cookies on `.google.com`, and the YouTube ones on
+  /// `.youtube.com`; asking only music.youtube.com misses `SAPISID`
+  /// entirely. Only cookies that are not HttpOnly are visible to WebKitGTK,
+  /// so `SAPISID` is the one that can actually be read.
+  static final List<Uri> _cookieOrigins = [
+    Uri.parse('https://music.youtube.com'),
+    Uri.parse('https://www.youtube.com'),
+    Uri.parse('https://www.google.com'),
+  ];
 
-  /// Re-checks the cookie store and finalizes if cookies are present.
-  /// Returns `null` if no auth cookies are yet visible to the
-  /// `flutter_inappwebview` cookie jar.
+  /// The cookie names that carry a session.
+  static const Set<String> _authCookieNames = {
+    'SAPISID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+  };
+
+  static const Set<String> _keptCookieNames = {
+    ..._authCookieNames,
+    'SID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    'HSID',
+    'SSID',
+    'APISID',
+    'LOGIN_INFO',
+    'PREF',
+  };
+
+  String? validateCookieString(String input) {
+    final sanitized = input.trim().replaceAll(RegExp(r'[^\x20-\x7E]'), '');
+    final names = _cookieNames(sanitized);
+    final hasAuth = names.any(_authCookieNames.contains);
+    return hasAuth && sanitized.contains('=') ? sanitized : null;
+  }
+
+  /// Parses a `name=value; name=value` string into its cookie names.
+  static Set<String> _cookieNames(String cookies) {
+    return cookies
+        .replaceAll('"', '')
+        .split(';')
+        .map((pair) {
+          final idx = pair.indexOf('=');
+          return idx == -1 ? '' : pair.substring(0, idx).trim();
+        })
+        .where((name) => name.isNotEmpty)
+        .toSet();
+  }
+
+  /// Reads the cookies and saves them, without asking YouTube whether the
+  /// session works. The WebView page-finished hook uses this; the check
+  /// button uses [verifyAndFinalize].
   Future<YtLoginResult?> finalizeFromCookies() async {
-    final cookies = await _readCookiesForMusicYoutube();
-    if (cookies == null) return null;
-    return await _finalize(cookies);
+    final cookie = await readCookies();
+    if (cookie == null) return null;
+    await settingsSignal.updateYtAuthCookie(cookie);
+    return const YtLoginResult(true);
   }
 
-  /// Persists a cookie string the user pasted from another browser. Works
-  /// on every platform including Linux.
-  Future<YtLoginResult> acceptManualCookie(String cookieString) async {
-    final stripped = cookieString.replaceAll(RegExp(r'[^\x20-\x7E]'), '');
-    if (!stripped.contains('SAPISID') &&
-        !stripped.contains('__Secure-1PAPISID') &&
-        !stripped.contains('__Secure-3PAPISID')) {
-      return YtLoginResult(
-        success: false,
-        error:
-            'That does not look like a YouTube cookie. Missing SAPISID.',
+  /// Saves the cookies, re-initializes the datasource with them, and asks
+  /// YouTube who the session belongs to.
+  ///
+  /// Only a real answer from the account endpoint counts as connected: a
+  /// cookie string that parses is not a login.
+  Future<YtLoginResult> verifyAndFinalize() async {
+    final cookie = await readCookies();
+    if (cookie == null) {
+      return const YtLoginResult(
+        false,
+        error: 'No auth cookie found. Finish signing in, then try again.',
       );
     }
-    return await _finalize(stripped);
-  }
+    await settingsSignal.updateYtAuthCookie(cookie);
 
-  Future<YtLoginResult> _finalize(String cookieString) async {
-    await settingsSignal.updateYtAuthCookie(cookieString);
-    String? username;
-    try {
-      final src = YoutubeDatasource();
-      username = await src.getAccountName();
-      if (username != null && username.isNotEmpty) {
-        await settingsSignal.updateYtAuthCookie(
-          cookieString,
-          username: username,
-        );
-      }
-    } catch (e) {
-      debugPrint('YtLoginCoordinator: getAccountName failed: $e');
-    }
-    unawaited(audioSignal.reindexLibrary());
-    return YtLoginResult(
-      success: true,
-      cookieString: cookieString,
-      username: username,
-    );
-  }
-
-  Future<String?> _readCookiesForMusicYoutube() async {
-    try {
-      final cookies = await CookieManager.instance().getCookies(
-        url: WebUri('https://music.youtube.com'),
+    // The datasource caches its client; rebuild it so the new cookie is
+    // the one the next request carries.
+    await youtubeDatasource.init(force: true);
+    final username = await youtubeDatasource.getAccountName();
+    if (username == null || username.isEmpty) {
+      return const YtLoginResult(
+        false,
+        error: 'YouTube rejected the session. Sign in again.',
       );
-      if (cookies.isEmpty) return null;
-      const authCookieNames = <String>{
-        'SAPISID',
-        '__Secure-1PAPISID',
-        '__Secure-3PAPISID',
-        'SID',
-        '__Secure-1PSID',
-        '__Secure-3PSID',
-        'HSID',
-        'SSID',
-        'APISID',
-        'LOGIN_INFO',
-        'PREF',
-      };
-      final kept = cookies.where((c) =>
-          c.name.isNotEmpty &&
-          c.value.isNotEmpty &&
-          (authCookieNames.contains(c.name) ||
+    }
+    await settingsSignal.updateYtAuthCookie(cookie, username: username);
+    return YtLoginResult(true, username: username);
+  }
+
+  Future<YtLoginResult> acceptManualCookie(String input) async {
+    final cookie = validateCookieString(input);
+    if (cookie == null) return YtLoginResult.invalid;
+    await settingsSignal.updateYtAuthCookie(cookie);
+
+    await youtubeDatasource.init(force: true);
+    final username = await youtubeDatasource.getAccountName();
+    if (username == null || username.isEmpty) {
+      return const YtLoginResult(
+        false,
+        error: 'YouTube rejected the pasted cookie. Copy it again from a '
+            'signed-in music.youtube.com request.',
+      );
+    }
+    await settingsSignal.updateYtAuthCookie(cookie, username: username);
+    return YtLoginResult(true, username: username);
+  }
+
+  Future<String?> readCookies() async {
+    try {
+      // Merge every origin's jar by name; the same cookie can be set on more
+      // than one domain.
+      final merged = <String, String>{};
+      for (final origin in _cookieOrigins) {
+        final cookies = await webViewPlatform.cookies(origin);
+        for (final c in cookies) {
+          if (c.name.isEmpty || c.value.isEmpty) continue;
+          if (_keptCookieNames.contains(c.name) ||
               c.name.startsWith('VISITOR_INFO1_LIVE') ||
-              c.name == 'YSC'));
-      if (kept.isEmpty) return null;
-      final joined =
-          kept.map((c) => '${c.name}=${c.value}').join('; ');
+              c.name == 'YSC') {
+            merged.putIfAbsent(c.name, () => c.value);
+          }
+        }
+      }
+      if (merged.isEmpty) return null;
+      final joined = merged.entries.map((e) => '${e.key}=${e.value}').join('; ');
       final stripped = joined.replaceAll(RegExp(r'[^\x20-\x7E]'), '');
-      final hasAuth = stripped.contains('SAPISID') ||
-          stripped.contains('__Secure-1PAPISID') ||
-          stripped.contains('__Secure-3PAPISID');
+      final hasAuth = _authCookieNames.any(merged.containsKey);
       return hasAuth ? stripped : null;
     } catch (e) {
-      debugPrint('YtLoginCoordinator._readCookiesForMusicYoutube error: $e');
+      debugPrint('YtLoginCoordinator.readCookies error: $e');
       return null;
     }
   }
+
+  Future<String?> readCookiesForMusicYoutube() => readCookies();
 }
 
 final ytLoginCoordinator = YtLoginCoordinator();

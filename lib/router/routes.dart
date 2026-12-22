@@ -74,5 +74,7 @@ abstract class AppRoutes {
       '/settings/library/manage_cache';
   static const String settingsIntegrationsYoutubeLogin =
       '/settings/integrations/youtube-login';
+  static const String settingsMonochromeChallenge =
+      '/settings/integrations/monochrome-session';
   static const String settingsProviders = '/settings/providers';
 }

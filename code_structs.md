@@ -57,6 +57,13 @@ lib/
 │   ├── mpris_helper_native.dart
 │   ├── mpris_helper_stub.dart
 │   ├── discord_rpc_service.dart
+│   ├── yt_login_coordinator.dart          ← webview_all cookie reader
+│   ├── webview_platform.dart              ← injectable webview_all surface
+│   ├── monochrome_session_service.dart    ← Turnstile token → session exchange
+│   ├── monochrome_session_resolver.dart   ← WebView challenge + JS token extraction
+│   ├── monochrome_stream_service_session.dart ← SharedPreferences HifiStateStore
+│   ├── tidal_match_service.dart           ← YouTube→Monochrome match index
+│   ├── provider_priority_service.dart
 │   ├── fouca/                        ← Rust engine (fouca) Dart surface
 │   │   ├── fouca_engine.dart            ← FRB facade (FoucaEngine) + DspSettings
 │   │   ├── fouca_metadata_service.dart   ← lofty-based tag reader
@@ -255,7 +262,15 @@ them yet — that is a later phase.
 
 ## 4. Services
 
-### 4.1 `providerRegistry` (`lib/services/streaming/provider_registry.dart`)
+### 4.1 Conductor/Monochrome services
+
+`HifiClient` (`lib/services/streaming/providers/monochrome/hifi_client.dart`) speaks Mochy Music's Conductor v2 contract: `GET /catalog/search/tracks?q=<lead artist> <title>&limit=8`, `GET /v2/play/<opaqueId>?q=lossless[&failed=<rid>][&s=<session>]`, and `POST /v2/report/<rid>`. Track ids are opaque strings (`x:...`). Requests use `Accept: application/json` and a plain `Ecilaes/<version>` user agent; audio probes use `Range: bytes=0-41`. Servers are tried in order; 429s persist a clamped `Retry-After` (1–300 s) and connection failures mark a server down for 10 minutes. `HifiStateStore` defaults to memory; production uses SharedPreferences.
+
+`MonochromeSessionResolver` opens `https://monochrome.st/challenge` through `webview_all`, reads `cf-turnstile-response` via `runJavaScriptReturningResult`, and `MonochromeSessionService` exchanges it at `POST /conductor.monochrome.st/session` with `{"token": ...}`. The session is stored as `monochrome.session` JSON (`value`, `expiresAt`) and renewed 30 minutes before expiry; a blank or missing session is treated as valid for 40 minutes.
+
+`TidalMatchService` persists YouTube→Monochrome verdicts in `ecilaes_match_index.json` and stores opaque string ids. A one-shot load migration converts legacy numeric ids to strings so downloaded twins and verdicts survive the upgrade. `MonochromeStreamService` probes the signed URL for a `fLaC` header, retries up to three times with `failed=<rid>`, reports each outcome, and derives the quality badge from the play response and FLAC STREAMINFO bit depth.
+
+### 4.2 `providerRegistry` (`lib/services/streaming/provider_registry.dart`)
 
 ```dart
 final providerRegistry = ProviderRegistry();
@@ -368,14 +383,24 @@ InnerTube client.
   whenever the resolver resets it after a bot check.
 
 - `songs/youtubeMusic/` — YouTube Music cached streams
+- `songs/monochrome/` — Monochrome cached streams, keyed by opaque Conductor track id
 
-`audioCacheService` gates radio batches and next-song background downloads on
-`settingsSignal.enablePreCaching`, including after async setup and immediately
-before calling the provider. `enableStreamCaching` independently controls
-persistence during playback in `MyAudioHandler`. Existing files remain usable
-with either toggle off. Native downloads already started may finish; clearing
-the Dart download map does not cancel them. The service uses path-provider
-platform calls during initialization, so initialize it on the main isolate.
+`audioCacheService` gates radio batches and upcoming-track background
+downloads on `settingsSignal.enablePreCaching`, including after async setup
+and immediately before calling the provider. `MyAudioHandler` warms the next
+two streaming queue entries through `providerPriorityService.firstForDownload`.
+`enableStreamCaching` independently controls persistence during playback in
+`MyAudioHandler`. Existing files remain usable with either toggle off. Native
+downloads already started may finish; clearing the Dart download map does not
+cancel them. The service uses path-provider platform calls during
+initialization, so initialize it on the main isolate.
+
+`MonochromeStreamService` keeps a process-local map of Conductor `/v2/play`
+answers, keyed by opaque id and bounded by each answer's `exp` with a 30 s
+safety margin. A cache hit restores the quality/loudness metadata and skips
+both the play request and FLAC probe; a failed URL is invalidated and retried
+once with a fresh answer. This cache is not persisted — the durable copy is
+the `.audio` file under `songs/monochrome/`.
 
 Desktop Discord presence uses `DiscordRpcService` from
 `lib/services/discord_rpc_service.dart`, via `PlatformServiceDesktopImpl`.
@@ -614,6 +639,7 @@ there is none.
 | `album_art/` | Embedded album art (JPEG) | `AlbumArtCache.clear()` |
 | `artist_art/` | Deezer artist portraits (JPEG) | `ArtistArtCache.clear()` |
 | `songs/youtubeMusic/` | YTM audio streams (`.audio`) | `AudioCacheService.getDownloadedIds(SongSource.youtubeMusic)` |
+| `songs/monochrome/` | Monochrome audio streams (`.audio`, opaque Conductor ids) | `AudioCacheService.getDownloadedIds(SongSource.monochrome)` |
 | `yt_cache/` | YTM API response caches (JSON) | `YtCacheHelper` |
 | `lyrics/` | Fetched lyrics (LRC/TXT) | `LyricsService.clearCache()` |
 | `song_cache.json` | Scanned song metadata | `SongCache.clearCache()` |
@@ -770,7 +796,15 @@ outside a resize and only synchronizes it for the duration of one.
 and `scripts/flicker_edge_probe.py` measure the visible gap between the window
 edge and the app content during a resize.
 
-### 8.5 The Android toolchain
+### 8.5 WebKitGTK for `webview_all`
+
+`webview_all` uses WebKitGTK 4.1 on Linux. Both Linux CI jobs install
+`libwebkit2gtk-4.1-dev` before `flutter pub get`/`flutter build linux`. The
+runtime library must be present on the user's machine for the embedded
+YouTube/Monochrome WebViews; the paste-cookie fallback covers machines without
+it. No AppImage bundling of WebKitGTK is attempted.
+
+### 8.6 The Android toolchain
 
 Two constraints that are invisible in the Dart code but block the Gradle build.
 

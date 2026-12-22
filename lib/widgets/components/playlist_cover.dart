@@ -125,7 +125,7 @@ class PlaylistCover extends StatelessWidget {
 
   Widget _buildSongArt(Song song, String? artDir) {
     if (song.isYt) {
-      final videoId = song.path.substring(3);
+      final videoId = song.path.streamingId;
       return _buildImage(
         NetworkImage(youtubeDatasource.getArtworkUrl(videoId)),
       );
@@ -215,7 +215,7 @@ child: FaIcon(
   Widget _buildGridItem(Song song, String? artDir) {
     ImageProvider image;
     if (song.isYt) {
-      final videoId = song.path.substring(3);
+      final videoId = song.path.streamingId;
       image = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
     } else {
       image = FileImage(File(SongTile.getArtPath(song.path, artDir)));

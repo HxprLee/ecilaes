@@ -11,6 +11,7 @@ import 'frb_generated.dart';
 import 'lib.dart';
 import 'metadata.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
+import 'stream.dart';
 
 abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   FoucaCoreApiImplPlatform({
@@ -56,6 +57,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   double dco_decode_box_autoadd_f_32(dynamic raw);
 
   @protected
+  (double, LoudnessMode) dco_decode_box_autoadd_record_f_64_loudness_mode(dynamic raw);
+
+  @protected
   TagInfo dco_decode_box_autoadd_tag_info(dynamic raw);
 
   @protected
@@ -86,10 +90,16 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   F32Array10 dco_decode_f_32_array_10(dynamic raw);
 
   @protected
+  double dco_decode_f_64(dynamic raw);
+
+  @protected
   FoucaEvent dco_decode_fouca_event(dynamic raw);
 
   @protected
   int dco_decode_i_32(dynamic raw);
+
+  @protected
+  List<String> dco_decode_list_String(dynamic raw);
 
   @protected
   List<FoucaEvent> dco_decode_list_fouca_event(dynamic raw);
@@ -101,10 +111,19 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
+
+  @protected
+  LoudnessMode dco_decode_loudness_mode(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
   double? dco_decode_opt_box_autoadd_f_32(dynamic raw);
+
+  @protected
+  (double, LoudnessMode)? dco_decode_opt_box_autoadd_record_f_64_loudness_mode(dynamic raw);
 
   @protected
   TagInfo? dco_decode_opt_box_autoadd_tag_info(dynamic raw);
@@ -120,6 +139,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  (double, LoudnessMode) dco_decode_record_f_64_loudness_mode(dynamic raw);
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw);
 
   @protected
   TagInfo dco_decode_tag_info(dynamic raw);
@@ -175,6 +200,11 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   double sse_decode_box_autoadd_f_32(SseDeserializer deserializer);
 
   @protected
+  (double, LoudnessMode) sse_decode_box_autoadd_record_f_64_loudness_mode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   TagInfo sse_decode_box_autoadd_tag_info(SseDeserializer deserializer);
 
   @protected
@@ -205,10 +235,16 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   F32Array10 sse_decode_f_32_array_10(SseDeserializer deserializer);
 
   @protected
+  double sse_decode_f_64(SseDeserializer deserializer);
+
+  @protected
   FoucaEvent sse_decode_fouca_event(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
+
+  @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
   List<FoucaEvent> sse_decode_list_fouca_event(SseDeserializer deserializer);
@@ -220,10 +256,21 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<(String, String)> sse_decode_list_record_string_string(SseDeserializer deserializer);
+
+  @protected
+  LoudnessMode sse_decode_loudness_mode(SseDeserializer deserializer);
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
   double? sse_decode_opt_box_autoadd_f_32(SseDeserializer deserializer);
+
+  @protected
+  (double, LoudnessMode)? sse_decode_opt_box_autoadd_record_f_64_loudness_mode(
+    SseDeserializer deserializer,
+  );
 
   @protected
   TagInfo? sse_decode_opt_box_autoadd_tag_info(SseDeserializer deserializer);
@@ -239,6 +286,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  (double, LoudnessMode) sse_decode_record_f_64_loudness_mode(SseDeserializer deserializer);
+
+  @protected
+  (String, String) sse_decode_record_string_string(SseDeserializer deserializer);
 
   @protected
   TagInfo sse_decode_tag_info(SseDeserializer deserializer);
@@ -297,6 +350,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   void sse_encode_box_autoadd_f_32(double self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_record_f_64_loudness_mode(
+    (double, LoudnessMode) self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_tag_info(TagInfo self, SseSerializer serializer);
 
   @protected
@@ -327,10 +386,16 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   void sse_encode_f_32_array_10(F32Array10 self, SseSerializer serializer);
 
   @protected
+  void sse_encode_f_64(double self, SseSerializer serializer);
+
+  @protected
   void sse_encode_fouca_event(FoucaEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_fouca_event(List<FoucaEvent> self, SseSerializer serializer);
@@ -342,10 +407,22 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   void sse_encode_list_prim_u_8_strict(Uint8List self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_record_string_string(List<(String, String)> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_loudness_mode(LoudnessMode self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_f_32(double? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_record_f_64_loudness_mode(
+    (double, LoudnessMode)? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_tag_info(TagInfo? self, SseSerializer serializer);
@@ -361,6 +438,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   void sse_encode_opt_list_prim_u_8_strict(Uint8List? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_record_f_64_loudness_mode((double, LoudnessMode) self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_record_string_string((String, String) self, SseSerializer serializer);
 
   @protected
   void sse_encode_tag_info(TagInfo self, SseSerializer serializer);

@@ -295,10 +295,12 @@ class _SidebarState extends State<Sidebar> with SingleTickerProviderStateMixin {
                                           AppRoutes.home,
                                         ),
                                       ),
-                                      // Streaming provider tabs
-                                      ...settingsSignal
-                                          .enabledStreamingProviders
-                                          .value
+                                      // Streaming provider tabs (catalog
+                                      // providers only; an audio-only
+                                      // provider has no tab).
+                                      ...providerRegistry
+                                          .catalogOf(settingsSignal
+                                              .enabledStreamingProviders.value)
                                           .map((src) {
                                             final ds = providerRegistry
                                                 .datasource(src);

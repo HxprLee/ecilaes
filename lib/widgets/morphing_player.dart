@@ -1336,14 +1336,21 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                               ).colorScheme.secondary.withValues(alpha: 0.2),
                             ),
                           ),
-                          child: Text(
-                            _codecBitrate!,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.onSecondary,
-                              fontWeight: FontWeight.w900,
-                              fontSize: 10,
-                            ),
-                          ),
+                          child: SignalBuilder(builder: (context) {
+                            final quality =
+                                audioSignal.servingQualityLabel.value;
+                            final label = quality == null
+                                ? _codecBitrate!
+                                : '$quality | $_codecBitrate';
+                            return Text(
+                              label,
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.onSecondary,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 10,
+                              ),
+                            );
+                          }),
                         ),
                       ),
                     ),
@@ -1562,26 +1569,12 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     double value,
   ) {
     final title = currentSong?.title ?? 'No song playing';
-    final playbackError = audioSignal.lastPlaybackError.value;
 
     return Column(
       spacing: value <= 0.5 ? 0 : 1,
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (playbackError != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 2),
-            child: Text(
-              playbackError,
-              style: artistStyle.copyWith(
-                color: artistStyle.color?.withValues(alpha: 0.7),
-                fontStyle: FontStyle.italic,
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
         LayoutBuilder(
           builder: (context, constraints) {
             final textPainter = TextPainter(

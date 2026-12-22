@@ -21,7 +21,7 @@
 //! phases fill in the slots; the parameter surface is frozen now so the
 //! Dart facade does not need to change again.
 
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::dsee::DseeHx;
 use crate::wsola::{cents_to_ratio, ratio_to_cents, Wsola};
@@ -140,7 +140,7 @@ impl Biquad {
     pub(crate) fn lowpass(freq: f32, sample_rate: f32) -> Self {
         let omega = 2.0 * PI * freq / sample_rate;
         let cos_omega = omega.cos();
-        let alpha = omega.sin() / (2.0 * 0.7071);
+        let alpha = omega.sin() / (2.0 * FRAC_1_SQRT_2);
         let b0 = (1.0 - cos_omega) / 2.0;
         let b1 = 1.0 - cos_omega;
         let b2 = (1.0 - cos_omega) / 2.0;

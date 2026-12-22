@@ -171,6 +171,9 @@ fn soft_clip(sample: f32) -> f32 {
 
 /// The gain correction, in dB, that a streaming track needs.
 ///
+/// The number alone means nothing: the two providers report loudness with
+/// opposite meanings, so the mode decides the sign.
+///
 /// YouTube's `loudnessDb` is the boost it *already applied* to the encoded
 /// audio so the track reaches its loudness target
 /// (`loudnessTargetLkfs`, -14 LUFS). The stream therefore arrives louder
@@ -180,9 +183,13 @@ fn soft_clip(sample: f32) -> f32 {
 /// `loudnessDb` = +6.69 dB. The correction of -6.69 dB lands the track at
 /// exactly -14.0 LUFS. Applying the boost instead drove the peak to
 /// +8.7 dBFS and hard-clipped 0.034% of the samples — the distortion.
-fn track_gain_correction_db(loudness_db: Option<f64>) -> f32 {
-    match loudness_db {
-        Some(db) => -(db as f32),
+///
+/// Tidal reports ReplayGain instead, which is a gain to *apply*.
+fn track_gain_correction_db(loudness: Option<(f64, crate::stream::LoudnessMode)>) -> f32 {
+    use crate::stream::LoudnessMode;
+    match loudness {
+        Some((db, LoudnessMode::UndoAppliedBoost)) => -(db as f32),
+        Some((db, LoudnessMode::ApplyReplayGain)) => db as f32,
         None => 0.0,
     }
 }
@@ -869,6 +876,14 @@ fn worker_loop(
                     worker.emit(AudioEvent::Error(format!("{e}")));
                 }
             }
+        }
+    }
+
+    // The worker is done, so the streams it owned are done too: their handles
+    // would otherwise keep every buffer alive until the process exits.
+    for source in mixer.take_sources() {
+        if let SourceKind::Stream(id) = source {
+            crate::stream::unregister(id);
         }
     }
 
@@ -1928,6 +1943,21 @@ impl Mixer {
         }
     }
 
+    /// Takes every session the mixer holds and returns where they came from.
+    ///
+    /// Used at teardown: the stream handles have to be released once no
+    /// session can read them any more.
+    fn take_sources(&mut self) -> Vec<SourceKind> {
+        let sessions = self
+            .current
+            .take()
+            .map(|t| t.session)
+            .into_iter()
+            .chain(self.queued.take())
+            .chain(self.fade_next.take());
+        sessions.map(|s| s.source_kind()).collect()
+    }
+
     /// Applies the live playback parameters to every session this mixer
     /// holds, including a track that has not started yet.
     ///
@@ -2345,12 +2375,30 @@ impl DecodeSession {
             ..Default::default()
         };
 
-        let probed = symphonia::default::get_probe().format(
-            &Default::default(),
-            mss,
-            &format_opts,
-            &MetadataOptions::default(),
-        )?;
+        let probed = symphonia::default::get_probe()
+            .format(
+                &Default::default(),
+                mss,
+                &format_opts,
+                &MetadataOptions::default(),
+            )
+            .map_err(|e| {
+                // The probe reads through the stream and treats a read error
+                // as "not my format", so a download that died mid-probe
+                // surfaces as "no suitable format reader found". The buffer
+                // knows why it stopped, and that reason is what the user
+                // needs, so it wins over the generic message.
+                let reason = match source {
+                    SourceKind::Stream(id) => {
+                        crate::stream::get(*id).and_then(|b| b.error())
+                    }
+                    SourceKind::File(_) => None,
+                };
+                match reason {
+                    Some(reason) => anyhow::anyhow!("{reason}"),
+                    None => anyhow::anyhow!("{e}"),
+                }
+            })?;
         let format = probed.format;
 
         let track = format
@@ -2400,7 +2448,7 @@ impl DecodeSession {
         // it is downloading or already on disk.
         let track_gain_db = match &source {
             SourceKind::Stream(id) => {
-                let loudness = crate::stream::get(*id).and_then(|b| b.loudness_db());
+                let loudness = crate::stream::get(*id).and_then(|b| b.loudness());
                 track_gain_correction_db(loudness)
             }
             SourceKind::File(path) => {
@@ -2986,6 +3034,26 @@ impl DecodeSession {
 mod tests {
     use super::*;
 
+    /// A stream whose download died has to report *why*.
+    ///
+    /// The probe reads through the stream and treats a read error as "not my
+    /// format", so the failure used to reach the user as "no suitable format
+    /// reader found". The buffer's reason is the one that helps.
+    #[test]
+    fn a_failed_stream_reports_the_downloads_reason() {
+        let buffer = crate::stream::StreamBuffer::new();
+        // Enough bytes for the probe to start, then the failure.
+        buffer.push(&[0u8; 64]);
+        buffer.fail("the audio segment stopped arriving");
+        let handle = crate::stream::register(buffer);
+
+        let err = DecodeSession::open_source(&SourceKind::Stream(handle))
+            .err()
+            .expect("a failed stream cannot open");
+
+        assert_eq!(err.to_string(), "the audio segment stopped arriving");
+    }
+
     /// The stats have to describe the track that is loaded.
     ///
     /// They are what the UI reports, so a stale container or a rate left
@@ -3202,9 +3270,33 @@ mod tests {
     /// +8.7 dBFS, and every sample past full scale was hard-clipped.
     #[test]
     fn the_gain_correction_undoes_youtubes_boost() {
-        assert_eq!(track_gain_correction_db(Some(6.69)), -6.69);
-        assert_eq!(track_gain_correction_db(Some(0.99)), -0.99);
+        use crate::stream::LoudnessMode;
+        assert_eq!(
+            track_gain_correction_db(Some((6.69, LoudnessMode::UndoAppliedBoost))),
+            -6.69
+        );
+        assert_eq!(
+            track_gain_correction_db(Some((0.99, LoudnessMode::UndoAppliedBoost))),
+            -0.99
+        );
         assert_eq!(track_gain_correction_db(None), 0.0);
+    }
+
+    /// A plain gain is applied, not undone.
+    ///
+    /// Tidal reports ReplayGain, which is a correction to add. Reading it
+    /// with YouTube's rule would turn a quiet track down instead of up.
+    #[test]
+    fn the_gain_correction_applies_replay_gain() {
+        use crate::stream::LoudnessMode;
+        assert_eq!(
+            track_gain_correction_db(Some((-3.5, LoudnessMode::ApplyReplayGain))),
+            -3.5
+        );
+        assert_eq!(
+            track_gain_correction_db(Some((2.0, LoudnessMode::ApplyReplayGain))),
+            2.0
+        );
     }
 
     /// The correction has to bring the track to the target level.
@@ -3215,7 +3307,8 @@ mod tests {
     #[test]
     fn the_gain_correction_lands_the_track_on_the_target() {
         let measured_lufs = -7.4f32;
-        let correction_db = track_gain_correction_db(Some(6.69));
+        let correction_db =
+            track_gain_correction_db(Some((6.69, crate::stream::LoudnessMode::UndoAppliedBoost)));
         let corrected = measured_lufs + correction_db;
 
         assert!(

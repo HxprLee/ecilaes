@@ -84,9 +84,16 @@ void main() {
         await audioCacheService.cacheStream(SongSource.youtubeMusic, 'test'),
         isNull,
       );
-      audioCacheService.prefetchRadioSongs([song]);
+      audioCacheService.prefetchRadioSongs([
+        song,
+        Song(path: 'mono:x:preload', title: 'Mono', artist: 'Test artist'),
+      ]);
       expect(
         audioCacheService.isCaching(SongSource.youtubeMusic, 'test'),
+        isFalse,
+      );
+      expect(
+        audioCacheService.isCaching(SongSource.monochrome, 'x:preload'),
         isFalse,
       );
     },

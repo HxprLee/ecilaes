@@ -128,13 +128,14 @@ class IntegrationsSection extends StatelessWidget {
                         final hasCookie =
                             settingsSignal.ytAuthCookie.value != null &&
                                 settingsSignal.ytAuthCookie.value!.isNotEmpty;
+                        final username = settingsSignal.ytUsername.value;
                         return SettingsTile(
                           icon: FontAwesomeIcons.youtube,
                           title: 'YouTube Music Account',
                           subtitle: hasCookie
-                              ? (settingsSignal.ytUsername.value != null
-                                      ? 'Connected \u{2022} ${settingsSignal.ytUsername.value}'
-                                      : 'Connected')
+                              ? (username != null && username.isNotEmpty
+                                      ? 'Connected \u{2022} $username'
+                                      : 'Connected (unverified)')
                               : 'Not connected',
                           trailing: hasCookie
                               ? TextButton(

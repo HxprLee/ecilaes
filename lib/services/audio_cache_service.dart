@@ -230,20 +230,20 @@ class AudioCacheService {
     return ids;
   }
 
-  /// Pre-fetch audio streams for a batch of YTM songs. Only processes [SongSource.youtubeMusic]
-  /// songs and skips songs that are already cached or in-flight. Uses [unawaited]
-  /// internally so it never blocks the caller.
+  /// Pre-fetch audio streams for upcoming songs. Only streaming songs with
+  /// a known provider id are processed; songs already cached or in-flight
+  /// are skipped. Uses [unawaited] internally so it never blocks the caller.
   void prefetchRadioSongs(List<Song> songs, {int limit = 5}) {
     if (!settingsSignal.enablePreCaching.value) return;
     int fetched = 0;
     for (final song in songs) {
-      if (!song.isYt) continue;
       if (fetched >= limit) break;
-      final videoId = song.streamingId;
-      if (videoId == null) continue;
-      if (getCachedPath(SongSource.youtubeMusic, videoId) != null) continue;
-      if (isCaching(SongSource.youtubeMusic, videoId)) continue;
-      unawaited(cacheStream(SongSource.youtubeMusic, videoId));
+      final source = song.path.streamingSource;
+      if (source == null) continue;
+      final providerId = song.path.streamingId;
+      if (getCachedPath(source, providerId) != null) continue;
+      if (isCaching(source, providerId)) continue;
+      unawaited(cacheStream(source, providerId));
       fetched++;
     }
   }

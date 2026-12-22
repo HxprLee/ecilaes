@@ -18,6 +18,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../models/song_extensions.dart';
 import '../../services/fouca/fouca_engine.dart';
+import '../../services/streaming/provider_registry.dart';
 import '../../signals/audio_signal.dart';
 import '../../signals/overlay_signal.dart';
 import '../../theme/app_theme_tokens.dart';
@@ -162,11 +163,20 @@ class _PlaybackInfoContent extends StatelessWidget {
     final duration = audioSignal.duration.value;
     final position = audioSignal.position.value;
 
+    final serving = audioSignal.servingAudioAsset.value;
+    final provenance = serving == null
+        ? song.isYt
+            ? 'YouTube'
+            : 'Local file'
+        : '${providerRegistry.displayName(serving.source)} · ${serving.path}';
+
     return [
       _InfoEntry('Title', song.title),
       _InfoEntry('Artist', song.artist),
       if (song.album != null) _InfoEntry('Album', song.album!),
-      _InfoEntry('Source', song.isYt ? 'YouTube' : 'Local file'),
+      _InfoEntry('Source', provenance),
+      if (audioSignal.servingQualityLabel.value != null)
+        _InfoEntry('Quality', audioSignal.servingQualityLabel.value!),
       if (song.isStreaming && song.streamingId != null)
         _InfoEntry('Media ID', song.streamingId!),
       if (duration > Duration.zero)

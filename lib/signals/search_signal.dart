@@ -341,7 +341,8 @@ class SearchSignal {
 
   Future<void> loadExploreData({bool force = false}) async {
     if (isLoadingExplore.value) return;
-    final sources = settingsSignal.enabledStreamingProviders.value;
+    final sources = providerRegistry.catalogOf(
+        settingsSignal.enabledStreamingProviders.value);
 
     if (!force) {
       // 1. Try cache first for all enabled sources
