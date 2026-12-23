@@ -65,7 +65,7 @@ class FoucaCore extends BaseEntrypoint<FoucaCoreApi, FoucaCoreApiImpl, FoucaCore
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1800714940;
+  int get rustContentHash => -442747470;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'fouca',
@@ -165,6 +165,239 @@ abstract class FoucaCoreApi extends BaseApi {
   Future<Uint8List?> crateApiReadCover({required String path});
 
   Future<TagInfo?> crateApiReadTags({required String path});
+
+  Future<String?> crateApiYtCatalogBridgeAccountName({required YtCatalogBridge that});
+
+  Future<String> crateApiYtCatalogBridgeAddPlaylistItems({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+    required bool duplicates,
+  });
+
+  Future<String> crateApiYtCatalogBridgeAlbum({
+    required YtCatalogBridge that,
+    required String browseId,
+    int? limit,
+  });
+
+  Future<String?> crateApiYtCatalogBridgeAlbumBrowseId({
+    required YtCatalogBridge that,
+    required String audioPlaylistId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeArtist({
+    required YtCatalogBridge that,
+    required String channelId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeArtistAlbums({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+    required int limit,
+    String? order,
+  });
+
+  Future<String> crateApiYtCatalogBridgeBaseJsUrl({required YtCatalogBridge that});
+
+  Future<String> crateApiYtCatalogBridgeChannel({
+    required YtCatalogBridge that,
+    required String channelId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeChannelEpisodes({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  });
+
+  Future<String> crateApiYtCatalogBridgeCharts({
+    required YtCatalogBridge that,
+    required String country,
+  });
+
+  Future<String> crateApiYtCatalogBridgeCreatePlaylist({
+    required YtCatalogBridge that,
+    required String title,
+    required String description,
+    required String privacy,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+  });
+
+  Future<String> crateApiYtCatalogBridgeDeletePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeEditPlaylist({
+    required YtCatalogBridge that,
+    required String body,
+  });
+
+  Future<String> crateApiYtCatalogBridgeEpisode({
+    required YtCatalogBridge that,
+    required String videoId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeEpisodesPlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeExplore({required YtCatalogBridge that});
+
+  Future<String> crateApiYtCatalogBridgeHome({required YtCatalogBridge that, required int limit});
+
+  Future<String> crateApiYtCatalogBridgeJoinCollaborativePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required String token,
+  });
+
+  Future<String> crateApiYtCatalogBridgeLikedSongs({
+    required YtCatalogBridge that,
+    required int limit,
+  });
+
+  Future<String?> crateApiYtCatalogBridgeLyrics({
+    required YtCatalogBridge that,
+    required String browseId,
+    required bool timestamps,
+  });
+
+  Future<String> crateApiYtCatalogBridgeMoodPlaylists({
+    required YtCatalogBridge that,
+    required String params,
+  });
+
+  Future<String> crateApiYtCatalogBridgeMoods({required YtCatalogBridge that});
+
+  Future<YtCatalogBridge> crateApiYtCatalogBridgeNew();
+
+  Future<String> crateApiYtCatalogBridgePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+    int? limit,
+    required bool related,
+    required int suggestionsLimit,
+  });
+
+  Future<String> crateApiYtCatalogBridgePodcast({
+    required YtCatalogBridge that,
+    required String playlistId,
+    int? limit,
+  });
+
+  Future<String> crateApiYtCatalogBridgeRadio({
+    required YtCatalogBridge that,
+    required String videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  });
+
+  Future<String> crateApiYtCatalogBridgeRemovePlaylistItems({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required String videos,
+  });
+
+  Future<bool> crateApiYtCatalogBridgeRemoveSuggestions({
+    required YtCatalogBridge that,
+    required List<String> feedbackTokens,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSavedEpisodes({
+    required YtCatalogBridge that,
+    required int limit,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSearch({
+    required YtCatalogBridge that,
+    required String query,
+    String? filter,
+    String? scope,
+    required int limit,
+    required bool ignoreSpelling,
+  });
+
+  Future<void> crateApiYtCatalogBridgeSetAuth({
+    required YtCatalogBridge that,
+    String? authJson,
+    String? cookie,
+    String? oauthClientId,
+    String? oauthClientSecret,
+  });
+
+  Future<void> crateApiYtCatalogBridgeSetTasteProfile({
+    required YtCatalogBridge that,
+    required List<String> artists,
+  });
+
+  Future<PlatformInt64> crateApiYtCatalogBridgeSignatureTimestamp({
+    required YtCatalogBridge that,
+    String? url,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSong({
+    required YtCatalogBridge that,
+    required String videoId,
+    PlatformInt64? signatureTimestamp,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSongCredits({
+    required YtCatalogBridge that,
+    required String browseId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSongRelated({
+    required YtCatalogBridge that,
+    required String browseId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSuggestions({
+    required YtCatalogBridge that,
+    required String query,
+  });
+
+  Future<String> crateApiYtCatalogBridgeTasteProfile({required YtCatalogBridge that});
+
+  Future<String> crateApiYtCatalogBridgeUser({
+    required YtCatalogBridge that,
+    required String channelId,
+  });
+
+  Future<String> crateApiYtCatalogBridgeUserPlaylists({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  });
+
+  Future<String> crateApiYtCatalogBridgeUserVideos({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  });
+
+  Future<String> crateApiYtCatalogBridgeWatchPlaylist({
+    required YtCatalogBridge that,
+    String? videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  });
+
+  Future<String> crateApiYtCatalogBridgeYtRequest({
+    required YtCatalogBridge that,
+    required String endpoint,
+    required String body,
+    required String additionalParams,
+  });
 
   RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_FoucaBridge;
 
@@ -928,6 +1161,1154 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   TaskConstMeta get kCrateApiReadTagsConstMeta =>
       const TaskConstMeta(debugName: "read_tags", argNames: ["path"]);
 
+  @override
+  Future<String?> crateApiYtCatalogBridgeAccountName({required YtCatalogBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiYtCatalogBridgeAccountNameConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeAccountNameConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_account_name", argNames: ["that"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeAddPlaylistItems({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+    required bool duplicates,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          sse_encode_list_String(videoIds, serializer);
+          sse_encode_opt_String(sourcePlaylist, serializer);
+          sse_encode_bool(duplicates, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeAddPlaylistItemsConstMeta,
+        argValues: [that, playlistId, videoIds, sourcePlaylist, duplicates],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeAddPlaylistItemsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_add_playlist_items",
+    argNames: ["that", "playlistId", "videoIds", "sourcePlaylist", "duplicates"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeAlbum({
+    required YtCatalogBridge that,
+    required String browseId,
+    int? limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(browseId, serializer);
+          sse_encode_opt_box_autoadd_i_32(limit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeAlbumConstMeta,
+        argValues: [that, browseId, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeAlbumConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_album",
+    argNames: ["that", "browseId", "limit"],
+  );
+
+  @override
+  Future<String?> crateApiYtCatalogBridgeAlbumBrowseId({
+    required YtCatalogBridge that,
+    required String audioPlaylistId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(audioPlaylistId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiYtCatalogBridgeAlbumBrowseIdConstMeta,
+        argValues: [that, audioPlaylistId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeAlbumBrowseIdConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_album_browse_id",
+    argNames: ["that", "audioPlaylistId"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeArtist({
+    required YtCatalogBridge that,
+    required String channelId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeArtistConstMeta,
+        argValues: [that, channelId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeArtistConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_artist", argNames: ["that", "channelId"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeArtistAlbums({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+    required int limit,
+    String? order,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          sse_encode_String(params, serializer);
+          sse_encode_i_32(limit, serializer);
+          sse_encode_opt_String(order, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeArtistAlbumsConstMeta,
+        argValues: [that, channelId, params, limit, order],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeArtistAlbumsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_artist_albums",
+    argNames: ["that", "channelId", "params", "limit", "order"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeBaseJsUrl({required YtCatalogBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeBaseJsUrlConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeBaseJsUrlConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_base_js_url", argNames: ["that"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeChannel({
+    required YtCatalogBridge that,
+    required String channelId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeChannelConstMeta,
+        argValues: [that, channelId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeChannelConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_channel", argNames: ["that", "channelId"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeChannelEpisodes({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          sse_encode_String(params, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeChannelEpisodesConstMeta,
+        argValues: [that, channelId, params],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeChannelEpisodesConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_channel_episodes",
+    argNames: ["that", "channelId", "params"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeCharts({
+    required YtCatalogBridge that,
+    required String country,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(country, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeChartsConstMeta,
+        argValues: [that, country],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeChartsConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_charts", argNames: ["that", "country"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeCreatePlaylist({
+    required YtCatalogBridge that,
+    required String title,
+    required String description,
+    required String privacy,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(description, serializer);
+          sse_encode_String(privacy, serializer);
+          sse_encode_list_String(videoIds, serializer);
+          sse_encode_opt_String(sourcePlaylist, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeCreatePlaylistConstMeta,
+        argValues: [that, title, description, privacy, videoIds, sourcePlaylist],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeCreatePlaylistConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_create_playlist",
+    argNames: ["that", "title", "description", "privacy", "videoIds", "sourcePlaylist"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeDeletePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeDeletePlaylistConstMeta,
+        argValues: [that, playlistId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeDeletePlaylistConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_delete_playlist",
+    argNames: ["that", "playlistId"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeEditPlaylist({
+    required YtCatalogBridge that,
+    required String body,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(body, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 43, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeEditPlaylistConstMeta,
+        argValues: [that, body],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeEditPlaylistConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_edit_playlist", argNames: ["that", "body"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeEpisode({
+    required YtCatalogBridge that,
+    required String videoId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(videoId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeEpisodeConstMeta,
+        argValues: [that, videoId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeEpisodeConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_episode", argNames: ["that", "videoId"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeEpisodesPlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeEpisodesPlaylistConstMeta,
+        argValues: [that, playlistId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeEpisodesPlaylistConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_episodes_playlist",
+    argNames: ["that", "playlistId"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeExplore({required YtCatalogBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 46, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeExploreConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeExploreConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_explore", argNames: ["that"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeHome({required YtCatalogBridge that, required int limit}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_i_32(limit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 47, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeHomeConstMeta,
+        argValues: [that, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeHomeConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_home", argNames: ["that", "limit"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeJoinCollaborativePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required String token,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          sse_encode_String(token, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 48, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeJoinCollaborativePlaylistConstMeta,
+        argValues: [that, playlistId, token],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeJoinCollaborativePlaylistConstMeta =>
+      const TaskConstMeta(
+        debugName: "yt_catalog_bridge_join_collaborative_playlist",
+        argNames: ["that", "playlistId", "token"],
+      );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeLikedSongs({
+    required YtCatalogBridge that,
+    required int limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_i_32(limit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 49, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeLikedSongsConstMeta,
+        argValues: [that, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeLikedSongsConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_liked_songs", argNames: ["that", "limit"]);
+
+  @override
+  Future<String?> crateApiYtCatalogBridgeLyrics({
+    required YtCatalogBridge that,
+    required String browseId,
+    required bool timestamps,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(browseId, serializer);
+          sse_encode_bool(timestamps, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 50, port: port_);
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiYtCatalogBridgeLyricsConstMeta,
+        argValues: [that, browseId, timestamps],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeLyricsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_lyrics",
+    argNames: ["that", "browseId", "timestamps"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeMoodPlaylists({
+    required YtCatalogBridge that,
+    required String params,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(params, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 51, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeMoodPlaylistsConstMeta,
+        argValues: [that, params],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeMoodPlaylistsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_mood_playlists",
+    argNames: ["that", "params"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeMoods({required YtCatalogBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 52, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeMoodsConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeMoodsConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_moods", argNames: ["that"]);
+
+  @override
+  Future<YtCatalogBridge> crateApiYtCatalogBridgeNew() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 53, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_yt_catalog_bridge, decodeErrorData: null),
+        constMeta: kCrateApiYtCatalogBridgeNewConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeNewConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_new", argNames: []);
+
+  @override
+  Future<String> crateApiYtCatalogBridgePlaylist({
+    required YtCatalogBridge that,
+    required String playlistId,
+    int? limit,
+    required bool related,
+    required int suggestionsLimit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          sse_encode_opt_box_autoadd_i_32(limit, serializer);
+          sse_encode_bool(related, serializer);
+          sse_encode_i_32(suggestionsLimit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 54, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgePlaylistConstMeta,
+        argValues: [that, playlistId, limit, related, suggestionsLimit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgePlaylistConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_playlist",
+    argNames: ["that", "playlistId", "limit", "related", "suggestionsLimit"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgePodcast({
+    required YtCatalogBridge that,
+    required String playlistId,
+    int? limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          sse_encode_opt_box_autoadd_i_32(limit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 55, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgePodcastConstMeta,
+        argValues: [that, playlistId, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgePodcastConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_podcast",
+    argNames: ["that", "playlistId", "limit"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeRadio({
+    required YtCatalogBridge that,
+    required String videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(videoId, serializer);
+          sse_encode_opt_String(playlistId, serializer);
+          sse_encode_i_32(limit, serializer);
+          sse_encode_bool(radio, serializer);
+          sse_encode_bool(shuffle, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 56, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeRadioConstMeta,
+        argValues: [that, videoId, playlistId, limit, radio, shuffle],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeRadioConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_radio",
+    argNames: ["that", "videoId", "playlistId", "limit", "radio", "shuffle"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeRemovePlaylistItems({
+    required YtCatalogBridge that,
+    required String playlistId,
+    required String videos,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(playlistId, serializer);
+          sse_encode_String(videos, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 57, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeRemovePlaylistItemsConstMeta,
+        argValues: [that, playlistId, videos],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeRemovePlaylistItemsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_remove_playlist_items",
+    argNames: ["that", "playlistId", "videos"],
+  );
+
+  @override
+  Future<bool> crateApiYtCatalogBridgeRemoveSuggestions({
+    required YtCatalogBridge that,
+    required List<String> feedbackTokens,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_list_String(feedbackTokens, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 58, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_bool, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeRemoveSuggestionsConstMeta,
+        argValues: [that, feedbackTokens],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeRemoveSuggestionsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_remove_suggestions",
+    argNames: ["that", "feedbackTokens"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSavedEpisodes({
+    required YtCatalogBridge that,
+    required int limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_i_32(limit, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 59, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSavedEpisodesConstMeta,
+        argValues: [that, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSavedEpisodesConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_saved_episodes",
+    argNames: ["that", "limit"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSearch({
+    required YtCatalogBridge that,
+    required String query,
+    String? filter,
+    String? scope,
+    required int limit,
+    required bool ignoreSpelling,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(query, serializer);
+          sse_encode_opt_String(filter, serializer);
+          sse_encode_opt_String(scope, serializer);
+          sse_encode_i_32(limit, serializer);
+          sse_encode_bool(ignoreSpelling, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 60, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSearchConstMeta,
+        argValues: [that, query, filter, scope, limit, ignoreSpelling],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSearchConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_search",
+    argNames: ["that", "query", "filter", "scope", "limit", "ignoreSpelling"],
+  );
+
+  @override
+  Future<void> crateApiYtCatalogBridgeSetAuth({
+    required YtCatalogBridge that,
+    String? authJson,
+    String? cookie,
+    String? oauthClientId,
+    String? oauthClientSecret,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_opt_String(authJson, serializer);
+          sse_encode_opt_String(cookie, serializer);
+          sse_encode_opt_String(oauthClientId, serializer);
+          sse_encode_opt_String(oauthClientSecret, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 61, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_unit, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSetAuthConstMeta,
+        argValues: [that, authJson, cookie, oauthClientId, oauthClientSecret],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSetAuthConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_set_auth",
+    argNames: ["that", "authJson", "cookie", "oauthClientId", "oauthClientSecret"],
+  );
+
+  @override
+  Future<void> crateApiYtCatalogBridgeSetTasteProfile({
+    required YtCatalogBridge that,
+    required List<String> artists,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_list_String(artists, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 62, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_unit, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSetTasteProfileConstMeta,
+        argValues: [that, artists],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSetTasteProfileConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_set_taste_profile",
+    argNames: ["that", "artists"],
+  );
+
+  @override
+  Future<PlatformInt64> crateApiYtCatalogBridgeSignatureTimestamp({
+    required YtCatalogBridge that,
+    String? url,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_opt_String(url, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 63, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_i_64, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSignatureTimestampConstMeta,
+        argValues: [that, url],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSignatureTimestampConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_signature_timestamp",
+    argNames: ["that", "url"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSong({
+    required YtCatalogBridge that,
+    required String videoId,
+    PlatformInt64? signatureTimestamp,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(videoId, serializer);
+          sse_encode_opt_box_autoadd_i_64(signatureTimestamp, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 64, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSongConstMeta,
+        argValues: [that, videoId, signatureTimestamp],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSongConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_song",
+    argNames: ["that", "videoId", "signatureTimestamp"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSongCredits({
+    required YtCatalogBridge that,
+    required String browseId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(browseId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 65, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSongCreditsConstMeta,
+        argValues: [that, browseId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSongCreditsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_song_credits",
+    argNames: ["that", "browseId"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSongRelated({
+    required YtCatalogBridge that,
+    required String browseId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(browseId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 66, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSongRelatedConstMeta,
+        argValues: [that, browseId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSongRelatedConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_song_related",
+    argNames: ["that", "browseId"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSuggestions({
+    required YtCatalogBridge that,
+    required String query,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(query, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 67, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSuggestionsConstMeta,
+        argValues: [that, query],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSuggestionsConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_suggestions", argNames: ["that", "query"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeTasteProfile({required YtCatalogBridge that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 68, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeTasteProfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeTasteProfileConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_taste_profile", argNames: ["that"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeUser({
+    required YtCatalogBridge that,
+    required String channelId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 69, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeUserConstMeta,
+        argValues: [that, channelId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeUserConstMeta =>
+      const TaskConstMeta(debugName: "yt_catalog_bridge_user", argNames: ["that", "channelId"]);
+
+  @override
+  Future<String> crateApiYtCatalogBridgeUserPlaylists({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          sse_encode_String(params, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 70, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeUserPlaylistsConstMeta,
+        argValues: [that, channelId, params],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeUserPlaylistsConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_user_playlists",
+    argNames: ["that", "channelId", "params"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeUserVideos({
+    required YtCatalogBridge that,
+    required String channelId,
+    required String params,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(channelId, serializer);
+          sse_encode_String(params, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 71, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeUserVideosConstMeta,
+        argValues: [that, channelId, params],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeUserVideosConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_user_videos",
+    argNames: ["that", "channelId", "params"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeWatchPlaylist({
+    required YtCatalogBridge that,
+    String? videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_opt_String(videoId, serializer);
+          sse_encode_opt_String(playlistId, serializer);
+          sse_encode_i_32(limit, serializer);
+          sse_encode_bool(radio, serializer);
+          sse_encode_bool(shuffle, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 72, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeWatchPlaylistConstMeta,
+        argValues: [that, videoId, playlistId, limit, radio, shuffle],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeWatchPlaylistConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_watch_playlist",
+    argNames: ["that", "videoId", "playlistId", "limit", "radio", "shuffle"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeYtRequest({
+    required YtCatalogBridge that,
+    required String endpoint,
+    required String body,
+    required String additionalParams,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(endpoint, serializer);
+          sse_encode_String(body, serializer);
+          sse_encode_String(additionalParams, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 73, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeYtRequestConstMeta,
+        argValues: [that, endpoint, body, additionalParams],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeYtRequestConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_yt_request",
+    argNames: ["that", "endpoint", "body", "additionalParams"],
+  );
+
   RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_FoucaBridge => wire
       .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoucaBridge;
 
@@ -991,6 +2372,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  int dco_decode_box_autoadd_i_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_i_64(raw);
+  }
+
+  @protected
   (double, LoudnessMode) dco_decode_box_autoadd_record_f_64_loudness_mode(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_record_f_64_loudness_mode(raw);
@@ -1018,6 +2411,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   BigInt dco_decode_box_autoadd_u_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_u_64(raw);
+  }
+
+  @protected
+  YtCatalogBridge dco_decode_box_autoadd_yt_catalog_bridge(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_yt_catalog_bridge(raw);
   }
 
   @protected
@@ -1122,6 +2521,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  PlatformInt64 dco_decode_i_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dcoDecodeI64(raw);
+  }
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_String).toList();
@@ -1167,6 +2572,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   double? dco_decode_opt_box_autoadd_f_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_f_32(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_i_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_i_32(raw);
+  }
+
+  @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_i_64(raw);
   }
 
   @protected
@@ -1287,6 +2704,14 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  YtCatalogBridge dco_decode_yt_catalog_bridge(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 0) throw Exception('unexpected arr length: expect 0 but see ${arr.length}');
+    return YtCatalogBridge();
+  }
+
+  @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_String(deserializer);
@@ -1354,6 +2779,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  int sse_decode_box_autoadd_i_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_i_32(deserializer));
+  }
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_i_64(deserializer));
+  }
+
+  @protected
   (double, LoudnessMode) sse_decode_box_autoadd_record_f_64_loudness_mode(
     SseDeserializer deserializer,
   ) {
@@ -1383,6 +2820,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_64(deserializer));
+  }
+
+  @protected
+  YtCatalogBridge sse_decode_box_autoadd_yt_catalog_bridge(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_yt_catalog_bridge(deserializer));
   }
 
   @protected
@@ -1518,6 +2961,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  PlatformInt64 sse_decode_i_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getPlatformInt64();
+  }
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1591,6 +3040,28 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_f_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_i_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_i_64(deserializer));
     } else {
       return null;
     }
@@ -1755,6 +3226,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  YtCatalogBridge sse_decode_yt_catalog_bridge(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return YtCatalogBridge();
+  }
+
+  @protected
   void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.message, serializer);
@@ -1814,6 +3291,18 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_i_64(PlatformInt64 self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_64(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_record_f_64_loudness_mode(
     (double, LoudnessMode) self,
     SseSerializer serializer,
@@ -1844,6 +3333,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_yt_catalog_bridge(YtCatalogBridge self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_yt_catalog_bridge(self, serializer);
   }
 
   @protected
@@ -1943,6 +3438,12 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   }
 
   @protected
+  void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putPlatformInt64(self);
+  }
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
@@ -2006,6 +3507,26 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_f_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_i_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(PlatformInt64? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_i_64(self, serializer);
     }
   }
 
@@ -2140,6 +3661,11 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   void sse_encode_usize(BigInt self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putBigUint64(self);
+  }
+
+  @protected
+  void sse_encode_yt_catalog_bridge(YtCatalogBridge self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
   }
 }
 

@@ -11,7 +11,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'stream.dart';
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `network_runtime`
+// These functions are ignored because they are not marked as `pub`: `decode_filter`, `encode`, `network_runtime`, `trim_array_field`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 /// Opens a progressive YouTube stream and returns its handle.
@@ -380,4 +380,269 @@ sealed class FoucaEvent with _$FoucaEvent {
 
   /// Metadata for the loaded item was resolved.
   const factory FoucaEvent.metadata(TagInfo field0) = FoucaEvent_Metadata;
+}
+
+/// Catalog operations mirroring `ytmusicapi_dart`'s mixins.
+class YtCatalogBridge {
+  const YtCatalogBridge();
+
+  Future<String?> accountName() =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeAccountName(that: this);
+
+  Future<String> addPlaylistItems({
+    required String playlistId,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+    required bool duplicates,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeAddPlaylistItems(
+    that: this,
+    playlistId: playlistId,
+    videoIds: videoIds,
+    sourcePlaylist: sourcePlaylist,
+    duplicates: duplicates,
+  );
+
+  Future<String> album({required String browseId, int? limit}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgeAlbum(that: this, browseId: browseId, limit: limit);
+
+  Future<String?> albumBrowseId({required String audioPlaylistId}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgeAlbumBrowseId(that: this, audioPlaylistId: audioPlaylistId);
+
+  Future<String> artist({required String channelId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeArtist(that: this, channelId: channelId);
+
+  Future<String> artistAlbums({
+    required String channelId,
+    required String params,
+    required int limit,
+    String? order,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeArtistAlbums(
+    that: this,
+    channelId: channelId,
+    params: params,
+    limit: limit,
+    order: order,
+  );
+
+  Future<String> baseJsUrl() => FoucaCore.instance.api.crateApiYtCatalogBridgeBaseJsUrl(that: this);
+
+  Future<String> channel({required String channelId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeChannel(that: this, channelId: channelId);
+
+  Future<String> channelEpisodes({required String channelId, required String params}) => FoucaCore
+      .instance
+      .api
+      .crateApiYtCatalogBridgeChannelEpisodes(that: this, channelId: channelId, params: params);
+
+  Future<String> charts({required String country}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeCharts(that: this, country: country);
+
+  Future<String> createPlaylist({
+    required String title,
+    required String description,
+    required String privacy,
+    required List<String> videoIds,
+    String? sourcePlaylist,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeCreatePlaylist(
+    that: this,
+    title: title,
+    description: description,
+    privacy: privacy,
+    videoIds: videoIds,
+    sourcePlaylist: sourcePlaylist,
+  );
+
+  Future<String> deletePlaylist({required String playlistId}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgeDeletePlaylist(that: this, playlistId: playlistId);
+
+  Future<String> editPlaylist({required String body}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeEditPlaylist(that: this, body: body);
+
+  Future<String> episode({required String videoId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeEpisode(that: this, videoId: videoId);
+
+  Future<String> episodesPlaylist({required String playlistId}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgeEpisodesPlaylist(that: this, playlistId: playlistId);
+
+  Future<String> explore() => FoucaCore.instance.api.crateApiYtCatalogBridgeExplore(that: this);
+
+  Future<String> home({required int limit}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeHome(that: this, limit: limit);
+
+  Future<String> joinCollaborativePlaylist({required String playlistId, required String token}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeJoinCollaborativePlaylist(
+        that: this,
+        playlistId: playlistId,
+        token: token,
+      );
+
+  Future<String> likedSongs({required int limit}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeLikedSongs(that: this, limit: limit);
+
+  Future<String?> lyrics({required String browseId, required bool timestamps}) => FoucaCore
+      .instance
+      .api
+      .crateApiYtCatalogBridgeLyrics(that: this, browseId: browseId, timestamps: timestamps);
+
+  Future<String> moodPlaylists({required String params}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeMoodPlaylists(that: this, params: params);
+
+  Future<String> moods() => FoucaCore.instance.api.crateApiYtCatalogBridgeMoods(that: this);
+
+  // HINT: Make it `#[frb(sync)]` to let it become the default constructor of Dart class.
+  /// Returns the process-wide InnerTube client, initialising it if needed.
+  static Future<YtCatalogBridge> newInstance() =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeNew();
+
+  Future<String> playlist({
+    required String playlistId,
+    int? limit,
+    required bool related,
+    required int suggestionsLimit,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgePlaylist(
+    that: this,
+    playlistId: playlistId,
+    limit: limit,
+    related: related,
+    suggestionsLimit: suggestionsLimit,
+  );
+
+  Future<String> podcast({required String playlistId, int? limit}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgePodcast(that: this, playlistId: playlistId, limit: limit);
+
+  Future<String> radio({
+    required String videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeRadio(
+    that: this,
+    videoId: videoId,
+    playlistId: playlistId,
+    limit: limit,
+    radio: radio,
+    shuffle: shuffle,
+  );
+
+  Future<String> removePlaylistItems({required String playlistId, required String videos}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeRemovePlaylistItems(
+        that: this,
+        playlistId: playlistId,
+        videos: videos,
+      );
+
+  Future<bool> removeSuggestions({required List<String> feedbackTokens}) => FoucaCore.instance.api
+      .crateApiYtCatalogBridgeRemoveSuggestions(that: this, feedbackTokens: feedbackTokens);
+
+  Future<String> savedEpisodes({required int limit}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSavedEpisodes(that: this, limit: limit);
+
+  /// Searches YouTube Music. `filter` is one of `ytmusicapi_dart`'s
+  /// `SearchFilterType` values; `scope` is `"library"`, `"uploads"`, or null.
+  Future<String> search({
+    required String query,
+    String? filter,
+    String? scope,
+    required int limit,
+    required bool ignoreSpelling,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeSearch(
+    that: this,
+    query: query,
+    filter: filter,
+    scope: scope,
+    limit: limit,
+    ignoreSpelling: ignoreSpelling,
+  );
+
+  /// Switches the shared client's auth mode (visitor, browser cookie,
+  /// OAuth bearer, OAuth client with refresh, or MAC).
+  ///
+  /// `auth_json` is the same string `YTMusic.create(auth: ...)` accepts;
+  /// `cookie` is the shorter Ecilaes form for browser cookie auth.
+  Future<void> setAuth({
+    String? authJson,
+    String? cookie,
+    String? oauthClientId,
+    String? oauthClientSecret,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeSetAuth(
+    that: this,
+    authJson: authJson,
+    cookie: cookie,
+    oauthClientId: oauthClientId,
+    oauthClientSecret: oauthClientSecret,
+  );
+
+  Future<void> setTasteProfile({required List<String> artists}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSetTasteProfile(that: this, artists: artists);
+
+  Future<PlatformInt64> signatureTimestamp({String? url}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSignatureTimestamp(that: this, url: url);
+
+  Future<String> song({required String videoId, PlatformInt64? signatureTimestamp}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSong(
+        that: this,
+        videoId: videoId,
+        signatureTimestamp: signatureTimestamp,
+      );
+
+  Future<String> songCredits({required String browseId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSongCredits(that: this, browseId: browseId);
+
+  Future<String> songRelated({required String browseId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSongRelated(that: this, browseId: browseId);
+
+  Future<String> suggestions({required String query}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeSuggestions(that: this, query: query);
+
+  Future<String> tasteProfile() =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeTasteProfile(that: this);
+
+  Future<String> user({required String channelId}) =>
+      FoucaCore.instance.api.crateApiYtCatalogBridgeUser(that: this, channelId: channelId);
+
+  Future<String> userPlaylists({required String channelId, required String params}) => FoucaCore
+      .instance
+      .api
+      .crateApiYtCatalogBridgeUserPlaylists(that: this, channelId: channelId, params: params);
+
+  Future<String> userVideos({required String channelId, required String params}) => FoucaCore
+      .instance
+      .api
+      .crateApiYtCatalogBridgeUserVideos(that: this, channelId: channelId, params: params);
+
+  Future<String> watchPlaylist({
+    String? videoId,
+    String? playlistId,
+    required int limit,
+    required bool radio,
+    required bool shuffle,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeWatchPlaylist(
+    that: this,
+    videoId: videoId,
+    playlistId: playlistId,
+    limit: limit,
+    radio: radio,
+    shuffle: shuffle,
+  );
+
+  /// Posts directly to an InnerTube endpoint, returning the raw JSON.
+  /// Used for catalog calls not yet wrapped by a typed method.
+  Future<String> ytRequest({
+    required String endpoint,
+    required String body,
+    required String additionalParams,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeYtRequest(
+    that: this,
+    endpoint: endpoint,
+    body: body,
+    additionalParams: additionalParams,
+  );
+
+  @override
+  int get hashCode => 0;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || other is YtCatalogBridge && runtimeType == other.runtimeType;
 }

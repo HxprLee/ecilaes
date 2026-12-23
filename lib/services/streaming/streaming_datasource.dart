@@ -14,8 +14,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:ytmusicapi_dart/enums.dart';
 import '../../models/song.dart';
+import 'search_filter_type.dart';
 
 /// Abstract interface for a streaming music provider's metadata layer.
 ///
@@ -57,7 +57,7 @@ abstract class StreamingDatasource {
 
   /// Normalizes a raw API item (e.g. from [getHomeSections]) into a [Song].
   /// Not all providers expose every field; nulls are acceptable.
-  Song mapToSong(Map<String, dynamic> raw);
+  Song? mapToSong(Map<String, dynamic> raw);
 
   // -------------------------------------------------------------------------
   // Home / Explore

@@ -92,6 +92,9 @@ rust/
     │   ├── android.rs               ← Android ndk_context init
     │   ├── stream.rs                ← growing stream buffer + handle registry
     │   ├── innertube.rs             ← native YouTube InnerTube client
+    │   ├── innertube_auth.rs        ← auth modes (visitor/cookie/OAuth/MAC)
+    │   ├── innertube_catalog.rs     ← catalog DTOs, parsers, continuations, endpoints
+    │   ├── innertube_stream.rs      ← resilient stream extraction
     │   ├── download.rs              ← progressive downloader + cache write-through
     │   ├── crossfade.rs             ← equal-power crossfade curves
     │   └── generated_io.rs          ← generated FRB Rust glue
@@ -223,6 +226,7 @@ extension StringExt on String {
 | `defaultStreamingProvider` | `Signal<SongSource?>` | `defaultStreamingProvider` (name) |
 | `ytAuthCookie` | `Signal<String?>` | `ytAuthCookie` |
 | `ytUsername` | `Signal<String?>` | `ytUsername` |
+| `useRustYtCatalog` | `Signal<bool>` | `useRustYtCatalog` (A/B flag for the native catalog; default `false`) |
 
 > The SoundCloud credential fields (`scEnabled`, `scAccessToken`, …) were
 > removed with the provider.
@@ -566,6 +570,9 @@ there is none.
 | `android.rs` | Android-only: captures the `JavaVM` in `JNI_OnLoad` and initializes `ndk_context` before the output is opened. |
 | `stream.rs` | `StreamBuffer` (growing buffer, carries the failure reason and the track's loudness) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
 | `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. Also the process-wide singleton (`innertube::shared()`). The picker always takes the **highest-bitrate** `audio/mp4` — the 48 kbps HE-AAC stream is decoded without SBR and loses everything above ~11 kHz. |
+| `innertube_auth.rs` | Auth modes matching `ytmusicapi_dart` (visitor, browser `SAPISIDHASH`, OAuth bearer, OAuth client with refresh, MAC), stored in `AuthState` on the shared client. |
+| `innertube_catalog.rs` | Typed DTOs (`YtItem`, `YtSection`, `YtPage`, `SearchFilter`), null-safe `nav`/`nav_path` helpers, continuation handling, and the full catalog endpoint methods on `InnerTube`. |
+| `innertube_stream.rs` | Multi-client stream extraction with cipher/SABR/PO-token handling and signed URL validation. |
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
 | `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |

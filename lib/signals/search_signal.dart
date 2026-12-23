@@ -244,7 +244,8 @@ class SearchSignal {
 
             if (filter == SearchFilterType.songs || filter == null) {
               youtubeSearchResults.value = rawResults
-                  .map((s) => youtubeDatasource.mapToSong(s))
+                  .map(youtubeDatasource.mapToSong)
+                  .whereType<Song>()
                   .toList();
             } else {
               youtubeSearchResults.value = [];
@@ -292,7 +293,7 @@ class SearchSignal {
       final currentSongs = List<Song>.from(youtubeSearchResults.value);
       if (filter == SearchFilterType.songs || filter == null) {
         currentSongs.addAll(
-          newItems.map((s) => youtubeDatasource.mapToSong(s)),
+          newItems.map(youtubeDatasource.mapToSong).whereType<Song>(),
         );
         youtubeSearchResults.value = currentSongs;
       }

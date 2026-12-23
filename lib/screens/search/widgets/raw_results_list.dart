@@ -123,6 +123,7 @@ class RawResultsList {
               if (filterType == SearchFilterType.videos &&
                   item['videoId'] != null) {
                 final song = youtubeDatasource.mapToSong(item);
+                if (song == null) return;
                 searchSignal.ytBrowseResults.value = [
                   ...searchSignal.ytBrowseResults.value,
                   song,
@@ -161,6 +162,7 @@ class RawResultsList {
                 );
               } else if (item['videoId'] != null) {
                 final song = youtubeDatasource.mapToSong(item);
+                if (song == null) return;
                 searchSignal.ytBrowseResults.value = [
                   ...searchSignal.ytBrowseResults.value,
                   song,

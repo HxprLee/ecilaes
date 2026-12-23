@@ -22,9 +22,9 @@ import 'package:dio/dio.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:crypto/crypto.dart';
-import 'package:ytmusicapi_dart/ytmusicapi_dart.dart';
-import 'package:ytmusicapi_dart/enums.dart';
-export 'package:ytmusicapi_dart/enums.dart' show SearchFilterType;
+import 'package:ytmusicapi_dart/ytmusicapi_dart.dart' as ytmusic;
+import 'package:ytmusicapi_dart/enums.dart' as ytmusic_enums;
+export 'streaming/search_filter_type.dart' show SearchFilterType;
 import 'package:ytmusicapi_dart/navigation.dart';
 import 'package:ytmusicapi_dart/parsers/browsing.dart';
 import 'package:ytmusicapi_dart/parsers/songs.dart';
@@ -35,6 +35,8 @@ import '../signals/settings_signal.dart';
 import 'curl_service.dart';
 import 'yt_cache_helper.dart';
 import 'streaming/streaming_datasource.dart';
+import 'yt_catalog_rust.dart';
+import 'streaming/search_filter_type.dart';
 
 /// Simple bounded LRU cache. Oldest entry is evicted once `maxSize`
 /// is exceeded.
@@ -81,7 +83,7 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   bool get isAuthenticated => _cookies != null && _cookies!.isNotEmpty;
 
-  YTMusic? _ytm;
+  ytmusic.YTMusic? _ytm;
   String? _cacheDir;
 
   /// In-memory LRU cache of radio song lists keyed by videoId. Bounded so
@@ -100,8 +102,10 @@ class YoutubeDatasource implements StreamingDatasource {
   /// Falls back to YouTube video thumbnail if not cached.
   @override
   String getArtworkUrl(String videoId) {
-    return _thumbnailCache.get(videoId) ??
-        'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
+    final cached = _thumbnailCache.get(videoId);
+    if (cached != null) return cached;
+    if (videoId.isEmpty) return '';
+    return 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
   }
 
   /// Get the artwork URL for a Song.
@@ -209,6 +213,15 @@ class YoutubeDatasource implements StreamingDatasource {
     } catch (_) {}
 
     try {
+      if (settingsSignal.useRustYtCatalog.value) {
+        await ytCatalogRust.init(force: true);
+        _cookies = settingsSignal.ytAuthCookie.value;
+        _initialized = true;
+        _initializing = false;
+        debugPrint('YouTube Music Datasource initialized with Rust catalog.');
+        _initCompleter!.complete();
+        return;
+      }
       debugPrint('YouTube Music Datasource: Starting initialization...');
       
       final rawAuthCookie = settingsSignal.ytAuthCookie.value;
@@ -271,10 +284,10 @@ class YoutubeDatasource implements StreamingDatasource {
           'authorization': 'SAPISIDHASH dummy_value',
           'origin': 'https://music.youtube.com'
         });
-        _ytm = await YTMusic.create(auth: authContent, requestsSession: customDio);
+        _ytm = await ytmusic.YTMusic.create(auth: authContent, requestsSession: customDio);
         debugPrint('YouTube Music Datasource initialized with user provided cookie.');
       } else {
-        _ytm = await YTMusic.create(requestsSession: customDio);
+        _ytm = await ytmusic.YTMusic.create(requestsSession: customDio);
         
         try {
           final response = await CurlService.get(
@@ -289,7 +302,7 @@ class YoutubeDatasource implements StreamingDatasource {
                'authorization': 'SAPISIDHASH dummy_value',
                'origin': 'https://music.youtube.com'
              });
-             _ytm = await YTMusic.create(auth: authContent, requestsSession: customDio);
+             _ytm = await ytmusic.YTMusic.create(auth: authContent, requestsSession: customDio);
              debugPrint('YouTube Music Datasource established session with cookies.');
           }
         } catch (e) {
@@ -348,12 +361,16 @@ class YoutubeDatasource implements StreamingDatasource {
   }
 
   @override
-  Song mapToSong(dynamic item) {
+  Song? mapToSong(dynamic item) {
     try {
       // ytmusicapi_dart returns maps
       final Map<String, dynamic> dItem = item is Map ? Map<String, dynamic>.from(item) : {};
 
-      final String videoId = dItem['videoId'] ?? '';
+      final String videoId = (dItem['videoId'] ?? '').toString();
+      if (videoId.isEmpty) {
+        debugPrint('YTM mapToSong: skipping item without videoId (${dItem['title']})');
+        return null;
+      }
       final String title = dItem['title'] ?? dItem['name'] ?? 'Unknown Title';
 
       final List<dynamic> artists = dItem['artists'] ?? [];
@@ -412,6 +429,7 @@ class YoutubeDatasource implements StreamingDatasource {
       // Fallback for malformed track data (e.g. watch playlist items with non-standard structure)
       final Map<String, dynamic> dItem = item is Map ? Map<String, dynamic>.from(item) : {};
       final videoId = dItem['videoId']?.toString() ?? '';
+      if (videoId.isEmpty) return null;
       final title = dItem['title']?.toString() ?? dItem['name']?.toString() ?? 'Unknown Title';
       debugPrint('mapToSong fallback for videoId=$videoId: $e');
       return Song(
@@ -426,6 +444,14 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<List<String>> getSearchSuggestions(String query) async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return await ytCatalogRust.getSearchSuggestions(query);
+      } catch (e) {
+        debugPrint('YTM getSearchSuggestions (Rust) error: $e');
+        return [];
+      }
+    }
     if (_ytm == null) return [];
     try {
       final results = await _ytm!.getSearchSuggestions(query);
@@ -444,12 +470,24 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<List<Map<String, dynamic>>> search(String query, {SearchFilterType? filter, int limit = 20}) async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return await ytCatalogRust.search(query, filter: filter, limit: limit);
+      } catch (e) {
+        debugPrint('YTM search (Rust) error ($filter): $e');
+        return [];
+      }
+    }
     if (_ytm == null) {
       debugPrint('YTM search error: YTMusic is not initialized.');
       return [];
     }
     try {
-      final results = await _ytm!.search(query, filter: filter, limit: limit);
+      final results = await _ytm!.search(
+        query,
+        filter: filter == null ? null : ytmusic_enums.SearchFilterType.values.byName(filter.name),
+        limit: limit,
+      );
       return results.map((r) => r is Map ? Map<String, dynamic>.from(r) : <String, dynamic>{}).toList();
     } catch (e) {
       debugPrint('YTM search error ($filter): $e');
@@ -461,7 +499,7 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<List<Song>> searchSongs(String query, {int limit = 20}) async {
     final results = await search(query, filter: SearchFilterType.songs, limit: limit);
-    return results.map((s) => mapToSong(s)).toList();
+    return results.map(mapToSong).whereType<Song>().toList();
   }
 
   /// Fetch metadata for a single YouTube/YTMusic videoId.
@@ -489,7 +527,7 @@ class YoutubeDatasource implements StreamingDatasource {
           if (raw is! Map) continue;
           final item = _normalizeYtmItem(Map<String, dynamic>.from(raw));
           if (item['videoId'] == videoId) {
-            return mapToSong(item);
+            return mapToSong(item) ?? Song.fromPath('yt:$videoId');
           }
         }
       }
@@ -1279,6 +1317,14 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<Map<String, dynamic>> getAlbumDetail(String browseId) async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return _adaptAlbumDetail(await ytCatalogRust.getAlbum(browseId));
+      } catch (e) {
+        debugPrint('YTM getAlbumDetail (Rust) error: $e');
+        return {};
+      }
+    }
     if (_ytm == null) return {};
     try {
       final album = await _ytm!.getAlbum(browseId);
@@ -1298,7 +1344,7 @@ class YoutubeDatasource implements StreamingDatasource {
         if ((track['thumbnails'] == null || (track['thumbnails'] is List && (track['thumbnails'] as List).isEmpty)) && thumbs is List) {
           track['thumbnails'] = thumbs;
         }
-        return mapToSong(track);
+        return mapToSong(track)!;
       }).toList();
 
       // Extract artist names
@@ -1327,6 +1373,14 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<Map<String, dynamic>> getArtistDetail(String channelId) async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return _adaptArtistDetail(await ytCatalogRust.getArtist(channelId));
+      } catch (e) {
+        debugPrint('YTM getArtistDetail (Rust) error: $e');
+        return {};
+      }
+    }
     if (_ytm == null) return {};
     try {
       final artist = await _ytm!.getArtist(channelId);
@@ -1344,7 +1398,7 @@ class YoutubeDatasource implements StreamingDatasource {
       if (songsSection is Map && songsSection['results'] is List) {
         topSongs = (songsSection['results'] as List).map((t) {
           final track = t is Map ? Map<String, dynamic>.from(t) : <String, dynamic>{};
-          return mapToSong(track);
+          return mapToSong(track)!;
         }).toList();
       }
 
@@ -1388,6 +1442,14 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<Map<String, dynamic>> getPlaylistDetail(String playlistId) async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return _adaptPlaylistDetail(await ytCatalogRust.getPlaylist(playlistId));
+      } catch (e) {
+        debugPrint('YTM getPlaylistDetail (Rust) error: $e');
+        return {};
+      }
+    }
     if (_ytm == null) return {};
     try {
       final playlist = await _ytm!.getPlaylist(playlistId);
@@ -1401,7 +1463,7 @@ class YoutubeDatasource implements StreamingDatasource {
       final tracks = (playlist['tracks'] as List? ?? []);
       final songs = tracks.map((t) {
         final track = t is Map ? Map<String, dynamic>.from(t) : <String, dynamic>{};
-        return mapToSong(track);
+        return mapToSong(track)!;
       }).toList();
 
       return {
@@ -1445,7 +1507,7 @@ class YoutubeDatasource implements StreamingDatasource {
         if (rawContents.isNotEmpty) {
           final parsed = _parseWatchPlaylistSafe(rawContents);
           if (parsed.isNotEmpty) {
-            result = parsed.skip(1).map(mapToSong).toList();
+            result = parsed.skip(1).map(mapToSong).whereType<Song>().toList();
             break;
           }
         }
@@ -1610,6 +1672,14 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<String?> getAccountName() async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        return await ytCatalogRust.getAccountName();
+      } catch (e) {
+        debugPrint('Failed to get YT account name (Rust): $e');
+        return null;
+      }
+    }
     try {
       final data = await _sendRequest('account/account_menu', {});
       // Walk the response looking for a "simpleText" account name.
@@ -1678,7 +1748,83 @@ class YoutubeDatasource implements StreamingDatasource {
       'hasAlbumArt': song.hasAlbumArt,
     };
   }
+Map<String, dynamic> _adaptAlbumDetail(Map<String, dynamic> album) {
+  final thumbs = album['thumbnails'] is List ? album['thumbnails'] as List : [];
+  final thumbnailUrl = thumbs.isNotEmpty
+      ? transformThumbnail(thumbs.last['url']?.toString() ?? '')
+      : '';
+  final tracks = (album['tracks'] as List? ?? []).map((t) {
+    final track = t is Map ? Map<String, dynamic>.from(t) : <String, dynamic>{};
+    if ((track['thumbnails'] == null || (track['thumbnails'] is List && (track['thumbnails'] as List).isEmpty)) && thumbs.isNotEmpty) {
+      track['thumbnails'] = thumbs;
+    }
+    return mapToSong(track);
+  }).whereType<Song>().toList();
+  final artists = album['artists'] is List ? album['artists'] as List : [];
+  return {
+    'title': album['title'] ?? 'Unknown Album',
+    'artistName': artists.map((a) => a is Map ? (a['name'] ?? '') : '').join(', '),
+    'thumbnailUrl': thumbnailUrl,
+    'year': album['year']?.toString() ?? '',
+    'tracks': tracks,
+    'trackCount': album['trackCount'] ?? tracks.length,
+    'description': album['description'] ?? '',
+  };
+}
+
+Map<String, dynamic> _adaptArtistDetail(Map<String, dynamic> artist) {
+  final thumbs = artist['thumbnails'] is List ? artist['thumbnails'] as List : [];
+  final thumbnailUrl = thumbs.isNotEmpty
+      ? transformThumbnail(thumbs.last['url']?.toString() ?? '')
+      : '';
+  List<Song> topSongs = [];
+  final songsSection = artist['songs'];
+  if (songsSection is Map && songsSection['results'] is List) {
+    topSongs = (songsSection['results'] as List).map(mapToSong).whereType<Song>().toList();
+  }
+  List<Map<String, dynamic>> toRawList(dynamic section) {
+    if (section is Map && section['results'] is List) {
+      return (section['results'] as List)
+          .map((e) => e is Map ? Map<String, dynamic>.from(e) : <String, dynamic>{})
+          .toList();
+    }
+    return [];
+  }
+  return {
+    'title': artist['name'] ?? 'Unknown Artist',
+    'thumbnailUrl': thumbnailUrl,
+    'songs': {'results': topSongs},
+    'albums': {'results': toRawList(artist['albums'])},
+    'singles': {'results': toRawList(artist['singles'])},
+    'videos': {'results': toRawList(artist['videos'])},
+    'playlists': {'results': toRawList(artist['playlists'])},
+    'related': {'results': toRawList(artist['related'])},
+    'description': artist['description'] ?? '',
+  };
+}
+
+Map<String, dynamic> _adaptPlaylistDetail(Map<String, dynamic> playlist) {
+  final thumbs = playlist['thumbnails'] is List ? playlist['thumbnails'] as List : [];
+  final thumbnailUrl = thumbs.isNotEmpty
+      ? transformThumbnail(thumbs.last['url']?.toString() ?? '')
+      : '';
+  final songs = (playlist['tracks'] as List? ?? []).map(mapToSong).whereType<Song>().toList();
+  final author = playlist['author'];
+  return {
+    'title': playlist['title'] ?? 'Unknown Playlist',
+    'thumbnailUrl': thumbnailUrl,
+    'description': playlist['description'] ?? '',
+    'tracks': songs,
+    'trackCount': playlist['trackCount'] ?? songs.length,
+    'author': author is Map ? (author['name'] ?? '') : '',
+  };
+}
+
 }
 
 final youtubeDatasource = YoutubeDatasource();
 
+
+
+
+final ytCatalogRust = YtCatalogRust();

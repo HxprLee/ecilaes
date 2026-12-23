@@ -59,6 +59,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   double dco_decode_box_autoadd_f_32(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_i_32(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
   (double, LoudnessMode) dco_decode_box_autoadd_record_f_64_loudness_mode(dynamic raw);
 
   @protected
@@ -72,6 +78,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  YtCatalogBridge dco_decode_box_autoadd_yt_catalog_bridge(dynamic raw);
 
   @protected
   TagInfo dco_decode_box_tag_info(dynamic raw);
@@ -101,6 +110,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   int dco_decode_i_32(dynamic raw);
 
   @protected
+  PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
@@ -123,6 +135,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   double? dco_decode_opt_box_autoadd_f_32(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
+
+  @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
   (double, LoudnessMode)? dco_decode_opt_box_autoadd_record_f_64_loudness_mode(dynamic raw);
@@ -170,6 +188,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   BigInt dco_decode_usize(dynamic raw);
 
   @protected
+  YtCatalogBridge dco_decode_yt_catalog_bridge(dynamic raw);
+
+  @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
@@ -202,6 +223,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   double sse_decode_box_autoadd_f_32(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
   (double, LoudnessMode) sse_decode_box_autoadd_record_f_64_loudness_mode(
     SseDeserializer deserializer,
   );
@@ -217,6 +244,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  YtCatalogBridge sse_decode_box_autoadd_yt_catalog_bridge(SseDeserializer deserializer);
 
   @protected
   TagInfo sse_decode_box_tag_info(SseDeserializer deserializer);
@@ -246,6 +276,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
+  PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
@@ -268,6 +301,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   double? sse_decode_opt_box_autoadd_f_32(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
   (double, LoudnessMode)? sse_decode_opt_box_autoadd_record_f_64_loudness_mode(
@@ -317,6 +356,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   BigInt sse_decode_usize(SseDeserializer deserializer);
 
   @protected
+  YtCatalogBridge sse_decode_yt_catalog_bridge(SseDeserializer deserializer);
+
+  @protected
   void sse_encode_AnyhowException(AnyhowException self, SseSerializer serializer);
 
   @protected
@@ -352,6 +394,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   void sse_encode_box_autoadd_f_32(double self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_record_f_64_loudness_mode(
     (double, LoudnessMode) self,
     SseSerializer serializer,
@@ -368,6 +416,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_yt_catalog_bridge(YtCatalogBridge self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_tag_info(TagInfo self, SseSerializer serializer);
@@ -397,6 +448,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
@@ -419,6 +473,12 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_f_32(double? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(PlatformInt64? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_record_f_64_loudness_mode(
@@ -467,6 +527,9 @@ abstract class FoucaCoreApiImplPlatform extends BaseApiImpl<FoucaCoreWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_yt_catalog_bridge(YtCatalogBridge self, SseSerializer serializer);
 }
 
 // Section: wire_class

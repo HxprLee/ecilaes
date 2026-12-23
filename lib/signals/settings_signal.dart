@@ -138,6 +138,7 @@ class SettingsSignal {
 
   // YouTube Music Authentication
   final ytAuthCookie = signal<String?>(null);
+  final useRustYtCatalog = signal<bool>(false);
   final ytUsername = signal<String?>(null);
 
   // Streaming provider settings
@@ -291,6 +292,7 @@ class SettingsSignal {
     lastFmSessionKey.value = prefs.getString('lastFmSessionKey');
     lastFmUsername.value = prefs.getString('lastFmUsername');
     ytAuthCookie.value = prefs.getString('ytAuthCookie');
+    useRustYtCatalog.value = prefs.getBool('useRustYtCatalog') ?? false;
     ytUsername.value = prefs.getString('ytUsername');
 
     // Load streaming provider settings
@@ -689,6 +691,12 @@ class SettingsSignal {
     } else {
       await prefs.remove('lastFmSessionKey');
     }
+  }
+
+  Future<void> updateUseRustYtCatalog(bool enabled) async {
+    useRustYtCatalog.value = enabled;
+    final prefs = await _getPrefs();
+    await prefs.setBool('useRustYtCatalog', enabled);
   }
 
   Future<void> updateYtAuthCookie(String? cookie, {String? username}) async {

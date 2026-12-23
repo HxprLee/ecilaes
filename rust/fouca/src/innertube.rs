@@ -17,14 +17,17 @@
 //! A native YouTube InnerTube client.
 //!
 //! It asks YouTube's `player` endpoint where a track's audio lives and hands
-//! back a direct URL, so the engine can stream it without `yt-dlp`.
+//! back a direct URL, so the engine can stream it without `yt-dlp`. The
+//! catalog half ([`InnerTube::post_catalog`]) speaks the same InnerTube
+//! protocol as `ytmusicapi_dart`, with the renderer parsers in
+//! [`crate::innertube_catalog`].
 //!
 //! # Keeping this alive
 //!
 //! YouTube changes its client fingerprints regularly. Every value that can
 //! rot lives in [`YouTubeClient`], so a breakage is a one-line fix. The
 //! [`InnerTube::stream`] loop tries two clients before giving up, and the
-//! Dart side keeps the `yt-dlp` path as a fallback.
+//! extended extractor in [`crate::innertube_stream`] rotates further.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -32,8 +35,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::innertube_auth::{user_context, AuthState, YtAuthConfig};
+
 /// The InnerTube endpoint every request goes to.
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
+
+/// The YouTube Music web origin.
+pub const YTM_DOMAIN: &str = "https://music.youtube.com";
+/// The full InnerTube base used by catalog requests.
+pub const YTM_BASE_API: &str = "https://music.youtube.com/youtubei/v1/";
+/// The public web API key `ytmusicapi_dart` sends with browser auth.
+pub const YTM_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
 
 /// One of YouTube's client fingerprints.
 ///
@@ -53,12 +65,20 @@ pub struct YouTubeClient {
 impl YouTubeClient {
     pub const WEB_USER_AGENT: &'static str =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    pub const WEB_REMIX_USER_AGENT: &'static str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+    pub const IOS_USER_AGENT: &'static str =
+        "com.google.ios.youtube/21.03.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)";
+    pub const ANDROID_USER_AGENT: &'static str =
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+    pub const OAUTH_USER_AGENT: &'static str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Cobalt/Version";
 
     pub const WEB_REMIX: YouTubeClient = YouTubeClient {
         name: "WEB_REMIX",
         version: "1.20260707.12.00",
         id: "67",
-        user_agent: Self::WEB_USER_AGENT,
+        user_agent: Self::WEB_REMIX_USER_AGENT,
         os_name: None,
         os_version: None,
         device_make: None,
@@ -70,6 +90,17 @@ impl YouTubeClient {
         version: "2.20260708.00.00",
         id: "1",
         user_agent: Self::WEB_USER_AGENT,
+        os_name: None,
+        os_version: None,
+        device_make: None,
+        device_model: None,
+    };
+
+    pub const MWEB: YouTubeClient = YouTubeClient {
+        name: "MWEB",
+        version: "2.20260708.01.00",
+        id: "2",
+        user_agent: Self::WEB_REMIX_USER_AGENT,
         os_name: None,
         os_version: None,
         device_make: None,
@@ -91,11 +122,66 @@ impl YouTubeClient {
         name: "IOS",
         version: "21.03.3",
         id: "5",
-        user_agent: "com.google.ios.youtube/21.03.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)",
+        user_agent: Self::IOS_USER_AGENT,
         os_name: Some("iPadOS"),
         os_version: Some("17.7.10.21H450"),
         device_make: Some("Apple"),
         device_model: Some("iPad7,6"),
+    };
+
+    pub const IOS_MUSIC: YouTubeClient = YouTubeClient {
+        name: "IOS_MUSIC",
+        version: "7.21.50",
+        id: "26",
+        user_agent: Self::IOS_USER_AGENT,
+        os_name: Some("iPadOS"),
+        os_version: Some("17.7.10.21H450"),
+        device_make: Some("Apple"),
+        device_model: Some("iPad7,6"),
+    };
+
+    pub const ANDROID: YouTubeClient = YouTubeClient {
+        name: "ANDROID",
+        version: "20.10.38",
+        id: "3",
+        user_agent: Self::ANDROID_USER_AGENT,
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        device_make: Some("Google"),
+        device_model: Some("Pixel 8"),
+    };
+
+    pub const ANDROID_MUSIC: YouTubeClient = YouTubeClient {
+        name: "ANDROID_MUSIC",
+        version: "7.21.50",
+        id: "21",
+        user_agent: Self::ANDROID_USER_AGENT,
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        device_make: Some("Google"),
+        device_model: Some("Pixel 8"),
+    };
+
+    pub const TVHTML5: YouTubeClient = YouTubeClient {
+        name: "TVHTML5",
+        version: "7.20250316.18.00",
+        id: "7",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        os_name: None,
+        os_version: None,
+        device_make: None,
+        device_model: None,
+    };
+
+    pub const TVHTML5_EMBEDDED: YouTubeClient = YouTubeClient {
+        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version: "2.0",
+        id: "85",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        os_name: None,
+        os_version: None,
+        device_make: None,
+        device_model: None,
     };
 
     /// The `context` block every request carries.
@@ -205,19 +291,35 @@ pub fn shared() -> Arc<InnerTube> {
     Arc::clone(CLIENT.get_or_init(|| Arc::new(InnerTube::new())))
 }
 
+/// Updates auth on the process-wide InnerTube client.
+pub async fn set_shared_auth(config: &YtAuthConfig) -> Result<(), String> {
+    shared().set_auth(config).await
+}
+
 /// The InnerTube client.
 pub struct InnerTube {
     /// Used for metadata calls.
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     /// Used for stream calls; it has a shorter timeout and follows no
     /// redirects beyond the first.
     stream_http: reqwest::Client,
     visitor_data: RwLock<Option<String>>,
-    stream_cache: RwLock<HashMap<String, StreamInfo>>,
+    pub(crate) stream_cache: RwLock<HashMap<String, StreamInfo>>,
+    auth: Arc<AuthState>,
+}
+
+impl Default for InnerTube {
+    fn default() -> Self {
+        Self::with_auth(&YtAuthConfig::default())
+    }
 }
 
 impl InnerTube {
     pub fn new() -> Self {
+        Self::with_auth(&YtAuthConfig::default())
+    }
+
+    pub fn with_auth(config: &YtAuthConfig) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -226,12 +328,28 @@ impl InnerTube {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
+        let auth = Arc::new(AuthState::new(config));
+        let visitor_data = RwLock::new(read_cached_visitor());
         Self {
             http,
             stream_http,
-            visitor_data: RwLock::new(None),
+            visitor_data,
             stream_cache: RwLock::new(HashMap::new()),
+            auth,
         }
+    }
+
+    /// The active auth state.
+    pub fn auth(&self) -> &Arc<AuthState> {
+        &self.auth
+    }
+
+    /// Applies a new auth configuration (cookie / OAuth / MAC).
+    pub async fn set_auth(&self, config: &YtAuthConfig) -> Result<(), String> {
+        self.auth.apply(config)?;
+        // A new identity should not inherit the previous visitor id.
+        self.reset_visitor_data().await;
+        Ok(())
     }
 
     /// The client used for stream downloads.
@@ -251,6 +369,7 @@ impl InnerTube {
             if let Ok(mut w) = self.visitor_data.write() {
                 *w = Some(v.clone());
             }
+            write_cached_visitor(v);
         }
         fetched
     }
@@ -260,14 +379,23 @@ impl InnerTube {
         if let Ok(mut w) = self.visitor_data.write() {
             *w = None;
         }
+        let _ = std::fs::remove_file(visitor_cache_path());
     }
 
-    /// Scrapes the visitor id out of YouTube's bootstrap script.
+    /// Scrapes the visitor id out of YouTube's bootstrap script, falling
+    /// back to the `ytcfg.set(...)` block on the music home page.
     async fn fetch_visitor_data(&self) -> Option<String> {
+        if let Some(v) = self.scrape_sw_js_data().await {
+            return Some(v);
+        }
+        self.scrape_ytcfg().await
+    }
+
+    async fn scrape_sw_js_data(&self) -> Option<String> {
         let resp = self
             .http
             .get("https://music.youtube.com/sw.js_data")
-            .header("User-Agent", YouTubeClient::WEB_USER_AGENT)
+            .header("User-Agent", YouTubeClient::WEB_REMIX_USER_AGENT)
             .send()
             .await
             .ok()?;
@@ -286,7 +414,27 @@ impl InnerTube {
             .map(|s| s.to_string())
     }
 
-    /// Posts to an InnerTube endpoint.
+    async fn scrape_ytcfg(&self) -> Option<String> {
+        let resp = self
+            .http
+            .get(YTM_DOMAIN)
+            .header("User-Agent", YouTubeClient::WEB_REMIX_USER_AGENT)
+            .send()
+            .await
+            .ok()?;
+        let text = resp.text().await.ok()?;
+        let re = regex::Regex::new(r"ytcfg\.set\s*\(\s*(\{.+?\})\s*\)\s*;").ok()?;
+        let caps = re.captures(&text)?;
+        let decoded = decode_escapes(caps.get(1)?.as_str());
+        let cfg: Value = serde_json::from_str(&decoded).ok()?;
+        cfg.get("VISITOR_DATA")
+            .or_else(|| cfg.get("EOM_VISITOR_DATA"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }
+
+    /// Posts to an InnerTube endpoint for stream resolution.
     pub async fn post(
         &self,
         endpoint: &str,
@@ -345,6 +493,74 @@ impl InnerTube {
         resp.json::<Value>()
             .await
             .map_err(|e| format!("YouTube's answer wasn't readable: {e}"))
+    }
+
+    /// Posts to a catalog endpoint (`browse`, `search`, `next`, ...) using
+    /// `WEB_REMIX` and the active auth mode, matching `ytmusicapi_dart`.
+    pub async fn post_catalog(
+        &self,
+        endpoint: &str,
+        mut body: Value,
+        additional_params: &str,
+    ) -> Result<Value, String> {
+        self.ensure_visitor_data().await;
+        let visitor = self
+            .visitor_data
+            .read()
+            .ok()
+            .and_then(|v| v.clone());
+        let mut ctx = YouTubeClient::WEB_REMIX.context(visitor.as_deref());
+        if let Some(obj) = ctx.get_mut("context").and_then(|c| c.as_object_mut()) {
+            obj.insert("user".to_string(), user_context(&self.auth));
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("context".to_string(), ctx);
+        }
+        let body_str = serde_json::to_string(&body)
+            .map_err(|e| format!("could not encode InnerTube request: {e}"))?;
+        let path = format!("/youtubei/v1/{endpoint}");
+        let url = format!(
+            "{YTM_BASE_API}{endpoint}{}{additional_params}",
+            self.auth.query_string()
+        );
+        let mut headers = self.auth.headers(&path, &body_str).await?;
+        headers.insert(
+            "X-YouTube-Client-Name".to_string(),
+            YouTubeClient::WEB_REMIX.id.to_string(),
+        );
+        headers.insert(
+            "X-YouTube-Client-Version".to_string(),
+            YouTubeClient::WEB_REMIX.version.to_string(),
+        );
+        headers.insert("X-Goog-Api-Format-Version".to_string(), "1".to_string());
+        headers.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
+        if let Some(ref v) = visitor {
+            headers.insert("X-Goog-Visitor-Id".to_string(), v.clone());
+        }
+        let mut req = self.http.post(&url).body(body_str);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("YouTube's answer wasn't readable: {e}"))?;
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("YouTube's answer wasn't JSON ({status}): {e}"))?;
+        if !status.is_success() {
+            let message = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or(status.canonical_reason().unwrap_or("error"));
+            return Err(format!("YouTube answered with HTTP {status}: {message}"));
+        }
+        Ok(parsed)
     }
 
     /// Asks YouTube where a track's audio lives.
@@ -410,7 +626,7 @@ impl InnerTube {
 
     /// One client's player answer, or YouTube's reason when it won't play
     /// the track for that client.
-    async fn player(&self, client: &YouTubeClient, video_id: &str) -> Result<Value, String> {
+    pub async fn player(&self, client: &YouTubeClient, video_id: &str) -> Result<Value, String> {
         let response = self
             .post(
                 "player",
@@ -423,20 +639,26 @@ impl InnerTube {
                 &[],
             )
             .await?;
-        let playability = response.get("playabilityStatus");
-        let status = playability
-            .and_then(|p| p.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("UNKNOWN");
-        if status != "OK" {
-            let reason = playability
-                .and_then(|p| p.get("reason"))
-                .and_then(|r| r.as_str())
-                .unwrap_or(status);
-            return Err(reason.to_string());
-        }
-        Ok(response)
+        check_playability(&response)
     }
+}
+
+/// Returns `Ok(response)` when YouTube says the video is playable, or
+/// YouTube's own reason when it refuses it.
+pub fn check_playability(response: &Value) -> Result<Value, String> {
+    let playability = response.get("playabilityStatus");
+    let status = playability
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        let reason = playability
+            .and_then(|p| p.get("reason"))
+            .and_then(|r| r.as_str())
+            .unwrap_or(status);
+        return Err(reason.to_string());
+    }
+    Ok(response.clone())
 }
 
 /// Picks the best audio format out of a player answer.
@@ -444,10 +666,7 @@ impl InnerTube {
 /// The best AAC in an MP4 wins, because the decoder plays it everywhere.
 /// Opus in a WebM is only a last resort: the decoder has no Opus codec, so
 /// a WebM would be a track that cannot play.
-pub fn pick_stream(
-    response: &Value,
-    client: &YouTubeClient,
-) -> Option<StreamInfo> {
+pub fn pick_stream(response: &Value, client: &YouTubeClient) -> Option<StreamInfo> {
     let streaming = response.get("streamingData")?;
     let lifetime = streaming
         .get("expiresInSeconds")
@@ -529,18 +748,96 @@ pub fn pick_stream(
         codec,
         bitrate: format.get("bitrate").and_then(|v| v.as_i64()),
         loudness_db: format.get("loudnessDb").and_then(|v| v.as_f64()).or(loudness),
-        duration_ms: format
-            .get("approxDurationMs")
-            .and_then(|v| v.as_u64()),
+        duration_ms: format.get("approxDurationMs").and_then(|v| v.as_u64()),
         expires_at_unix,
-        content_length: format
-            .get("contentLength")
-            .and_then(|v| v.as_u64()),
+        content_length: format.get("contentLength").and_then(|v| v.as_u64()),
         init_range_end: format
             .get("initRange")
             .and_then(|r| r.get("end"))
             .and_then(|v| v.as_u64()),
     })
+}
+
+/// Decodes `\uXXXX` / `\xXX` escapes found in `ytcfg.set(...)` bootstrap JSON.
+pub fn decode_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(v) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+                out.push_str("\\u");
+                out.push_str(&hex);
+            }
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(v) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+                out.push_str("\\x");
+                out.push_str(&hex);
+            }
+            Some('/') => out.push('/'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The file where the visitor id survives restarts.
+///
+/// `ponytail:` uses `XDG_CACHE_HOME` / `HOME/.cache` / `LOCALAPPDATA` directly
+/// instead of a platform cache-dir crate; upgrade path: pass the Dart
+/// `getApplicationSupportDirectory()` path over FRB if the OS layout ever
+/// needs to be exact.
+fn visitor_cache_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".cache"))
+        })
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("ecilaes").join("innertube_visitor")
+}
+
+fn read_cached_visitor() -> Option<String> {
+    let text = std::fs::read_to_string(visitor_cache_path()).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && (trimmed.starts_with("Cgt") || trimmed.starts_with("Cgs")))
+        .then(|| trimmed.to_string())
+}
+
+fn write_cached_visitor(visitor: &str) {
+    let path = visitor_cache_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::write(path, visitor);
 }
 
 #[cfg(test)]
@@ -571,6 +868,28 @@ mod tests {
         assert_eq!(client.get("clientName").unwrap().as_str(), Some("WEB_REMIX"));
         assert!(client.get("osName").is_none());
         assert!(client.get("visitorData").is_none());
+    }
+
+    #[test]
+    fn extended_clients_have_distinct_fingerprints() {
+        for client in [
+            YouTubeClient::ANDROID,
+            YouTubeClient::ANDROID_MUSIC,
+            YouTubeClient::IOS_MUSIC,
+            YouTubeClient::TVHTML5,
+            YouTubeClient::TVHTML5_EMBEDDED,
+            YouTubeClient::MWEB,
+        ] {
+            assert!(!client.name.is_empty());
+            assert!(!client.version.is_empty());
+            assert!(!client.id.is_empty());
+            assert!(!client.user_agent.is_empty());
+        }
+    }
+
+    #[test]
+    fn ytcfg_escapes_decode_before_json_parsing() {
+        assert_eq!(decode_escapes(r"a\u0026b\x20c\/d"), "a&b c/d");
     }
 
     /// The stream picker has to prefer AAC over Opus, because the decoder

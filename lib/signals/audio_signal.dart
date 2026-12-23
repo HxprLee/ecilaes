@@ -1127,6 +1127,9 @@ class AudioSignal {
 
   Future<void> playSong(Song song, {List<Song>? fromList}) async {
     if (_audioHandler is! MyAudioHandler) return;
+    // A bare 'yt:' has no resolvable video id — drop the request instead of
+    // queuing an unplayable item with a 404 thumbnail.
+    if (song.isYt && song.path.streamingId.isEmpty) return;
     _discordMuted = false;
     final handler = _audioHandler;
 
@@ -1195,6 +1198,9 @@ class AudioSignal {
   /// shuffle (the song at [start] is placed at shuffle-position 0).
   Future<void> playShuffledFromList(List<Song> songs, {Song? start}) async {
     if (_audioHandler is! MyAudioHandler || songs.isEmpty) return;
+    songs = songs.where((s) => !(s.isYt && s.path.streamingId.isEmpty)).toList();
+    if (songs.isEmpty) return;
+    if (start != null && start.isYt && start.path.streamingId.isEmpty) start = null;
     _discordMuted = false;
     final handler = _audioHandler;
 
@@ -1465,7 +1471,8 @@ class AudioSignal {
 
   void cacheRadioSongs(List<Song> songs) {
     for (final song in songs) {
-      if (song.path.isEmpty) continue;
+      // A bare 'yt:' has no playable id; it poisons the queue and artwork URLs.
+      if (song.path.isEmpty || (song.isYt && song.path.streamingId.isEmpty)) continue;
       final index = ytRadioSongs.value.indexWhere((s) => s.path == song.path);
       if (index == -1) {
         ytRadioSongs.add(song);

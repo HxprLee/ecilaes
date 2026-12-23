@@ -60,6 +60,7 @@ abstract class AppRoutes {
   static const String settingsLibrary = '/settings/library';
   static const String settingsIntegrations = '/settings/integrations';
   static const String settingsAbout = '/settings/about';
+  static const String settingsExperimentals = '/settings/experimentals';
   static const String settingsCustomizationActionsLayout =
       '/settings/customization/actions-layout';
   static const String settingsCustomizationPlayerLayout =

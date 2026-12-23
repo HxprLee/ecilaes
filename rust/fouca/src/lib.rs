@@ -32,11 +32,14 @@ pub mod dsee;
 pub mod dsp;
 pub mod download;
 pub mod innertube;
+pub mod innertube_auth;
+pub mod innertube_catalog;
+pub mod innertube_stream;
 pub mod metadata;
 pub mod stream;
 pub mod wsola;
 
-pub use api::{DspSettings, EngineStatus, FoucaBridge, FoucaEvent};
+pub use api::{DspSettings, EngineStatus, FoucaBridge, FoucaEvent, YtCatalogBridge};
 pub use core::{AudioConfig, AudioEvent, DecodeSession, EngineState, FoucaEngine, SourceKind, Stats};
 pub use dsee::{DseeConfig, DseeHx};
 pub use dsp::{DspChain, DspParams, EQ_BAND_FREQUENCIES};

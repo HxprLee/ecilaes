@@ -78,6 +78,14 @@ class SettingsScreen extends StatelessWidget {
                           ),
                           const SettingsDivider(),
                           SettingsTile(
+                            icon: FontAwesomeIcons.flask,
+                            title: 'Experimentals',
+                            subtitle: 'Opt-in features that are still in testing',
+                            onTap: () => navigatePush(
+                                context, AppRoutes.settingsExperimentals),
+                          ),
+                          const SettingsDivider(),
+                          SettingsTile(
                             icon: FontAwesomeIcons.circleInfo,
                             title: 'About',
                             subtitle:

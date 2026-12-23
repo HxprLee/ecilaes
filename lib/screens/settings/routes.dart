@@ -32,6 +32,7 @@ import 'yt_login_webview_screen.dart';
 import 'monochrome_challenge_screen.dart';
 import 'integrations_section.dart';
 import 'providers_section.dart';
+import 'experimentals_section.dart';
 
 List<GoRoute> get settingsRoutes => [
   GoRoute(
@@ -108,5 +109,10 @@ List<GoRoute> get settingsRoutes => [
     path: AppRoutes.settingsAbout,
     pageBuilder: (context, state) =>
         buildPageWithTransition(state, const AboutSection()),
+  ),
+  GoRoute(
+    path: AppRoutes.settingsExperimentals,
+    pageBuilder: (context, state) =>
+        buildPageWithTransition(state, const ExperimentalsSection()),
   ),
 ];

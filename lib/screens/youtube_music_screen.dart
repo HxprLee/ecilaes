@@ -158,7 +158,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
         for (final item in items) {
           if (item is Map && item['videoId'] != null) {
             final song = _ds.mapToSong(Map<String, dynamic>.from(item));
-            if (!existing.contains(song.path)) {
+            if (song != null && !existing.contains(song.path)) {
               newSongs.add(song);
               existing.add(song.path);
             }
@@ -569,6 +569,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                   child: Column(
                     children: chunk.map((dItem) {
                       final song = _ds.mapToSong(dItem);
+                      if (song == null) return const SizedBox.shrink();
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 8.0),
                         child: SongTile(
@@ -601,6 +602,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
     // both videoId and playlistId, and playlistId should not take priority.
     if (videoId.isNotEmpty) {
       final song = _ds.mapToSong(dItem);
+      if (song == null) return;
       searchSignal.ytBrowseResults.value = [
         ...searchSignal.ytBrowseResults.value,
         song,

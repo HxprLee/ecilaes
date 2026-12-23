@@ -445,25 +445,29 @@ pub async fn open_progressive_stream(
 
     // The resolution happens before the handle is handed out, so a refused
     // track never reaches the engine as a handle that cannot play.
-    let info = crate::innertube::shared()
-        .stream(&video_id)
+    let plan = crate::innertube_stream::extract(&crate::innertube::shared(), &video_id)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
-
-    let handle = crate::stream::register(Arc::clone(&buffer));
-
-    if let Some(total) = info.content_length {
-        buffer.expect_total();
-        buffer.set_total(total);
+    let loudness = plan.loudness();
+    let bitrate_kbps = plan.bitrate_kbps();
+    let (info, urls, headers) = match plan {
+        crate::innertube_stream::YtStreamPlan::Direct(info) => (Some(info), Vec::new(), Vec::new()),
+        crate::innertube_stream::YtStreamPlan::Fragments { urls, headers, .. } => {
+            let headers: Vec<(String, String)> = headers.into_iter().collect();
+            (None, urls, headers)
+        }
+    };
+    if let Some(ref info) = info {
+        if let Some(total) = info.content_length {
+            buffer.expect_total();
+            buffer.set_total(total);
+        }
     }
     // The player says how loud the track is, so the engine can undo the
     // boost YouTube applied. The bitrate travels with it, because a
     // stream has no tags to read it from later.
-    buffer.set_loudness(
-        info.loudness_db
-            .map(|db| (db, crate::stream::LoudnessMode::UndoAppliedBoost)),
-    );
-    buffer.set_bitrate_kbps(info.bitrate_kbps());
+    buffer.set_loudness(loudness);
+    buffer.set_bitrate_kbps(bitrate_kbps);
 
     let cache = if cache_path.is_empty() {
         None
@@ -478,11 +482,18 @@ pub async fn open_progressive_stream(
         }
     };
 
+    let handle = crate::stream::register(Arc::clone(&buffer));
     let inner_tube = crate::innertube::shared();
     let id = video_id.clone();
-    network_runtime().spawn(async move {
-        crate::download::download(inner_tube, id, info, buffer, cache).await;
-    });
+    if let Some(info) = info {
+        network_runtime().spawn(async move {
+            crate::download::download(inner_tube, id, info, buffer, cache).await;
+        });
+    } else {
+        network_runtime().spawn(async move {
+            crate::download::fetch_segments(urls, headers, buffer, cache, None).await;
+        });
+    }
 
     Ok(handle)
 }
@@ -499,8 +510,7 @@ pub async fn download_to_file(
     video_id: String,
     output_path: String,
 ) -> anyhow::Result<()> {
-    let info = crate::innertube::shared()
-        .stream(&video_id)
+    let plan = crate::innertube_stream::extract(&crate::innertube::shared(), &video_id)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
 
@@ -512,25 +522,36 @@ pub async fn download_to_file(
     // time, so the same code path serves both the progressive and the
     // cached path.
     let buffer = crate::stream::StreamBuffer::new();
-    if let Some(total) = info.content_length {
-        buffer.expect_total();
-        buffer.set_total(total);
-    }
-    buffer.set_loudness(
-        info.loudness_db
-            .map(|db| (db, crate::stream::LoudnessMode::UndoAppliedBoost)),
-    );
-    buffer.set_bitrate_kbps(info.bitrate_kbps());
+    buffer.set_loudness(plan.loudness());
+    buffer.set_bitrate_kbps(plan.bitrate_kbps());
 
     let inner_tube = crate::innertube::shared();
-    crate::download::download(
-        inner_tube,
-        video_id,
-        info,
-        Arc::clone(&buffer),
-        Some(cache),
-    )
-    .await;
+    match plan {
+        crate::innertube_stream::YtStreamPlan::Direct(info) => {
+            if let Some(total) = info.content_length {
+                buffer.expect_total();
+                buffer.set_total(total);
+            }
+            crate::download::download(
+                inner_tube,
+                video_id,
+                info,
+                Arc::clone(&buffer),
+                Some(cache),
+            )
+            .await;
+        }
+        crate::innertube_stream::YtStreamPlan::Fragments { urls, headers, .. } => {
+            crate::download::fetch_segments(
+                urls,
+                headers.into_iter().collect(),
+                Arc::clone(&buffer),
+                Some(cache),
+                None,
+            )
+            .await;
+        }
+    }
 
     // The cache writer renames the `.part` file only when the download
     // finished cleanly, so the file's presence is the success signal.
@@ -643,4 +664,408 @@ pub fn read_cover(path: String) -> Option<Vec<u8>> {
 /// Returns the container type of `path`.
 pub fn detect_file_type(path: String) -> Option<String> {
     metadata::file_type(&path).ok()
+}
+
+use crate::innertube::{self, shared};
+use crate::innertube_auth::YtAuthConfig;
+use crate::innertube_catalog::SearchFilter;
+use serde_json::Value;
+
+fn encode<T: serde::Serialize>(value: T) -> Result<String, String> {
+    serde_json::to_string(&value).map_err(|e| e.to_string())
+}
+
+fn decode_filter(filter: Option<String>) -> Result<Option<SearchFilter>, String> {
+    match filter.as_deref() {
+        None | Some("") => Ok(None),
+        Some(name) => SearchFilter::from_str(name)
+            .map(Some)
+            .ok_or_else(|| format!("unknown search filter: {name}")),
+    }
+}
+
+/// Catalog operations mirroring `ytmusicapi_dart`'s mixins.
+pub struct YtCatalogBridge {}
+
+impl YtCatalogBridge {
+    /// Returns the process-wide InnerTube client, initialising it if needed.
+    pub fn new() -> Self {
+        let _ = shared();
+        Self {}
+    }
+
+    /// Switches the shared client's auth mode (visitor, browser cookie,
+    /// OAuth bearer, OAuth client with refresh, or MAC).
+    ///
+    /// `auth_json` is the same string `YTMusic.create(auth: ...)` accepts;
+    /// `cookie` is the shorter Ecilaes form for browser cookie auth.
+    pub async fn set_auth(
+        &self,
+        auth_json: Option<String>,
+        cookie: Option<String>,
+        oauth_client_id: Option<String>,
+        oauth_client_secret: Option<String>,
+    ) -> Result<(), String> {
+        let config = YtAuthConfig {
+            auth_json,
+            cookie,
+            oauth_client_id,
+            oauth_client_secret,
+        };
+        innertube::set_shared_auth(&config).await
+    }
+
+    /// Posts directly to an InnerTube endpoint, returning the raw JSON.
+    /// Used for catalog calls not yet wrapped by a typed method.
+    pub async fn yt_request(
+        &self,
+        endpoint: String,
+        body: String,
+        additional_params: String,
+    ) -> Result<String, String> {
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("invalid request body JSON: {e}"))?;
+        let response = shared()
+            .post_catalog(&endpoint, parsed, &additional_params)
+            .await?;
+        encode(response)
+    }
+
+    /// Searches YouTube Music. `filter` is one of `ytmusicapi_dart`'s
+    /// `SearchFilterType` values; `scope` is `"library"`, `"uploads"`, or null.
+    pub async fn search(
+        &self,
+        query: String,
+        filter: Option<String>,
+        scope: Option<String>,
+        limit: i32,
+        ignore_spelling: bool,
+    ) -> Result<String, String> {
+        let items = shared()
+            .search(
+                &query,
+                decode_filter(filter)?,
+                scope.as_deref(),
+                limit.max(0) as usize,
+                ignore_spelling,
+            )
+            .await?;
+        encode(items)
+    }
+
+    pub async fn suggestions(&self, query: String) -> Result<String, String> {
+        encode(shared().get_search_suggestions(&query).await?)
+    }
+
+    pub async fn remove_suggestions(&self, feedback_tokens: Vec<String>) -> Result<bool, String> {
+        shared().remove_search_suggestions(&feedback_tokens).await
+    }
+
+    pub async fn home(&self, limit: i32) -> Result<String, String> {
+        encode(shared().get_home(limit.max(0) as usize).await?)
+    }
+
+    pub async fn explore(&self) -> Result<String, String> {
+        encode(shared().get_explore().await?)
+    }
+
+    pub async fn moods(&self) -> Result<String, String> {
+        encode(shared().get_mood_categories().await?)
+    }
+
+    pub async fn mood_playlists(&self, params: String) -> Result<String, String> {
+        encode(shared().get_mood_playlists(&params).await?)
+    }
+
+    pub async fn charts(&self, country: String) -> Result<String, String> {
+        encode(shared().get_charts(&country).await?)
+    }
+
+    pub async fn album(&self, browse_id: String, limit: Option<i32>) -> Result<String, String> {
+        let page = shared().get_album(&browse_id).await?;
+        // The Rust parser already caps by its own default; trim tracks here
+        // when the caller asks for fewer.
+        let value = match limit {
+            Some(limit) if limit >= 0 => trim_array_field(page, "tracks", limit as usize),
+            _ => page,
+        };
+        encode(value)
+    }
+
+    pub async fn album_browse_id(&self, audio_playlist_id: String) -> Result<Option<String>, String> {
+        shared().get_album_browse_id(&audio_playlist_id).await
+    }
+
+    pub async fn artist(&self, channel_id: String) -> Result<String, String> {
+        encode(shared().get_artist(&channel_id).await?)
+    }
+
+    pub async fn artist_albums(
+        &self,
+        channel_id: String,
+        params: String,
+        limit: i32,
+        order: Option<String>,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .get_artist_albums(
+                    &channel_id,
+                    &params,
+                    Some(limit.max(0) as usize),
+                    order.as_deref(),
+                )
+                .await?,
+        )
+    }
+
+    pub async fn playlist(
+        &self,
+        playlist_id: String,
+        limit: Option<i32>,
+        related: bool,
+        suggestions_limit: i32,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .get_playlist(
+                    &playlist_id,
+                    limit.map(|l| l.max(0) as usize),
+                    related,
+                    suggestions_limit.max(0) as usize,
+                )
+                .await?,
+        )
+    }
+
+    pub async fn liked_songs(&self, limit: i32) -> Result<String, String> {
+        encode(shared().get_liked_songs(limit.max(0) as usize).await?)
+    }
+
+    pub async fn saved_episodes(&self, limit: i32) -> Result<String, String> {
+        encode(shared().get_saved_episodes(limit.max(0) as usize).await?)
+    }
+
+    pub async fn song(&self, video_id: String, signature_timestamp: Option<i64>) -> Result<String, String> {
+        encode(shared().get_song(&video_id, signature_timestamp).await?)
+    }
+
+    pub async fn song_credits(&self, browse_id: String) -> Result<String, String> {
+        encode(shared().get_song_credits(&browse_id).await?)
+    }
+
+    pub async fn song_related(&self, browse_id: String) -> Result<String, String> {
+        encode(shared().get_song_related(&browse_id).await?)
+    }
+
+    pub async fn lyrics(&self, browse_id: String, timestamps: bool) -> Result<Option<String>, String> {
+        shared()
+            .get_lyrics(&browse_id, timestamps)
+            .await?
+            .map(encode)
+            .transpose()
+    }
+
+    pub async fn radio(
+        &self,
+        video_id: String,
+        playlist_id: Option<String>,
+        limit: i32,
+        radio: bool,
+        shuffle: bool,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .get_watch_playlist(
+                    Some(&video_id),
+                    playlist_id.as_deref(),
+                    limit.max(0) as usize,
+                    radio,
+                    shuffle,
+                )
+                .await?,
+        )
+    }
+
+    pub async fn watch_playlist(
+        &self,
+        video_id: Option<String>,
+        playlist_id: Option<String>,
+        limit: i32,
+        radio: bool,
+        shuffle: bool,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .get_watch_playlist(
+                    video_id.as_deref(),
+                    playlist_id.as_deref(),
+                    limit.max(0) as usize,
+                    radio,
+                    shuffle,
+                )
+                .await?,
+        )
+    }
+
+    pub async fn create_playlist(
+        &self,
+        title: String,
+        description: String,
+        privacy: String,
+        video_ids: Vec<String>,
+        source_playlist: Option<String>,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .create_playlist(
+                    &title,
+                    &description,
+                    &privacy,
+                    Some(&video_ids),
+                    source_playlist.as_deref(),
+                )
+                .await?,
+        )
+    }
+
+    pub async fn edit_playlist(&self, body: String) -> Result<String, String> {
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("invalid request body JSON: {e}"))?;
+        encode(shared().edit_playlist(parsed).await?)
+    }
+
+    pub async fn delete_playlist(&self, playlist_id: String) -> Result<String, String> {
+        encode(shared().delete_playlist(&playlist_id).await?)
+    }
+
+    pub async fn join_collaborative_playlist(
+        &self,
+        playlist_id: String,
+        token: String,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .join_collaborative_playlist(&playlist_id, &token)
+                .await?,
+        )
+    }
+
+    pub async fn add_playlist_items(
+        &self,
+        playlist_id: String,
+        video_ids: Vec<String>,
+        source_playlist: Option<String>,
+        duplicates: bool,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .add_playlist_items(
+                    &playlist_id,
+                    Some(&video_ids),
+                    source_playlist.as_deref(),
+                    duplicates,
+                )
+                .await?,
+        )
+    }
+
+    pub async fn remove_playlist_items(&self, playlist_id: String, videos: String) -> Result<String, String> {
+        let parsed: Vec<Value> = serde_json::from_str(&videos)
+            .map_err(|e| format!("invalid videos JSON: {e}"))?;
+        encode(shared().remove_playlist_items(&playlist_id, &parsed).await?)
+    }
+
+    pub async fn taste_profile(&self) -> Result<String, String> {
+        encode(shared().get_taste_profile().await?)
+    }
+
+    pub async fn set_taste_profile(&self, artists: Vec<String>) -> Result<(), String> {
+        shared().set_taste_profile(&artists).await
+    }
+
+    pub async fn account_name(&self) -> Result<Option<String>, String> {
+        shared().get_account_name().await
+    }
+
+    pub async fn base_js_url(&self) -> Result<String, String> {
+        shared().get_base_js_url().await
+    }
+
+    pub async fn signature_timestamp(&self, url: Option<String>) -> Result<i64, String> {
+        shared().get_signature_timestamp(url.as_deref()).await
+    }
+
+    pub async fn channel(&self, channel_id: String) -> Result<String, String> {
+        encode(shared().get_channel(&channel_id).await?)
+    }
+
+    pub async fn channel_episodes(
+        &self,
+        channel_id: String,
+        params: String,
+    ) -> Result<String, String> {
+        encode(shared().get_channel_episodes(&channel_id, &params).await?)
+    }
+
+    pub async fn podcast(
+        &self,
+        playlist_id: String,
+        limit: Option<i32>,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .get_podcast(&playlist_id, limit.map(|l| l.max(0) as usize))
+                .await?,
+        )
+    }
+
+    pub async fn episode(&self, video_id: String) -> Result<String, String> {
+        encode(shared().get_episode(&video_id).await?)
+    }
+
+    pub async fn episodes_playlist(&self, playlist_id: String) -> Result<String, String> {
+        encode(shared().get_episodes_playlist(&playlist_id).await?)
+    }
+
+    pub async fn user(&self, channel_id: String) -> Result<String, String> {
+        encode(shared().get_user(&channel_id).await?)
+    }
+
+    pub async fn user_playlists(
+        &self,
+        channel_id: String,
+        params: String,
+    ) -> Result<String, String> {
+        encode(shared().get_user_playlists(&channel_id, &params).await?)
+    }
+
+    pub async fn user_videos(&self, channel_id: String, params: String) -> Result<String, String> {
+        encode(shared().get_user_videos(&channel_id, &params).await?)
+    }
+}
+
+fn trim_array_field(mut page: Value, field: &str, limit: usize) -> Value {
+    if let Some(arr) = page.get_mut(field).and_then(Value::as_array_mut) {
+        arr.truncate(limit);
+    }
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_filter_matches_all_search_filter_names() {
+        assert_eq!(decode_filter(None).unwrap(), None);
+        assert_eq!(decode_filter(Some("community_playlists".into())).unwrap(), Some(SearchFilter::CommunityPlaylists));
+        assert!(decode_filter(Some("nope".into())).is_err());
+    }
+
+    #[test]
+    fn trim_array_field_caps_only_the_named_field() {
+        let page = serde_json::json!({"title": "Album", "tracks": [1, 2, 3]});
+        assert_eq!(trim_array_field(page, "tracks", 2), serde_json::json!({"title": "Album", "tracks": [1, 2]}));
+    }
 }
