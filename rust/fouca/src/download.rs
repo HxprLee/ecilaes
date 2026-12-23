@@ -270,6 +270,16 @@ pub fn read_bitrate_sidecar(audio_path: &std::path::Path) -> Option<u32> {
     trimmed.parse::<u32>().ok().filter(|v| *v > 0)
 }
 
+/// The whole resource's size out of a `Content-Range: bytes 0-1023/31415926`
+/// header.
+///
+/// Only the total after the slash counts: the first number is how much this
+/// one response carries, which for a ranged request is a single chunk and
+/// not the song. `None` for a missing header, a `*` total, or a malformed one.
+fn total_from_content_range(value: &str) -> Option<u64> {
+    value.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
 /// The whole song, a chunk at a time, into the buffer the decoder reads
 /// from.
 pub async fn download(
@@ -474,6 +484,22 @@ pub async fn fetch_segments(
             match request.send().await {
                 Ok(mut response) if response.status().is_success() => {
                     let expected = response.content_length();
+                    // A single URL is the whole track, so its range total is
+                    // the song's size: record it up front and the average
+                    // bitrate can be shown while it still downloads. A
+                    // fragment list's total is not the song's, so it is not
+                    // trusted there.
+                    if urls.len() == 1 {
+                        if let Some(total) = response
+                            .headers()
+                            .get("content-range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(total_from_content_range)
+                            .filter(|t| *t > 0)
+                        {
+                            buffer.set_total(total);
+                        }
+                    }
                     // Collect the whole segment before writing any of it: a
                     // retry after a mid-segment drop must not append the
                     // same bytes twice.
@@ -547,13 +573,26 @@ pub async fn fetch_segments(
 mod tests {
     use super::*;
 
+    /// Only the total after the slash is the song's size.
+    ///
+    /// The first number is what one ranged response carried, so trusting it
+    /// would report a 1 KB chunk as the whole track.
+    #[test]
+    fn content_range_yields_the_whole_size() {
+        assert_eq!(total_from_content_range("bytes 0-1023/31415926"), Some(31415926));
+        assert_eq!(total_from_content_range("bytes 0-41/500"), Some(500));
+        // An unknown total is not a size.
+        assert_eq!(total_from_content_range("bytes 0-1023/*"), None);
+        assert_eq!(total_from_content_range(""), None);
+        assert_eq!(total_from_content_range("garbage"), None);
+    }
+
     /// The size guard has to notice a server that swaps the file.
     ///
     /// This is the rule that keeps two different tracks from being spliced
     /// into one broken file.
     #[test]
-    fn a_changed_total_stops_the_download() {
-        assert_eq!(check_size(None, Some(1000)), SizeVerdict::First(1000));
+    fn a_changed_total_stops_the_download() {        assert_eq!(check_size(None, Some(1000)), SizeVerdict::First(1000));
         assert_eq!(check_size(Some(1000), Some(1000)), SizeVerdict::Same);
         assert_eq!(check_size(Some(1000), Some(2000)), SizeVerdict::Changed);
         // An answer without a size says nothing, so it changes nothing.

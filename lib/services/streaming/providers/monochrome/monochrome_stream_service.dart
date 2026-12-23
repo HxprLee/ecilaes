@@ -241,8 +241,8 @@ class MonochromeStreamService implements StreamingStreamService {
         play!.quality,
         lossless: play.lossless ?? lossless,
       );
-      final bitDepth = _flacBitDepth(Uint8List.fromList(probeBytes));
-      if (bitDepth > 16) {
+      final streamInfo = _flacStreamInfo(Uint8List.fromList(probeBytes));
+      if (streamInfo != null && (streamInfo.bits > 16 || streamInfo.sampleRate > 48000)) {
         lastResolvedQuality = TidalQuality.hiResLossless;
       }
       lastResolvedBitrateKbps = null;
@@ -282,24 +282,34 @@ class MonochromeStreamService implements StreamingStreamService {
 
   int? lastResolvedBitrateKbps;
 
-  /// Reads the bits-per-sample nibble from a FLAC STREAMINFO block, if present.
-  int _flacBitDepth(Uint8List? bytes) {
-    if (bytes == null || bytes.length < 51) return 0;
+  /// Reads a FLAC STREAMINFO block's bit depth and sample rate.
+  ///
+  /// The body, after "fLaC" and the 4-byte block header, is: min/max
+  /// blocksize (4), min/max framesize (6), then 20 bits of sample rate, 3
+  /// bits of channels-1, 5 bits of bits-per-sample-1 and 36 bits of total
+  /// samples. So the rate starts at byte 10 and the depth straddles bytes
+  /// 12 and 13.
+  ({int bits, int sampleRate})? _flacStreamInfo(Uint8List? bytes) {
+    if (bytes == null || bytes.length < 4 + 4 + 18) return null;
     var i = 4;
     while (i + 4 <= bytes.length) {
       final last = bytes[i] & 0x80 != 0;
       final type = bytes[i] & 0x7f;
       final length = bytes[i + 1] << 16 | bytes[i + 2] << 8 | bytes[i + 3];
-      if (type == 0 && i + 4 + length <= bytes.length) {
-        // STREAMINFO: min/max blocksize (4), min/max framesize (8), then
-        // 20 bits rate / 3 bits channels-1 / 5 bits bps-1 / 36 bits frames.
-        final packed = bytes[i + 4 + 10 + 7];
-        return (((packed >> 4) & 0x0f) + 1).toInt();
+      if (type == 0 && i + 4 + 18 <= bytes.length) {
+        final b = bytes.sublist(i + 4, i + 22);
+        final sampleRate = (b[10] << 12) | (b[11] << 4) | (b[12] >> 4);
+        final bits = (((b[12] & 0x01) << 4) | (b[13] >> 4)) + 1;
+        if (sampleRate >= 8000 && sampleRate <= 768000 && bits >= 8 && bits <= 32) {
+          return (bits: bits, sampleRate: sampleRate);
+        }
+        return null;
       }
-      if (last) break;
-      i += 4 + length;
+      final declared = i + 4 + length;
+      if (last || declared > bytes.length) break;
+      i = declared;
     }
-    return 0;
+    return null;
   }
 }
 

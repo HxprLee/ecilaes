@@ -138,6 +138,8 @@ pub struct EngineStats {
     pub source_channels: u16,
     /// The encoded bitrate, when it is known.
     pub bitrate_kbps: Option<u32>,
+    /// The track's size in bytes, when it is known.
+    pub file_size_bytes: Option<u64>,
     /// The rate the resampler targets, which is the device's.
     pub output_sample_rate: u32,
     /// The channel count the device was opened with.
@@ -163,6 +165,7 @@ impl From<crate::core::Stats> for EngineStats {
             source_sample_rate: s.source_sample_rate,
             source_channels: s.source_channels,
             bitrate_kbps: s.bitrate_kbps,
+            file_size_bytes: s.file_size_bytes,
             output_sample_rate: s.output_sample_rate,
             output_channels: s.output_channels,
             device_name: s.device_name,

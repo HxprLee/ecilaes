@@ -204,6 +204,12 @@ class FoucaEngineStats {
   /// The encoded bitrate, when it is known.
   final int? bitrateKbps;
 
+  /// The track's size in bytes, when it is known.
+  ///
+  /// A lossless stream states no bitrate, so the average is derived from
+  /// this and the duration instead.
+  final int? fileSizeBytes;
+
   /// Whether the codec is lossless.
   ///
   /// A lossless source bypasses the DSEE HX restoration stage, so the DSP
@@ -237,6 +243,7 @@ class FoucaEngineStats {
     this.sourceSampleRate = 0,
     this.sourceChannels = 0,
     this.bitrateKbps,
+    this.fileSizeBytes,
     this.lossless = false,
     this.outputSampleRate = 0,
     this.outputChannels = 0,
@@ -250,6 +257,21 @@ class FoucaEngineStats {
   /// Whether a track is loaded, as opposed to the engine just being open.
   bool get hasTrack => sourceSampleRate > 0;
 
+  /// The bitrate to show for this track, and whether it is an average.
+  ///
+  /// A stream that states its bitrate keeps it. A lossless stream states
+  /// none (FLAC is VBR and says nothing of its bitrate), so the average is
+  /// its size over its length, the same number every player derives. The
+  /// flag rides along so the UI can mark the second kind as approximate
+  /// instead of presenting an estimate as exact.
+  ({int kbps, bool average})? bitrateFor(Duration? duration) {
+    if (bitrateKbps != null) return (kbps: bitrateKbps!, average: false);
+    final size = fileSizeBytes;
+    final ms = duration?.inMilliseconds ?? 0;
+    if (size == null || size <= 0 || ms <= 0) return null;
+    return (kbps: (size * 8 / ms).round(), average: true);
+  }
+
   /// Maps a generated `EngineStats` onto the facade type.
   factory FoucaEngineStats.fromGenerated(api.EngineStats stats) {
     return FoucaEngineStats(
@@ -258,6 +280,7 @@ class FoucaEngineStats {
       sourceSampleRate: stats.sourceSampleRate,
       sourceChannels: stats.sourceChannels,
       bitrateKbps: stats.bitrateKbps,
+      fileSizeBytes: stats.fileSizeBytes?.toInt(),
       lossless: stats.lossless,
       outputSampleRate: stats.outputSampleRate,
       outputChannels: stats.outputChannels,
