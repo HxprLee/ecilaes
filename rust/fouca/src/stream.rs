@@ -195,6 +195,19 @@ impl StreamBuffer {
     pub fn len(&self) -> u64 {
         self.bytes.lock().map(|b| b.data.len() as u64).unwrap_or(0)
     }
+
+    /// The whole track's size in bytes, once it is known.
+    ///
+    /// A single-URL stream learns it from the first response; a fragment
+    /// list only knows it when the last fragment has arrived. Nothing is
+    /// guessed from a partial download, because a bitrate derived from
+    /// half a song would just be wrong.
+    pub fn total_bytes(&self) -> Option<u64> {
+        self.bytes.lock().ok().and_then(|b| {
+            b.total
+                .or_else(|| (b.done && !b.failed).then(|| b.data.len() as u64))
+        })
+    }
 }
 
 /// The decoder's view of the buffer; reads wait for bytes that haven't
@@ -427,6 +440,38 @@ mod tests {
         buffer.finish(true);
         let reader = StreamReader::new(buffer);
         assert_eq!(symphonia::core::io::MediaSource::byte_len(&reader), Some(3));
+    }
+
+    /// The whole track's size is reported once it is known, and never
+    /// guessed from a partial download.
+    ///
+    /// A bitrate derived from half a song's bytes would be wrong, so a
+    /// still-downloading fragment stream answers `None`.
+    #[test]
+    fn total_bytes_waits_until_the_size_is_known() {
+        let buffer = StreamBuffer::new();
+        buffer.push(b"abc");
+        assert_eq!(buffer.total_bytes(), None);
+        buffer.finish(true);
+        assert_eq!(buffer.total_bytes(), Some(3));
+    }
+
+    /// A stated total is reported before the download ends.
+    #[test]
+    fn total_bytes_uses_the_stated_total() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(1000);
+        buffer.push(b"abc");
+        assert_eq!(buffer.total_bytes(), Some(1000));
+    }
+
+    /// A failed download reports no size: its byte count is a fragment.
+    #[test]
+    fn a_failed_stream_reports_no_total() {
+        let buffer = StreamBuffer::new();
+        buffer.push(b"abc");
+        buffer.fail("the link expired");
+        assert_eq!(buffer.total_bytes(), None);
     }
 
     /// A handle is gone from the registry once its session ends.

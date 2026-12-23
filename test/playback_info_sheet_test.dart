@@ -129,5 +129,40 @@ void main() {
       expect(codecBadgeLabel(song), 'YouTube | --Kbps');
       expect(codecBadgeLabel(song), isNot(contains('OA-RER35IZO')));
     });
+
+    test('an average bitrate is marked as approximate', () {
+      final song = Song(path: 'monochrome:abc', title: 'Foo');
+      expect(
+        codecBadgeLabel(song, codec: 'FLAC', kbps: 1411, average: true),
+        'FLAC | ~1411Kbps',
+      );
+    });
+  });
+
+  group('bitrateFor', () {
+    test('a stated bitrate wins over the size', () {
+      const stats = FoucaEngineStats(bitrateKbps: 320, fileSizeBytes: 9999999);
+      expect(
+        stats.bitrateFor(const Duration(seconds: 180)),
+        (kbps: 320, average: false),
+      );
+    });
+
+    test('a lossless stream derives its average from size and length', () {
+      // 35,280,000 bytes over 180 s is 1568 kbps.
+      const stats = FoucaEngineStats(fileSizeBytes: 35280000);
+      expect(
+        stats.bitrateFor(const Duration(seconds: 180)),
+        (kbps: 1568, average: true),
+      );
+    });
+
+    test('no size or no duration means no bitrate, never a guess', () {
+      const noSize = FoucaEngineStats();
+      const noDuration = FoucaEngineStats(fileSizeBytes: 35280000);
+      expect(noSize.bitrateFor(const Duration(seconds: 180)), isNull);
+      expect(noDuration.bitrateFor(Duration.zero), isNull);
+      expect(noDuration.bitrateFor(null), isNull);
+    });
   });
 }

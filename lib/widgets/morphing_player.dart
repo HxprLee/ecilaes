@@ -306,6 +306,9 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   File? _currentAlbumArt;
   String? _currentSongPath;
   String? _codecBitrate;
+  /// Whether [_codecBitrate]'s number is a derived average, which can still
+  /// improve as the stream's size becomes known.
+  bool _badgeIsAverage = false;
   bool _isSeeking = false;
 
   // Layout Configuration
@@ -359,6 +362,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   Timer? _immersionTimer;
   bool _showControls = true;
   final List<void Function()> _effectDisposals = [];
+  final List<StreamSubscription<dynamic>> _engineSubscriptions = [];
 
   void _resetImmersionTimer() {
     _immersionTimer?.cancel();
@@ -399,8 +403,10 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   ///
   /// This is the only source for the badge: the Playback info sheet reads
   /// the same stats, so the two can never disagree.
-  Future<({String? codec, int? kbps})> _engineTrackInfo(String path) async {
-    const unknown = (codec: null, kbps: null);
+  Future<({String? codec, int? kbps, bool average})> _engineTrackInfo(
+    String path,
+  ) async {
+    const unknown = (codec: null, kbps: null, average: false);
     final engine = audioSignal.audioHandler.engine;
     if (engine == null) return unknown;
 
@@ -425,7 +431,19 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     if (!mounted || _currentSongPath != path) return unknown;
     try {
       final stats = await engine.stats();
-      return (codec: stats.codec, kbps: stats.bitrateKbps);
+      // A lossless stream states no bitrate, so the average is its size
+      // over its length. The signal's duration lands with the load event;
+      // the engine is asked only when it hasn't.
+      final fromSignal = audioSignal.duration.value;
+      final duration = fromSignal > Duration.zero
+          ? fromSignal
+          : await engine.duration();
+      final bitrate = stats.bitrateFor(duration);
+      return (
+        codec: stats.codec,
+        kbps: bitrate?.kbps,
+        average: bitrate?.average ?? false,
+      );
     } catch (e) {
       debugPrint('Codec badge: could not read engine stats: $e');
       return unknown;
@@ -439,6 +457,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
           _currentSongPath = null;
           _currentAlbumArt = null;
           _codecBitrate = null;
+          _badgeIsAverage = false;
         });
       }
       return;
@@ -448,7 +467,10 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     _currentSongPath = song.path;
     // Drop the previous track's badge immediately; it is refilled below.
     if (mounted && _codecBitrate != null) {
-      setState(() => _codecBitrate = null);
+      setState(() {
+        _codecBitrate = null;
+        _badgeIsAverage = false;
+      });
     }
 
     // Load Art
@@ -460,11 +482,55 @@ class _MorphingPlayerState extends State<MorphingPlayer>
     // Load Metadata (async). Both the stream and the local file read the
     // engine's stats, so the badge and the Playback info sheet show the
     // same number: the engine is the one decoder that knows them both.
-    final info = await _engineTrackInfo(song.path);
-    final metadata = codecBadgeLabel(song, codec: info.codec, kbps: info.kbps);
+    await _refreshBadge(song);
+  }
 
-    if (mounted && song.path == _currentSongPath) {
-      setState(() => _codecBitrate = metadata);
+  /// Re-reads the badge for the current song when the engine hints that
+  /// something changed.
+  ///
+  /// The position stream ticks constantly and a stats read is a bridge
+  /// round-trip, so this is throttled by [throttle] and stops once the badge
+  /// is final.
+  DateTime? _lastBadgeRefresh;
+
+  void _refreshBadgeIfPlaying({Duration throttle = Duration.zero}) {
+    final song = audioSignal.currentSong.value;
+    if (song == null || !mounted) return;
+    // A stated bitrate never changes mid-track; only a derived one improves,
+    // as a fragment stream's size grows toward the whole song.
+    if (_codecBitrate != null && !_badgeIsAverage) return;
+    final now = DateTime.now();
+    if (throttle > Duration.zero &&
+        _lastBadgeRefresh != null &&
+        now.difference(_lastBadgeRefresh!) < throttle) {
+      return;
+    }
+    _lastBadgeRefresh = now;
+    unawaited(_refreshBadge(song));
+  }
+
+  /// Rebuilds the badge from the engine's current stats.
+  ///
+  /// A song change is announced before its track is loaded, so a single read
+  /// at that moment can still answer for the *previous* track. The engine's
+  /// duration stream fires once the new track's decoder is open, which is the
+  /// event that makes the answer this track's; the position stream covers the
+  /// rest, because a fragment stream only learns its total size as it
+  /// downloads.
+  Future<void> _refreshBadge(Song song) async {
+    final info = await _engineTrackInfo(song.path);
+    final metadata = codecBadgeLabel(
+      song,
+      codec: info.codec,
+      kbps: info.kbps,
+      average: info.average,
+    );
+
+    if (mounted && song.path == _currentSongPath && metadata != _codecBitrate) {
+      setState(() {
+        _codecBitrate = metadata;
+        _badgeIsAverage = info.average;
+      });
     }
   }
 
@@ -502,6 +568,23 @@ class _MorphingPlayerState extends State<MorphingPlayer>
         _handleSongChange(audioSignal.currentSong.value);
       }),
     );
+
+    // The badge's numbers settle after the song change that announces them:
+    // the duration lands when the new decoder opens, and a fragment stream's
+    // total size only when its download ends. Re-read on both, so the badge
+    // agrees with the Playback info sheet instead of freezing on the
+    // previous track's snapshot.
+    final engine = audioSignal.audioHandler.engine;
+    if (engine != null) {
+      _engineSubscriptions.add(
+        engine.durationStream.listen((_) => _refreshBadgeIfPlaying()),
+      );
+      _engineSubscriptions.add(
+        engine.positionStream.listen(
+          (_) => _refreshBadgeIfPlaying(throttle: const Duration(seconds: 5)),
+        ),
+      );
+    }
 
     _visibilityController = AnimationController(
       vsync: this,
@@ -620,6 +703,10 @@ class _MorphingPlayerState extends State<MorphingPlayer>
       dispose();
     }
     _effectDisposals.clear();
+    for (final sub in _engineSubscriptions) {
+      sub.cancel();
+    }
+    _engineSubscriptions.clear();
 
     _controller.dispose();
     _visibilityController.dispose();
@@ -2672,9 +2759,16 @@ class _BufferingRingPainter extends CustomPainter {
 /// The codec/bitrate badge text for [song].
 ///
 /// [codec] and [kbps] come from the engine's stats when they are readable.
+/// [average] marks a bitrate derived from the track's size over its length
+/// rather than one the stream stated, so it is shown as approximate.
 /// The fallback never prints a raw streaming id as a "codec": a local file
 /// falls back to its extension, a stream to its provider name.
-String codecBadgeLabel(Song song, {String? codec, int? kbps}) {
+String codecBadgeLabel(
+  Song song, {
+  String? codec,
+  int? kbps,
+  bool average = false,
+}) {
   final String fallbackCodec;
   if (song.isStreaming) {
     fallbackCodec = song.isYt ? 'YouTube' : 'Stream';
@@ -2682,5 +2776,6 @@ String codecBadgeLabel(Song song, {String? codec, int? kbps}) {
     final ext = p.extension(song.path).replaceFirst('.', '').toUpperCase();
     fallbackCodec = ext.isEmpty ? 'Audio' : ext;
   }
-  return '${codec ?? fallbackCodec} | ${kbps ?? '--'}Kbps';
+  final shown = kbps == null ? '--' : average ? '~$kbps' : '$kbps';
+  return '${codec ?? fallbackCodec} | ${shown}Kbps';
 }

@@ -324,6 +324,11 @@ pub struct Stats {
     pub source_channels: u16,
     /// The encoded bitrate, when it is known.
     pub bitrate_kbps: Option<u32>,
+    /// The track's size on disk or over the wire, when it is known.
+    ///
+    /// A lossless stream states no bitrate, so the average is derived from
+    /// this and the duration instead.
+    pub file_size_bytes: Option<u64>,
     /// The rate the device was opened at.
     pub output_sample_rate: u32,
     /// The channel count the device was opened with.
@@ -349,6 +354,7 @@ impl Stats {
         self.source_sample_rate = 0;
         self.source_channels = 0;
         self.bitrate_kbps = None;
+        self.file_size_bytes = None;
         self.track_gain_db = 0.0;
     }
 }
@@ -993,6 +999,13 @@ fn load_source(
                             std::path::Path::new(path),
                         ),
                     });
+                s.file_size_bytes = match &new_session.source {
+                    // A live stream knows its size only once the download
+                    // is done (or the server stated a total).
+                    SourceKind::Stream(id) => crate::stream::get(*id).and_then(|b| b.total_bytes()),
+                    // A cached stream is an ordinary file.
+                    SourceKind::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
+                };
                 s.track_gain_db = new_session.track_gain_db;
                 s.dsp = new_session.dsp_params();
             });

@@ -281,6 +281,9 @@ class EngineStats {
   /// The encoded bitrate, when it is known.
   final int? bitrateKbps;
 
+  /// The track's size in bytes, when it is known.
+  final BigInt? fileSizeBytes;
+
   /// The rate the resampler targets, which is the device's.
   final int outputSampleRate;
 
@@ -309,6 +312,7 @@ class EngineStats {
     required this.sourceSampleRate,
     required this.sourceChannels,
     this.bitrateKbps,
+    this.fileSizeBytes,
     required this.outputSampleRate,
     required this.outputChannels,
     this.deviceName,
@@ -328,6 +332,7 @@ class EngineStats {
       sourceSampleRate.hashCode ^
       sourceChannels.hashCode ^
       bitrateKbps.hashCode ^
+      fileSizeBytes.hashCode ^
       outputSampleRate.hashCode ^
       outputChannels.hashCode ^
       deviceName.hashCode ^
@@ -347,6 +352,7 @@ class EngineStats {
           sourceSampleRate == other.sourceSampleRate &&
           sourceChannels == other.sourceChannels &&
           bitrateKbps == other.bitrateKbps &&
+          fileSizeBytes == other.fileSizeBytes &&
           outputSampleRate == other.outputSampleRate &&
           outputChannels == other.outputChannels &&
           deviceName == other.deviceName &&

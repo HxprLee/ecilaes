@@ -190,14 +190,20 @@ class _PlaybackInfoContent extends StatelessWidget {
   }
 
   List<_InfoEntry> _decoderRows() {
+    final bitrate = stats.bitrateFor(audioSignal.duration.value);
     return [
       _InfoEntry('Decoder', 'Symphonia'),
       _InfoEntry('Codec', stats.codec ?? 'Unknown'),
       if (stats.container != null) _InfoEntry('Container', stats.container!),
       _InfoEntry('Decoded rate', '${stats.sourceSampleRate} Hz'),
       _InfoEntry('Channels', _channelLabel(stats.sourceChannels)),
-      if (stats.bitrateKbps != null)
-        _InfoEntry('Bitrate', '${stats.bitrateKbps} kbps'),
+      if (bitrate != null)
+        _InfoEntry(
+          'Bitrate',
+          bitrate.average
+              ? '~${bitrate.kbps} kbps average'
+              : '${bitrate.kbps} kbps',
+        ),
       if (stats.lossless) const _InfoEntry('Quality', 'Lossless'),
     ];
   }

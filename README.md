@@ -1,38 +1,38 @@
-<p align="left">
-  <img width="70" src="assets/icons/foreground.png"/>
-</p>
-<div align="left">
+![](assets/icons/foreground.png)
 
 # Ecilaes
+
 **A local-first, cross-platform music player.**
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Platform: Android | Linux | Windows](https://img.shields.io/badge/Platform-Android%20%7C%20Linux%20%7C%20Windows-green.svg)]()
-[![Built with Flutter](https://img.shields.io/badge/Built%20with-Flutter-02569B.svg?logo=flutter)](https://flutter.dev)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
+![Platform: Android | Linux | Windows](https://img.shields.io/badge/Platform-Android%20%7C%20Linux%20%7C%20Windows-green.svg)
+![Built with Flutter](https://img.shields.io/badge/Built%20with-Flutter-02569B.svg?logo=flutter)
 
-</div>
+
 
 ![Preview](/.previews/image.png)
 
 Ecilaes is a music player built with Flutter that seamlessly unifies your local music library and YouTube Music.
 
 ## Features
-*   **Synced lyrics**: fetched from LRClib, BetterLyrics and KuGou with optional Romanization for international tracks.
-*   **Dynamic Theming:** Extracts a primary color palette from the currently playing album art to dynamically theme the entire application using `palette_generator` (when using Material 3 Color Style).
-*   **Color Style:** Choose between Material 3 or "eclipx" color.
-*   **YouTube Music integration**: Integrate with YouTube Music as an online music provider, with sign-in support.
-*   **Last.fm integration**: scrobbling for the nerds out there
-*   **Highly Configurable:** Drag-and-drop to reorder player bar actions, context menu items, and sidebar navigation links. Customize text scales, background blur, and more.
-*   And more...
+
+* **Synced lyrics**: fetched from LRClib, BetterLyrics and KuGou with optional Romanization for international tracks.
+* **Dynamic Theming:** Extracts a primary color palette from the currently playing album art to dynamically theme the entire application using `palette_generator` (when using Material 3 Color Style).
+* **Color Style:** Choose between Material 3 or "eclipx" color.
+* **YouTube Music integration**: Integrate with YouTube Music as an online music provider, with sign-in support.
+* **Last.fm integration**: scrobbling for the nerds out there
+* **Highly Configurable:** Drag-and-drop to reorder player bar actions, context menu items, and sidebar navigation links. Customize text scales, background blur, and more.
+* And more...
 
 ### Platform Integrations
-*   **Android:** Comes with a custom-built Kotlin Home Screen Widget, showing the current playing track.
-*   **Desktop (Linux/Windows):** Custom Windows controls (CSD), system tray integration, single-instance locking, translucent window backgrounds (acrylic blur), and Discord Rich Presence.
-*   **Scrobbling:** Integrated Last.fm scrobbling support.
+
+* **Android:** Comes with a custom-built Kotlin Home Screen Widget, showing the current playing track.
+* **Desktop (Linux/Windows):** Custom Windows controls (CSD), system tray integration, single-instance locking, translucent window backgrounds (acrylic blur), and Discord Rich Presence.
+* **Scrobbling:** Integrated Last.fm scrobbling support.
 
 ### Playback engine
 
-Audio is now decoded and played by **`fouca`**, a pure-Rust engine (`symphonia` + `cpal` + `rubato` + `lofty`) that lives in [`rust/fouca/`](rust/fouca) and is exposed to Dart through `flutter_rust_bridge`, in favor of `just_audio`. It is the **only** playback engine now.
+Audio is now decoded and played by `fouca`, a pure-Rust engine (`symphonia` + `cpal` + `rubato` + `lofty`) that lives in [`rust/fouca/`](rust/fouca) and is exposed to Dart through `flutter_rust_bridge`, in favor of `just_audio`. It is the **only** playback engine now.
 `fouca` also resolves YouTube streams with its native InnerTube client now, replacing `yt-dlp`.
 
 > **The native library must be built before the app can play anything.** A bundle without `libfouca.so` / `fouca.dll` starts fine and then fails on the first track. See [Building from source](#building-from-source).
@@ -157,4 +157,13 @@ each.
 
 ## 📄 License
 
-This project is licensed under the GNU General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the GNU General Public License v3.0 - see [LICENSE](LICENSE) for details.
+
+## Credits
+
+- [Mochy Desktop](https://github.com/ryukeicii/Mochy-Desktop): for the rust audio engine and innertube as references and as a base for `fouca` audio engine
+- [Mochy Music](https://github.com/realidkroo/Mochy-Music): for features inspiration and references for rust reimplementations
+`(These are my goat)`
+- [Symphony](https://github.com/pdeljanov/Symphonia), [Rubato](https://github.com/HEnquist/rubato/) and [cpal](https://github.com/RustAudio/cpal): audio decoding, resampling and playback
+- [lofty](https://github.com/Serial-ATA/lofty-rs): read song's metadata
+- [DSEE HX RE](https://github.com/x1aoqv/DSEE_HX_RE): the original reverse-engineered DSEE HX implementation 

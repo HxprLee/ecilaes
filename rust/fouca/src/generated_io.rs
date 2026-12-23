@@ -3326,6 +3326,7 @@ impl SseDecode for crate::api::EngineStats {
         let mut var_sourceSampleRate = <u32>::sse_decode(deserializer);
         let mut var_sourceChannels = <u16>::sse_decode(deserializer);
         let mut var_bitrateKbps = <Option<u32>>::sse_decode(deserializer);
+        let mut var_fileSizeBytes = <Option<u64>>::sse_decode(deserializer);
         let mut var_outputSampleRate = <u32>::sse_decode(deserializer);
         let mut var_outputChannels = <u16>::sse_decode(deserializer);
         let mut var_deviceName = <Option<String>>::sse_decode(deserializer);
@@ -3340,6 +3341,7 @@ impl SseDecode for crate::api::EngineStats {
             source_sample_rate: var_sourceSampleRate,
             source_channels: var_sourceChannels,
             bitrate_kbps: var_bitrateKbps,
+            file_size_bytes: var_fileSizeBytes,
             output_sample_rate: var_outputSampleRate,
             output_channels: var_outputChannels,
             device_name: var_deviceName,
@@ -3991,6 +3993,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::EngineStats {
             self.source_sample_rate.into_into_dart().into_dart(),
             self.source_channels.into_into_dart().into_dart(),
             self.bitrate_kbps.into_into_dart().into_dart(),
+            self.file_size_bytes.into_into_dart().into_dart(),
             self.output_sample_rate.into_into_dart().into_dart(),
             self.output_channels.into_into_dart().into_dart(),
             self.device_name.into_into_dart().into_dart(),
@@ -4198,6 +4201,7 @@ impl SseEncode for crate::api::EngineStats {
         <u32>::sse_encode(self.source_sample_rate, serializer);
         <u16>::sse_encode(self.source_channels, serializer);
         <Option<u32>>::sse_encode(self.bitrate_kbps, serializer);
+        <Option<u64>>::sse_encode(self.file_size_bytes, serializer);
         <u32>::sse_encode(self.output_sample_rate, serializer);
         <u16>::sse_encode(self.output_channels, serializer);
         <Option<String>>::sse_encode(self.device_name, serializer);

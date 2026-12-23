@@ -2451,7 +2451,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   EngineStats dco_decode_engine_stats(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13) throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14) throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return EngineStats(
       container: dco_decode_opt_String(arr[0]),
       codec: dco_decode_opt_String(arr[1]),
@@ -2459,13 +2459,14 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       sourceSampleRate: dco_decode_u_32(arr[3]),
       sourceChannels: dco_decode_u_16(arr[4]),
       bitrateKbps: dco_decode_opt_box_autoadd_u_32(arr[5]),
-      outputSampleRate: dco_decode_u_32(arr[6]),
-      outputChannels: dco_decode_u_16(arr[7]),
-      deviceName: dco_decode_opt_String(arr[8]),
-      sampleFormat: dco_decode_opt_String(arr[9]),
-      ringMs: dco_decode_u_32(arr[10]),
-      trackGainDb: dco_decode_f_32(arr[11]),
-      dsp: dco_decode_dsp_settings(arr[12]),
+      fileSizeBytes: dco_decode_opt_box_autoadd_u_64(arr[6]),
+      outputSampleRate: dco_decode_u_32(arr[7]),
+      outputChannels: dco_decode_u_16(arr[8]),
+      deviceName: dco_decode_opt_String(arr[9]),
+      sampleFormat: dco_decode_opt_String(arr[10]),
+      ringMs: dco_decode_u_32(arr[11]),
+      trackGainDb: dco_decode_f_32(arr[12]),
+      dsp: dco_decode_dsp_settings(arr[13]),
     );
   }
 
@@ -2876,6 +2877,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     var var_sourceSampleRate = sse_decode_u_32(deserializer);
     var var_sourceChannels = sse_decode_u_16(deserializer);
     var var_bitrateKbps = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_fileSizeBytes = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_outputSampleRate = sse_decode_u_32(deserializer);
     var var_outputChannels = sse_decode_u_16(deserializer);
     var var_deviceName = sse_decode_opt_String(deserializer);
@@ -2890,6 +2892,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
       sourceSampleRate: var_sourceSampleRate,
       sourceChannels: var_sourceChannels,
       bitrateKbps: var_bitrateKbps,
+      fileSizeBytes: var_fileSizeBytes,
       outputSampleRate: var_outputSampleRate,
       outputChannels: var_outputChannels,
       deviceName: var_deviceName,
@@ -3374,6 +3377,7 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
     sse_encode_u_32(self.sourceSampleRate, serializer);
     sse_encode_u_16(self.sourceChannels, serializer);
     sse_encode_opt_box_autoadd_u_32(self.bitrateKbps, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.fileSizeBytes, serializer);
     sse_encode_u_32(self.outputSampleRate, serializer);
     sse_encode_u_16(self.outputChannels, serializer);
     sse_encode_opt_String(self.deviceName, serializer);
