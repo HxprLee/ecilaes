@@ -24,7 +24,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
         return 'https://cdn.example/${song.title}.jpg';
       },
-      streamingArtwork: (_) => null,
+      streamingArtwork: (_) async => null,
     );
 
     final results = await Future.wait([
@@ -46,7 +46,7 @@ void main() {
         looked.add(song.title);
         return 'https://cdn.example/${song.title}.jpg';
       },
-      streamingArtwork: (_) => null,
+      streamingArtwork: (_) async => null,
     );
 
     await resolver.resolve(faerie);
@@ -67,7 +67,7 @@ void main() {
         lookups++;
         return null;
       },
-      streamingArtwork: (_) => null,
+      streamingArtwork: (_) async => null,
       negativeTtl: const Duration(milliseconds: 40),
     );
 
@@ -85,7 +85,7 @@ void main() {
   });
 
   test(
-    'streaming artwork answers synchronously and skips local lookup',
+    'streaming artwork resolves from provider and skips local lookup',
     () async {
       var localLookups = 0;
       final resolver = DiscordArtworkResolver.withResolvers(
@@ -93,19 +93,20 @@ void main() {
           localLookups++;
           return null;
         },
-        streamingArtwork: (song) =>
-            'https://i.ytimg.com/vi/${song.streamingId}/hqdefault.jpg',
+        streamingArtwork: (song) async =>
+            'https://yt3.googleusercontent.com/art=s600?vid=${song.streamingId}',
       );
       final stream = Song(path: 'yt:abc123', title: 'Stream', artist: 'Artist');
 
-      expect(
-        resolver.artworkFor(stream),
-        'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
-      );
-      expect(resolver.isResolved(stream), isTrue);
+      expect(resolver.artworkFor(stream), isNull);
+      expect(resolver.isResolved(stream), isFalse);
       expect(
         await resolver.resolve(stream),
-        'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+        'https://yt3.googleusercontent.com/art=s600?vid=abc123',
+      );
+      expect(
+        resolver.artworkFor(stream),
+        'https://yt3.googleusercontent.com/art=s600?vid=abc123',
       );
       expect(localLookups, 0);
     },
@@ -115,9 +116,11 @@ void main() {
     var attempts = 0;
     final resolver = DiscordArtworkResolver.withResolvers(
       localArtwork: (_) async => null,
-      streamingArtwork: (_) {
+      streamingArtwork: (_) async {
         attempts++;
-        return attempts == 1 ? null : 'https://i.ytimg.com/vi/abc123/hq.jpg';
+        return attempts == 1
+            ? null
+            : 'https://yt3.googleusercontent.com/art=s600?vid=abc123';
       },
     );
     final stream = Song(path: 'yt:abc123', title: 'Stream', artist: 'Artist');
@@ -125,9 +128,10 @@ void main() {
     expect(resolver.artworkFor(stream), isNull);
     expect(resolver.isResolved(stream), isFalse);
 
+    expect(await resolver.resolve(stream), isNull);
     expect(
       await resolver.resolve(stream),
-      'https://i.ytimg.com/vi/abc123/hq.jpg',
+      'https://yt3.googleusercontent.com/art=s600?vid=abc123',
     );
     expect(attempts, 2);
   });
@@ -140,7 +144,7 @@ void main() {
         if (attempts == 1) throw StateError('network down');
         return 'https://cdn.example/retry.jpg';
       },
-      streamingArtwork: (_) => null,
+      streamingArtwork: (_) async => null,
     );
 
     expect(await resolver.resolve(faerie), isNull);

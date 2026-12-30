@@ -38,6 +38,13 @@ final GlobalKey<NavigatorState> rootNavigatorKey =
 final GoRouter router = GoRouter(
   navigatorKey: rootNavigatorKey,
   initialLocation: AppRoutes.home,
+  redirect: (context, state) {
+    final location = state.uri.toString();
+    if (location == '/youtube' || location.startsWith('/youtube/')) {
+      return '${AppRoutes.youtubeMusic}${location.substring('/youtube'.length)}';
+    }
+    return null;
+  },
   routes: [
     ShellRoute(
       builder: (context, state, child) {

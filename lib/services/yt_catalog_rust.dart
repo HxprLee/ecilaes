@@ -70,6 +70,67 @@ class YtCatalogRust {
     return value is Map ? Map<String, dynamic>.from(value) : <String, dynamic>{};
   }
 
+  /// Fetches one continuation page of search results, returning the raw
+  /// items and the token for the following page.
+  Future<({List<Map<String, dynamic>> items, String? continuation})> searchPage(
+    String query, {
+    SearchFilterType? filter,
+  }) async {
+    await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        final decoded = jsonDecode(await _bridge.searchPage(
+          query: query,
+          filter: filter?.name,
+        ));
+        final page = decoded is Map
+            ? Map<String, dynamic>.from(decoded)
+            : <String, dynamic>{};
+        return (
+          items: _items(page['items']),
+          continuation: page['continuation']?.toString(),
+        );
+      } catch (e) {
+        debugPrint('YtCatalogRust searchPage error: $e');
+      }
+    }
+    return (items: <Map<String, dynamic>>[], continuation: null);
+  }
+
+  /// Fetches one continuation page of a search using the token returned by
+  /// [searchPage] or a previous [searchContinuation] call.
+  ///
+  /// Returns an empty item list when the Rust catalog flag is off.
+  Future<({List<Map<String, dynamic>> items, String? continuation})>
+      searchContinuation(String token, {SearchFilterType? filter}) async {
+    if (!settingsSignal.useRustYtCatalog.value) {
+      return (items: <Map<String, dynamic>>[], continuation: null);
+    }
+    await init();
+    try {
+      final decoded = jsonDecode(await _bridge.searchContinuation(
+        token: token,
+        filter: filter?.name,
+      ));
+      final page = decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{};
+      return (
+        items: _items(page['items']),
+        continuation: page['continuation']?.toString(),
+      );
+    } catch (e) {
+      debugPrint('YtCatalogRust searchContinuation error: $e');
+      return (items: <Map<String, dynamic>>[], continuation: null);
+    }
+  }
+
+  List<Map<String, dynamic>> _items(dynamic raw) => raw is List
+      ? raw
+          .map((e) => e is Map ? Map<String, dynamic>.from(e) : <String, dynamic>{})
+          .toList()
+      : <Map<String, dynamic>>[];
+
   Future<List<Map<String, dynamic>>> search(
     String query, {
     SearchFilterType? filter,
@@ -127,6 +188,14 @@ class YtCatalogRust {
         videoId: videoId,
         limit: limit,
         radio: false,
+        shuffle: false,
+      ));
+
+  Future<Map<String, dynamic>> getRadio(String videoId, {int limit = 51}) async =>
+      _decodeMap(await _bridge.watchPlaylist(
+        videoId: videoId,
+        limit: limit,
+        radio: true,
         shuffle: false,
       ));
 

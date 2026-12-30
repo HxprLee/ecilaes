@@ -561,6 +561,27 @@ class YtCatalogBridge {
     ignoreSpelling: ignoreSpelling,
   );
 
+  Future<String> searchPage({
+    required String query,
+    String? filter,
+    String? scope,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeSearchPage(
+    that: this,
+    query: query,
+    filter: filter,
+    scope: scope,
+  );
+
+  /// Fetches one continuation page of a search.
+  Future<String> searchContinuation({
+    required String token,
+    String? filter,
+  }) => FoucaCore.instance.api.crateApiYtCatalogBridgeSearchContinuation(
+    that: this,
+    token: token,
+    filter: filter,
+  );
+
   /// Switches the shared client's auth mode (visitor, browser cookie,
   /// OAuth bearer, OAuth client with refresh, or MAC).
   ///

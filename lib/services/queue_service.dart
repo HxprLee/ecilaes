@@ -82,6 +82,13 @@ class QueueService {
         _ytSongsCache = Map<String, String>.from(
           jsonDecode(content) as Map<String, dynamic>,
         );
+        // Drop entries cached without artwork by the old radio parser so
+        // resolveSong falls through to fresh metadata instead of reusing them.
+        _ytSongsCache.removeWhere((_, json) {
+          final decoded = jsonDecode(json) as Map<String, dynamic>;
+          return decoded['thumbnailUrl'] == null ||
+              (decoded['thumbnailUrl'] as String).isEmpty;
+        });
       }
     } catch (_) {}
   }
@@ -127,8 +134,6 @@ class QueueService {
   /// Returns all cached YouTube song JSON values.
   Iterable<String> getAllCachedYtSongs() => _ytSongsCache.values;
 
-  String? getRadioSeed() => _model.radioSeed;
-  List<String> getRecentRadioSeeds() => List<String>.from(_model.recentRadioSeeds);
 
   void dispose() {
     _controller.close();

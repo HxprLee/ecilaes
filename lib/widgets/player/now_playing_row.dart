@@ -202,9 +202,9 @@ class _Artwork extends StatelessWidget {
       color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.3),
       size: size * 0.5,
     );
-    if (!song.hasAlbumArt) return fallbackIcon;
     if (song.isYt) {
-      final url = youtubeDatasource.getSongArtworkUrl(song);
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isEmpty) return fallbackIcon;
       return Image.network(
         url,
         fit: BoxFit.cover,
@@ -213,6 +213,7 @@ class _Artwork extends StatelessWidget {
         errorBuilder: (_, _, _) => fallbackIcon,
       );
     }
+    if (!song.hasAlbumArt) return fallbackIcon;
     final known = audioSignal.songMap.value[song.path];
     if (known == null) {
       final cachedPath = AlbumArtCache().getArtPathSync(song.path);

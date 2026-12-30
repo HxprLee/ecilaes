@@ -42,7 +42,6 @@ abstract class AppRoutes {
   /// Canonical path for the YouTube Music provider home tab. Dynamic per
   /// provider: `<source.name>` (e.g. `/youtubeMusic`).
   static const String youtubeMusic = '/youtubeMusic';
-  static const String streamingHome = '/streaming';
 
   // Back-compat: legacy path still resolves to the YouTube Music screen.
   static const String youtube = youtubeMusic;

@@ -107,8 +107,6 @@ class QueueSignal {
     List<String>? order,
     int? index,
     List<String>? hist,
-    String? radioSeed,
-    List<String>? recentRadioSeeds,
     bool? isShuffleEnabled,
     List<int>? shuffleOrder,
   }) {
@@ -116,8 +114,6 @@ class QueueSignal {
       playbackOrder: order,
       currentIndex: index,
       history: hist,
-      radioSeed: radioSeed,
-      recentRadioSeeds: recentRadioSeeds,
       isShuffleEnabled: isShuffleEnabled,
       shuffleOrder: shuffleOrder,
     );
@@ -518,21 +514,6 @@ class QueueSignal {
         index: 0,
       );
     }
-  }
-
-  /// Update the radio seed. Called when radio mode starts so it survives restarts.
-  void updateRadioSeed(String videoId) {
-    final recent = List<String>.from(_service.getRecentRadioSeeds());
-    recent.remove(videoId);
-    recent.insert(0, videoId);
-    // Keep only the 5 most recent seeds.
-    if (recent.length > 5) recent.removeLast();
-    _commit(radioSeed: videoId, recentRadioSeeds: recent);
-  }
-
-  /// Clear the radio seed. Called when radio mode stops.
-  void clearRadioSeed() {
-    _commit(radioSeed: null);
   }
 
   /// Mirror the handler's canonical state into the signal. The handler

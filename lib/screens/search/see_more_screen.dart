@@ -15,12 +15,12 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'package:material_ui/material_ui.dart';
+import '../../router/routes.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../signals/audio_signal.dart';
 import '../../services/youtube_datasource.dart';
 import '../../utils/navigation.dart';
 import '../../widgets/components/sliver_page_header.dart';
-import '../../models/song.dart';
 import '../../widgets/components/empty_sliver.dart';
 import '../../widgets/components/loading_sliver.dart';
 
@@ -39,6 +39,12 @@ class SeeMoreScreen extends StatefulWidget {
 }
 
 class _SeeMoreScreenState extends State<SeeMoreScreen> {
+  static const _exploreKeys = {
+    'new_releases',
+    'new_videos',
+    'top_songs',
+  };
+
   List<Map<String, dynamic>>? _items;
   bool _isLoading = true;
   String? _error;
@@ -52,34 +58,42 @@ class _SeeMoreScreenState extends State<SeeMoreScreen> {
   Future<void> _load() async {
     setState(() => _isLoading = true);
 
-    // The YouTube Music home screen uses getHomeSections(), not getExplore().
-    // Use the same source to avoid key mismatches.
-    List<Map<String, dynamic>>? sections;
-    try {
-      sections = await youtubeDatasource.getHomeSections();
-    } catch (_) {}
-
-    if (!mounted) return;
-
     List<Map<String, dynamic>>? items;
-    if (sections != null) {
-      for (final section in sections) {
-        if (section['title'] == widget.title) {
-          items = (section['items'] as List?)?.cast<Map<String, dynamic>>();
+    if (_exploreKeys.contains(widget.sectionKey)) {
+      // Home and Explore screens prepend these sections from getExplore(),
+      // so they do not exist in getHomeSections().
+      try {
+        final explore = await youtubeDatasource.getExplore();
+        final raw = explore[widget.sectionKey];
+        final list = raw is Map ? raw['items'] : raw;
+        if (list is List) {
+          items = list.whereType<Map>().map(Map<String, dynamic>.from).toList();
+        }
+      } catch (_) {}
+    } else {
+      try {
+        final sections = await youtubeDatasource.getHomeSections();
+        for (final section in sections) {
+          final keyMatches = section['sectionKey'] == widget.sectionKey;
+          final titleMatches = section['title'] == widget.title;
+          if (!keyMatches && !titleMatches) continue;
+          items = (section['items'] as List?)
+              ?.whereType<Map>()
+              .map(Map<String, dynamic>.from)
+              .toList();
           break;
         }
-      }
+      } catch (_) {}
     }
 
-    if (mounted) {
-      setState(() {
-        _items = items ?? [];
-        _isLoading = false;
-        if (items == null) {
-          _error = 'Section not found.';
-        }
-      });
-    }
+    if (!mounted) return;
+    setState(() {
+      _items = items ?? [];
+      _isLoading = false;
+      if (items == null) {
+        _error = 'Section not found.';
+      }
+    });
   }
 
   @override
@@ -126,13 +140,25 @@ class _SeeMoreScreenState extends State<SeeMoreScreen> {
 
   Widget _buildCard(BuildContext context, Map<String, dynamic> item) {
     final titleText = item['title'] ?? item['name'] ?? 'Unknown';
+    final isVideo = widget.sectionKey == 'new_videos' || item['resultType'] == 'video';
     final thumbnails = item['thumbnails'];
     String thumbnailUrl = '';
     if (thumbnails is List && thumbnails.isNotEmpty) {
-      thumbnailUrl = thumbnails.last['url']?.toString() ?? '';
-      if (thumbnailUrl.startsWith('//')) thumbnailUrl = 'https:$thumbnailUrl';
+      for (var i = thumbnails.length - 1; i >= 0; i--) {
+        final url = youtubeDatasource.transformThumbnail(
+          thumbnails[i]['url']?.toString() ?? '',
+          isYtVideo: isVideo,
+        );
+        if (url.isNotEmpty) {
+          thumbnailUrl = url;
+          break;
+        }
+      }
     } else if (item['thumbnailUrl'] != null && item['thumbnailUrl'].toString().isNotEmpty) {
-      thumbnailUrl = item['thumbnailUrl'].toString();
+      thumbnailUrl = youtubeDatasource.transformThumbnail(
+        item['thumbnailUrl'].toString(),
+        isYtVideo: isVideo,
+      );
     }
 
     final artists = item['artists'];
@@ -188,27 +214,36 @@ class _SeeMoreScreenState extends State<SeeMoreScreen> {
   }
 
   void _onTap(BuildContext context, Map<String, dynamic> item, String titleText, String thumbnailUrl) {
-    if (item['videoId'] != null) {
-      final song = Song(
-        path: 'yt:${item['videoId']}',
-        title: titleText,
-        artist: item['artists'] is List
-            ? (item['artists'] as List).map((a) => (a is Map) ? a['name'] ?? '' : '').join(', ')
-            : '',
-        hasAlbumArt: true,
-      );
-      audioSignal.playSong(song);
+    final videoId = item['videoId']?.toString() ?? '';
+    final isVideo = widget.sectionKey == 'new_videos' || item['resultType'] == 'video';
+    if (videoId.isNotEmpty) {
+      final song = youtubeDatasource.mapToSong({
+        ...item,
+        'title': titleText,
+        'videoId': videoId,
+        'thumbnails': thumbnailUrl.isNotEmpty ? [{'url': thumbnailUrl}] : null,
+        'resultType': isVideo ? 'video' : item['resultType'],
+      });
+      if (song != null) audioSignal.playSong(song);
     } else if (item['browseId'] != null) {
-      if (item['type'] == 'Album') {
+      final browseId = item['browseId'].toString();
+      if (item['type'] == 'Album' || browseId.startsWith('MPRE')) {
         navigatePush(
           context,
-          '/youtube/album/${Uri.encodeComponent(item['browseId'])}',
+          '${AppRoutes.youtubeMusic}/album/${Uri.encodeComponent(browseId)}',
           extra: {'title': titleText, 'thumbnailUrl': thumbnailUrl},
         );
-      } else {
+      } else if (browseId.startsWith('UC') || browseId.startsWith('MPLA')) {
         navigatePush(
           context,
-          '/youtube/playlist/${Uri.encodeComponent(item['browseId'])}',
+          '${AppRoutes.youtubeMusic}/artist/${Uri.encodeComponent(browseId)}',
+          extra: {'name': titleText, 'thumbnailUrl': thumbnailUrl},
+        );
+      } else {
+        final playlistId = browseId.startsWith('VL') ? browseId.substring(2) : browseId;
+        navigatePush(
+          context,
+          '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(playlistId)}',
           extra: {'title': titleText, 'thumbnailUrl': thumbnailUrl},
         );
       }

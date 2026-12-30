@@ -23,6 +23,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 import 'youtube_datasource.dart';
 import 'song_cache.dart';
+import '../models/song.dart';
 import '../models/song_extensions.dart';
 
 class _LruCache<K, V> {
@@ -104,7 +105,7 @@ class AlbumArtCache {
   }
 
   /// Get album art file for a song (from memory / disk / network / extraction)
-  Future<File?> getArt(String songPath) async {
+  Future<File?> getArt(String songPath, {Song? song}) async {
     await init();
 
     // Check if already loading
@@ -112,7 +113,7 @@ class AlbumArtCache {
       return _pendingLoads[songPath];
     }
 
-    final loadFuture = _loadArt(songPath);
+    final loadFuture = _loadArt(songPath, song: song);
     _pendingLoads[songPath] = loadFuture;
 
     try {
@@ -123,7 +124,7 @@ class AlbumArtCache {
   }
 
   /// Load art from disk or extract from audio file
-  Future<File?> _loadArt(String songPath) async {
+  Future<File?> _loadArt(String songPath, {Song? song}) async {
     // Memory cache for decoded bytes
     final cached = _memoryCache.get(songPath);
     if (cached != null) {
@@ -144,7 +145,7 @@ class AlbumArtCache {
     }
 
     // Extract or download bytes
-    final bytes = await _extractArtBytes(songPath);
+    final bytes = await _extractArtBytes(songPath, song: song);
     if (bytes != null) {
       _memoryCache.put(songPath, bytes);
       await _saveArtToDisk(songPath, bytes);
@@ -155,10 +156,12 @@ class AlbumArtCache {
   }
 
   /// Get art file URI for MPRIS (returns file path, not bytes)
-  Future<Uri?> getArtUri(String songPath) async {
+  Future<Uri?> getArtUri(String songPath, {Song? song}) async {
     if (songPath.isYt) {
-      final videoId = songPath.streamingId;
-      return Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
+      final url = song != null
+          ? await youtubeDatasource.getSongArtworkUrl(song)
+          : await youtubeDatasource.getArtworkUrl(songPath.streamingId);
+      return url.isEmpty ? null : Uri.parse(url);
     }
 
     await init();
@@ -169,7 +172,7 @@ class AlbumArtCache {
       return artFile.uri;
     }
 
-    final bytes = await _extractArtBytes(songPath);
+    final bytes = await _extractArtBytes(songPath, song: song);
     if (bytes != null) {
       _memoryCache.put(songPath, bytes);
       await _saveArtToDisk(songPath, bytes);
@@ -181,12 +184,13 @@ class AlbumArtCache {
 
   /// Extract art bytes from a song file or download YouTube thumbnail.
   /// Used by both getArt and getArtUri. Returns null if no art found.
-  Future<Uint8List?> _extractArtBytes(String songPath) async {
+  Future<Uint8List?> _extractArtBytes(String songPath, {Song? song}) async {
     // YouTube paths - download thumbnail
     if (songPath.isYt) {
       try {
-        final videoId = songPath.streamingId;
-        final url = youtubeDatasource.getArtworkUrl(videoId);
+        final url = song != null
+            ? await youtubeDatasource.getSongArtworkUrl(song)
+            : await youtubeDatasource.getArtworkUrl(songPath.streamingId);
         if (url.isEmpty) return null;
 
         final response = await http

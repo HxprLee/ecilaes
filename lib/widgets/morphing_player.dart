@@ -1728,7 +1728,7 @@ class _MorphingPlayerState extends State<MorphingPlayer>
   ) {
     final isYoutube = currentSong?.isYt ?? false;
     final ytThumbnailUrl = isYoutube
-        ? youtubeDatasource.getSongArtworkUrl(currentSong!)
+        ? youtubeDatasource.getCachedSongArtworkUrl(currentSong!)
         : null;
 
     return IgnorePointer(
@@ -1803,19 +1803,27 @@ class _MorphingPlayerState extends State<MorphingPlayer>
                       lerpDouble(50, 8, value)!,
                     ),
                     child: isYoutube
-                        ? Image.network(
-                            ytThumbnailUrl!,
-                            fit: BoxFit.cover,
-                            cacheWidth: 400,
-                            cacheHeight: 400,
-                            errorBuilder: (c, e, s) => Container(
-                              color: Colors.grey[800],
-                              child: Icon(
-                                Icons.music_note,
-                                color: Theme.of(context).colorScheme.onSurface,
-                              ),
-                            ),
-                          )
+                        ? (ytThumbnailUrl == null || ytThumbnailUrl.isEmpty)
+                            ? Container(
+                                color: Colors.grey[800],
+                                child: Icon(
+                                  Icons.music_note,
+                                  color: Theme.of(context).colorScheme.onSurface,
+                                ),
+                              )
+                            : Image.network(
+                                ytThumbnailUrl,
+                                fit: BoxFit.cover,
+                                cacheWidth: 400,
+                                cacheHeight: 400,
+                                errorBuilder: (c, e, s) => Container(
+                                  color: Colors.grey[800],
+                                  child: Icon(
+                                    Icons.music_note,
+                                    color: Theme.of(context).colorScheme.onSurface,
+                                  ),
+                                ),
+                              )
                         : _currentAlbumArt != null
                         ? Image.file(
                             _currentAlbumArt!,
@@ -2585,11 +2593,13 @@ class _PlayerBackground extends StatelessWidget {
   }
 
   Widget _buildBackgroundImage(BuildContext context) {
-    final isYoutube = song.isYt;
-    if (isYoutube) {
-      final ytThumbnailUrl = youtubeDatasource.getSongArtworkUrl(song);
+    if (song.isYt) {
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isEmpty) {
+        return Container(color: Theme.of(context).colorScheme.surface);
+      }
       return Image.network(
-        ytThumbnailUrl,
+        url,
         fit: BoxFit.cover,
         cacheWidth: 256,
         cacheHeight: 256,

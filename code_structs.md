@@ -195,7 +195,7 @@ extension StringExt on String {
 | Field | Type | Notes |
 |---|---|---|
 | `allSongs` | `ListSignal<Song>` | Local library |
-| `ytRadioSongs` | `ListSignal<Song>` | Cached YTM radio/queue songs. `playSong` retains the supplied streaming song before radio startup and queue resolution; caching replaces stale entries and persists metadata through `QueueService` (`yt_songs_cache.json`). |
+| `ytRadioSongs` | `ListSignal<Song>` | Cached YTM radio/queue songs. `playSong` retains the supplied streaming song before radio startup and queue resolution; `ingestRadioBatchForHandler` dedups against seed/queue, replaces stale entries, stages into `radioPrefetchBatch`, and persists metadata through `QueueService` (`yt_songs_cache.json`). |
 | `streamingSongPaths` | `Computed<Set<String>>` | Union of all streaming paths |
 | `playlists`, `albums`, `artists` | `ListSignal<T>` | Local library |
 | `currentSong` | `Signal<Song?>` | Currently playing |
@@ -218,6 +218,13 @@ extension StringExt on String {
 | `currentMoodCategories` | `Computed<Map<String, dynamic>>` | Mood categories for current provider |
 | `isLoadingExplore` | `Signal<bool>` | |
 
+`searchSignal` keeps bounded in-memory LRU caches for `(query, filter)` search
+pages and suggestion queries, deduplicates concurrent identical searches, and
+fires immediately on filter switches (~250 ms debounce while typing). With
+`useRustYtCatalog` on, each cached page stores the continuation token from
+`YtCatalogRust.searchPage`, so `loadMoreYtResults()` appends one
+`searchContinuation` page instead of refetching from item zero.
+
 ### 3.3 `settingsSignal` streaming fields
 
 | Field | Type | Persistence key |
@@ -226,7 +233,7 @@ extension StringExt on String {
 | `defaultStreamingProvider` | `Signal<SongSource?>` | `defaultStreamingProvider` (name) |
 | `ytAuthCookie` | `Signal<String?>` | `ytAuthCookie` |
 | `ytUsername` | `Signal<String?>` | `ytUsername` |
-| `useRustYtCatalog` | `Signal<bool>` | `useRustYtCatalog` (A/B flag for the native catalog; default `false`) |
+| `useRustYtCatalog` | `Signal<bool>` | `useRustYtCatalog` (A/B flag for the native catalog; default `false`; when on, search/suggestions/detail/watch, radio (`getRadio`), plus `getExplore`/`getHomeSections` route through `YtCatalogRust`) |
 
 > The SoundCloud credential fields (`scEnabled`, `scAccessToken`, …) were
 > removed with the provider.
@@ -460,8 +467,10 @@ audio (one number, in dB). A cached track arrives through the *file*
 path, where the player answer is long gone, so the sidecar is what lets
 the engine undo that boost — without it the same track would play ~6 dB
 louder from the cache than it does while it is downloading. The sidecar is
-written by the Rust `CacheWriter`. `clearAudioCache` removes the whole
-`songs` directory, so the sidecars go with it.
+written by the Rust `CacheWriter` on both the direct and the fragment
+paths, carrying the value from the `StreamBuffer` so live and cached plays
+agree. `clearAudioCache` removes the whole `songs` directory, so the
+sidecars go with it.
 
 > The `songs/soundcloud/` folder may still exist on users' disks from
 > older versions. `clearAll` no longer touches it — a one-off cleanup is
@@ -571,7 +580,7 @@ there is none.
 | `stream.rs` | `StreamBuffer` (growing buffer, carries the failure reason and the track's loudness) + `StreamReader` (a blocking `MediaSource`) + the handle registry that carries a stream across the FFI boundary. |
 | `innertube.rs` | The native YouTube InnerTube client: client fingerprints, visitor data, the `player` call, the stream picker. Also the process-wide singleton (`innertube::shared()`). The picker always takes the **highest-bitrate** `audio/mp4` — the 48 kbps HE-AAC stream is decoded without SBR and loses everything above ~11 kHz. |
 | `innertube_auth.rs` | Auth modes matching `ytmusicapi_dart` (visitor, browser `SAPISIDHASH`, OAuth bearer, OAuth client with refresh, MAC), stored in `AuthState` on the shared client. |
-| `innertube_catalog.rs` | Typed DTOs (`YtItem`, `YtSection`, `YtPage`, `SearchFilter`), null-safe `nav`/`nav_path` helpers, continuation handling, and the full catalog endpoint methods on `InnerTube`. |
+| `innertube_catalog.rs` | Typed DTOs (`YtItem`, `YtSection`, `YtPage`, `SearchFilter`), null-safe `nav`/`nav_path` helpers, continuation handling, and the full catalog endpoint methods on `InnerTube`. `search_page` returns the first page with its continuation token so the UI paints without waiting for sequential continuation fills; `search_continuation` fetches one subsequent page at a time. |
 | `innertube_stream.rs` | Multi-client stream extraction with cipher/SABR/PO-token handling and signed URL validation. |
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |

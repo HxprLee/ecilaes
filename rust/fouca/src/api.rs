@@ -756,6 +756,36 @@ impl YtCatalogBridge {
         encode(items)
     }
 
+    /// Searches YouTube Music, returning only the first page and its
+    /// continuation token so the UI can paint without waiting for extra
+    /// continuation round trips.
+    pub async fn search_page(
+        &self,
+        query: String,
+        filter: Option<String>,
+        scope: Option<String>,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .search_page(&query, decode_filter(filter)?, scope.as_deref())
+                .await?,
+        )
+    }
+
+    /// Fetches one continuation page of a search using the token returned by
+    /// `search_page` or a previous `search_continuation`.
+    pub async fn search_continuation(
+        &self,
+        token: String,
+        filter: Option<String>,
+    ) -> Result<String, String> {
+        encode(
+            shared()
+                .search_continuation(&token, decode_filter(filter)?)
+                .await?,
+        )
+    }
+
     pub async fn suggestions(&self, query: String) -> Result<String, String> {
         encode(shared().get_search_suggestions(&query).await?)
     }

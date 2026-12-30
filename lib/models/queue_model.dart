@@ -36,13 +36,6 @@ class QueueModel {
   /// the file small.
   final List<String> history;
 
-  /// Radio seed videoId (without the `yt:` prefix). Persisted so the app can
-  /// offer to continue radio on restart.
-  final String? radioSeed;
-
-  /// Recent radio seed videoIds. Used for "radio from recent" without re-fetching.
-  final List<String> recentRadioSeeds;
-
   /// Whether shuffle mode is currently enabled. Drives whether [shuffleOrder]
   /// or [playbackOrder] is the active play sequence.
   final bool isShuffleEnabled;
@@ -57,8 +50,6 @@ class QueueModel {
     this.playbackOrder = const [],
     this.currentIndex = -1,
     this.history = const [],
-    this.radioSeed,
-    this.recentRadioSeeds = const [],
     this.isShuffleEnabled = false,
     this.shuffleOrder = const [],
   });
@@ -85,8 +76,6 @@ class QueueModel {
     List<String>? playbackOrder,
     int? currentIndex,
     List<String>? history,
-    String? radioSeed,
-    List<String>? recentRadioSeeds,
     bool? isShuffleEnabled,
     List<int>? shuffleOrder,
   }) {
@@ -94,8 +83,6 @@ class QueueModel {
       playbackOrder: playbackOrder ?? this.playbackOrder,
       currentIndex: currentIndex ?? this.currentIndex,
       history: history ?? this.history,
-      radioSeed: radioSeed ?? this.radioSeed,
-      recentRadioSeeds: recentRadioSeeds ?? this.recentRadioSeeds,
       isShuffleEnabled: isShuffleEnabled ?? this.isShuffleEnabled,
       shuffleOrder: shuffleOrder ?? this.shuffleOrder,
     );
@@ -106,8 +93,6 @@ class QueueModel {
       'playbackOrder': playbackOrder,
       'currentIndex': currentIndex,
       'history': history,
-      'radioSeed': radioSeed,
-      'recentRadioSeeds': recentRadioSeeds,
       'isShuffleEnabled': isShuffleEnabled,
       'shuffleOrder': shuffleOrder,
     };
@@ -121,11 +106,6 @@ class QueueModel {
           const [],
       currentIndex: json['currentIndex'] as int? ?? -1,
       history: (json['history'] as List<dynamic>?)
-              ?.map((e) => e as String)
-              .toList() ??
-          const [],
-      radioSeed: json['radioSeed'] as String?,
-      recentRadioSeeds: (json['recentRadioSeeds'] as List<dynamic>?)
               ?.map((e) => e as String)
               .toList() ??
           const [],

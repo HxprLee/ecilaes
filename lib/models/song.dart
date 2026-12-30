@@ -45,6 +45,9 @@ class Song {
   /// Cached streaming-provider artwork URL — set when the song is fetched from
   /// a streaming API (YouTube Music, etc.).
   final String? thumbnailUrl;
+  /// True when this yt: song is a YouTube video (not a YouTube Music track).
+  /// Videos use 16:9 YouTube thumbnails; music tracks use square YTM artwork.
+  final bool isYtVideo;
 
   Song({
     required this.path,
@@ -62,6 +65,7 @@ class Song {
     this.albumGainDb = 0.0,
     this.albumPeak = 1.0,
     this.thumbnailUrl,
+    this.isYtVideo = false,
   });
 
   /// Returns the streaming source for this song, derived from the path scheme.
@@ -116,6 +120,7 @@ class Song {
     double? albumGainDb,
     double? albumPeak,
     String? thumbnailUrl,
+    bool? isYtVideo,
   }) {
     return Song(
       path: path,
@@ -133,6 +138,7 @@ class Song {
       albumGainDb: albumGainDb ?? this.albumGainDb,
       albumPeak: albumPeak ?? this.albumPeak,
       thumbnailUrl: thumbnailUrl ?? this.thumbnailUrl,
+      isYtVideo: isYtVideo ?? this.isYtVideo,
     );
   }
 
@@ -153,6 +159,7 @@ class Song {
       'albumGainDb': albumGainDb,
       'albumPeak': albumPeak,
       // thumbnailUrl intentionally omitted — set at runtime from the datasource
+      'isYtVideo': isYtVideo,
     };
   }
 
@@ -176,6 +183,7 @@ class Song {
       trackPeak: (json['trackPeak'] as num?)?.toDouble() ?? 1.0,
       albumGainDb: (json['albumGainDb'] as num?)?.toDouble() ?? 0.0,
       albumPeak: (json['albumPeak'] as num?)?.toDouble() ?? 1.0,
+      isYtVideo: json['isYtVideo'] as bool? ?? false,
     );
   }
 }

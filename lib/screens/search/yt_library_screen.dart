@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'package:material_ui/material_ui.dart';
+import '../../../router/routes.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../signals/audio_signal.dart';
@@ -191,7 +192,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         if (widget.type == YTLibraryType.artists) {
                           navigatePush(
                             context,
-                            '/youtube/artist/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/artist/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'name': itemTitle,
                               'thumbnailUrl': thumbnailUrl,
@@ -200,7 +201,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         } else if (widget.type == YTLibraryType.albums) {
                           navigatePush(
                             context,
-                            '/youtube/album/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/album/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'title': itemTitle,
                               'thumbnailUrl': thumbnailUrl,
@@ -209,7 +210,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         } else {
                           navigatePush(
                             context,
-                            '/youtube/playlist/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'title': itemTitle,
                               'thumbnailUrl': thumbnailUrl,
@@ -284,7 +285,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         if (widget.type == YTLibraryType.artists) {
                           navigatePush(
                             context,
-                            '/youtube/artist/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/artist/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'name': itemTitle,
                               'thumbnailUrl': thumbnailUrl,
@@ -293,7 +294,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         } else if (widget.type == YTLibraryType.albums) {
                           navigatePush(
                             context,
-                            '/youtube/album/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/album/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'title': itemTitle,
                               'thumbnailUrl': thumbnailUrl,
@@ -302,7 +303,7 @@ class _YtLibraryScreenState extends State<YtLibraryScreen> {
                         } else {
                           navigatePush(
                             context,
-                            '/youtube/playlist/${Uri.encodeComponent(browseId)}',
+                            '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(browseId)}',
                             extra: {
                               'title': itemTitle,
                               'thumbnailUrl': thumbnailUrl,

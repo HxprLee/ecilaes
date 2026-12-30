@@ -69,9 +69,9 @@ String pageTitleFor(String route) {
   if (route == AppRoutes.albums) return 'Albums';
   if (route == AppRoutes.artists) return 'Artists';
   if (route == AppRoutes.youtube) return 'YouTube Music';
-  if (route.startsWith('/youtube/album')) return 'Album';
-  if (route.startsWith('/youtube/artist')) return 'Artist';
-  if (route.startsWith('/youtube/playlist')) return 'Playlist';
+  if (route.startsWith('${AppRoutes.youtubeMusic}/album')) return 'Album';
+  if (route.startsWith('${AppRoutes.youtubeMusic}/artist')) return 'Artist';
+  if (route.startsWith('${AppRoutes.youtubeMusic}/playlist')) return 'Playlist';
   if (route.startsWith('/albums/')) {
     final parts = route.split('/');
     if (parts.length >= 4) return Uri.decodeComponent(parts.last);

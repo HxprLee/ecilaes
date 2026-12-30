@@ -359,7 +359,7 @@ class _UpNextSection extends StatelessWidget {
         expanded: expanded,
         onToggle: onToggle,
         trailing: items.isNotEmpty
-            ? _ClearButton(label: 'Clear', onTap: () => q.queueSignal.clearUpNext())
+            ? _ClearButton(label: 'Clear', onTap: () => audioSignal.clearUpNext())
             : null,
         contentSlivers: items.isNotEmpty
             ? [
@@ -1151,10 +1151,9 @@ class _Artwork extends StatelessWidget {
       size: size * 0.5,
     );
 
-    if (!song.hasAlbumArt) return fallbackIcon;
-
     if (song.isStreaming) {
-      final url = youtubeDatasource.getSongArtworkUrl(song);
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isEmpty) return fallbackIcon;
       return Image.network(
         url,
         fit: BoxFit.cover,
@@ -1163,6 +1162,8 @@ class _Artwork extends StatelessWidget {
         errorBuilder: (_, _, _) => fallbackIcon,
       );
     }
+
+    if (!song.hasAlbumArt) return fallbackIcon;
 
     // For local songs, prefer the in-memory songMap's `hasAlbumArt` flag
     // (no I/O). Fall back to a synchronous AlbumArtCache lookup only when

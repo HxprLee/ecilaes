@@ -130,23 +130,23 @@ abstract class StreamingDatasource {
   Future<Map<String, dynamic>> getPlaylistDetail(String playlistId);
 
   /// Returns radio/similar songs for [videoId].
-  Future<List<Song>> getRadioSongs(String videoId, {int limit = 25});
+  Future<List<Song>> getRadioSongs(String videoId, {int limit = 51});
 
   // -------------------------------------------------------------------------
   // Artwork
   // -------------------------------------------------------------------------
 
   /// Returns the thumbnail URL for a raw [id].
-  String getArtworkUrl(String id);
+  Future<String> getArtworkUrl(String id);
 
   /// Returns the thumbnail URL for a [Song].
   /// Prefers [song.thumbnailUrl] if set; falls back to [getArtworkUrl].
-  String getSongArtworkUrl(Song song);
+  Future<String> getSongArtworkUrl(Song song);
 
   /// Transforms a raw thumbnail URL from an API response into a suitable size.
   /// YTM uses variable-resolution tokens that need expansion; other providers
   /// may pass through unchanged.
-  String transformThumbnail(String rawUrl);
+  String transformThumbnail(String rawUrl, {bool isYtVideo = false});
 
   /// Returns the canonical shareable web URL for [song].
   /// Returns an empty string if this source has no shareable URL.

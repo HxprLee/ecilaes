@@ -124,27 +124,27 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
        });
     }
 
-    if (exploreData.containsKey('trending') && exploreData['trending'] is Map) {
-       final trending = exploreData['trending'];
-       if (trending['items'] is List) {
-           newSections.add({
-             'title': 'Trending',
-             'sectionKey': 'trending',
-             'items': trending['items'],
-           });
-       }
+    final updatedSections = <Map<String, dynamic>>[...newSections];
+    if (sections.isNotEmpty) {
+      updatedSections.addAll(sections);
+    } else if (!isFromCache && _sections.isNotEmpty) {
+      // A failed fresh fetch returns [] — retain cached home sections
+      // while still refreshing Explore (new_releases) rows.
+      final seenKeys = {for (final s in updatedSections) s['sectionKey']};
+      updatedSections.addAll(_sections.where(
+        (s) => s['sectionKey'] is String && !seenKeys.contains(s['sectionKey']),
+      ));
     }
-
-    newSections.addAll(sections);
 
     setState(() {
       _moods.clear();
       _moods.addAll(newMoods);
-      _sections.clear();
-      _sections.addAll(newSections);
+      _sections
+        ..clear()
+        ..addAll(updatedSections);
       _homeSections
         ..clear()
-        ..addAll(newSections);
+        ..addAll(updatedSections);
       _isLoading = false;
     });
 
@@ -506,7 +506,13 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                   rawThumbnail = dItem['thumbnail']['url'];
                 }
 
-                final thumbnailUrl = _ds.transformThumbnail(rawThumbnail ?? '');
+                final isVideo = sectionKey == 'new_videos' ||
+                    dItem['resultType'] == 'video' ||
+                    dItem['category'] == 'videos';
+                final thumbnailUrl = _ds.transformThumbnail(
+                  rawThumbnail ?? '',
+                  isYtVideo: isVideo,
+                );
                 
                 final String itemTitle = dItem['title'] ?? dItem['name'] ?? 'Unknown';
                 
@@ -574,6 +580,7 @@ class _YoutubeMusicScreenState extends State<YoutubeMusicScreen> {
                         padding: const EdgeInsets.only(bottom: 8.0),
                         child: SongTile(
                           song: song,
+                          onTap: () => audioSignal.playSong(song),
                           trailing: IconButton(
                             icon: FaIcon(FontAwesomeIcons.ellipsisVertical, size: 16, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.38)),
                             onPressed: () => showSongMoreActionsSheet(context: context, song: song),

@@ -185,7 +185,7 @@ fn soft_clip(sample: f32) -> f32 {
 /// +8.7 dBFS and hard-clipped 0.034% of the samples — the distortion.
 ///
 /// Tidal reports ReplayGain instead, which is a gain to *apply*.
-fn track_gain_correction_db(loudness: Option<(f64, crate::stream::LoudnessMode)>) -> f32 {
+pub(crate) fn track_gain_correction_db(loudness: Option<(f64, crate::stream::LoudnessMode)>) -> f32 {
     use crate::stream::LoudnessMode;
     match loudness {
         Some((db, LoudnessMode::UndoAppliedBoost)) => -(db as f32),

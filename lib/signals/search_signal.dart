@@ -30,6 +30,23 @@ import 'settings_signal.dart';
 
 enum LocalSearchFilter { songs, playlists, albums, artists, folders }
 
+/// One cached `(query, filter)` search page set.
+class _YtSearchEntry {
+  List<Map<String, dynamic>> rawResults;
+  List<Song> songResults;
+  String? continuation;
+  bool hasMore;
+
+  _YtSearchEntry({
+    required this.rawResults,
+    required this.songResults,
+    this.continuation,
+    required this.hasMore,
+  });
+
+  int get loadedCount => rawResults.length;
+}
+
 class SearchSignal {
   static final SearchSignal _instance = SearchSignal._internal();
   factory SearchSignal() => _instance;
@@ -49,7 +66,6 @@ class SearchSignal {
   final ytSearchFilter = signal<SearchFilterType?>(SearchFilterType.songs);
   final isSearchingYoutube = signal<bool>(false);
   final hasMoreYtResults = signal<bool>(false);
-  int _ytSearchLoadedCount = 0;
 
   // Per-provider search results (SongSource → results).
   // ytBrowseResults above is equivalent to streamingBrowseResults[SongSource.youtubeMusic].
@@ -101,12 +117,123 @@ class SearchSignal {
   int _searchGeneration = 0;
   int _suggestionsGeneration = 0;
 
+  /// Bounded caches so switching back to a recent filter or suggestion is
+  /// instant, without holding unbounded query history in memory.
+  final _ytSearchCache = <String, _YtSearchEntry>{};
+  final _suggestionsCache = <String, List<String>>{};
+  final Map<String, Future<_YtSearchEntry?>> _inFlightSearches = {};
+  static const int _maxCachedSearches = 32;
+  static const int _maxCachedSuggestions = 50;
+
+  String _searchKey(String query, SearchFilterType? filter) =>
+      '${filter?.name ?? 'all'}\u0000${query.toLowerCase()}';
+
+  _YtSearchEntry? _cachedSearch(String key) {
+    final entry = _ytSearchCache.remove(key);
+    if (entry != null) _ytSearchCache[key] = entry;
+    return entry;
+  }
+
+  void _cacheSearch(String key, _YtSearchEntry entry) {
+    _ytSearchCache.remove(key);
+    _ytSearchCache[key] = entry;
+    while (_ytSearchCache.length > _maxCachedSearches) {
+      _ytSearchCache.remove(_ytSearchCache.keys.first);
+    }
+  }
+
+  void _cacheSuggestions(String key, List<String> suggestions) {
+    _suggestionsCache.remove(key);
+    _suggestionsCache[key] = suggestions;
+    while (_suggestionsCache.length > _maxCachedSuggestions) {
+      _suggestionsCache.remove(_suggestionsCache.keys.first);
+    }
+  }
+
+  void _showSearchEntry(_YtSearchEntry entry) {
+    hasMoreYtResults.value = entry.hasMore;
+    ytSearchResults.value = entry.rawResults;
+    youtubeSearchResults.value = entry.songResults;
+  }
+
   void dispose() {
     cancelSearches();
     for (final dispose in _effectDisposals) {
       dispose();
     }
     _effectDisposals.clear();
+  }
+
+  /// Fetches a `(query, filter)` first page, sharing an in-flight request
+  /// when the same key is asked for twice concurrently.
+  Future<_YtSearchEntry?> _fetchSearchEntry(
+    String query,
+    SearchFilterType? filter,
+  ) {
+    final key = _searchKey(query, filter);
+    final pending = _inFlightSearches[key];
+    if (pending != null) return pending;
+
+    final future = _requestSearchEntry(query, filter, key);
+    _inFlightSearches[key] = future;
+    return future.whenComplete(() => _inFlightSearches.remove(key));
+  }
+
+  Future<_YtSearchEntry?> _requestSearchEntry(
+    String query,
+    SearchFilterType? filter,
+    String key,
+  ) async {
+    try {
+      final List<Map<String, dynamic>> rawResults;
+      String? continuation;
+      if (settingsSignal.useRustYtCatalog.value) {
+        // A single request gets both the first page and its continuation
+        // token, so the UI paints without waiting for extra pages.
+        final page = await ytCatalogRust.searchPage(query, filter: filter);
+        rawResults = page.items;
+        continuation = page.continuation;
+      } else {
+        rawResults = await youtubeService.search(
+          query,
+          filter: filter,
+          limit: 20,
+        );
+      }
+      final songs = (filter == SearchFilterType.songs || filter == null)
+          ? rawResults.map(youtubeDatasource.mapToSong).whereType<Song>().toList()
+          : <Song>[];
+      final entry = _YtSearchEntry(
+        rawResults: rawResults,
+        songResults: songs,
+        continuation: continuation,
+        hasMore: rawResults.length >= 20 ||
+            (continuation != null && continuation.isNotEmpty),
+      );
+      _cacheSearch(key, entry);
+      return entry;
+    } catch (e) {
+      debugPrint('SearchSignal: YouTube search error: $e');
+      return null;
+    }
+  }
+
+  Future<void> _runSuggestions(String trimmedQuery, int gen) async {
+    final key = trimmedQuery.toLowerCase();
+    final cached = _suggestionsCache[key];
+    if (cached != null) {
+      if (gen == _suggestionsGeneration) searchSuggestions.value = cached;
+      return;
+    }
+    try {
+      final suggestions = await youtubeDatasource.getSearchSuggestions(
+        trimmedQuery,
+      );
+      _cacheSuggestions(key, suggestions);
+      if (gen == _suggestionsGeneration) searchSuggestions.value = suggestions;
+    } catch (e) {
+      debugPrint('Search suggestions error: $e');
+    }
   }
 
   void _initEffects() {
@@ -117,24 +244,20 @@ class SearchSignal {
         _suggestionsDebounce?.cancel();
         final gen = ++_suggestionsGeneration;
 
-        if (query.isEmpty) {
+        if (query.trim().isEmpty) {
           searchSuggestions.value = [];
+          return;
+        }
+
+        final cached = _suggestionsCache[query.trim().toLowerCase()];
+        if (cached != null) {
+          searchSuggestions.value = cached;
           return;
         }
 
         _suggestionsDebounce = Timer(
           const Duration(milliseconds: 300),
-          () async {
-            try {
-              final suggestions = await youtubeDatasource.getSearchSuggestions(
-                query.trim(),
-              );
-              if (gen != _suggestionsGeneration) return;
-              searchSuggestions.value = suggestions;
-            } catch (e) {
-              debugPrint('Search suggestions error: $e');
-            }
-          },
+          () => _runSuggestions(query.trim(), gen),
         );
       }),
     );
@@ -201,65 +324,71 @@ class SearchSignal {
     );
 
     // YouTube search effect
+    String? lastQuery;
+    SearchFilterType? lastFilter;
     _effectDisposals.add(
       effect(() {
         final query = searchQuery.value;
         final filter = ytSearchFilter.value;
         _searchDebounce?.cancel();
         final gen = ++_searchGeneration;
+        final trimmedQuery = query.trim();
 
-        if (query.isEmpty) {
+        if (trimmedQuery.isEmpty) {
           youtubeSearchResults.value = [];
           ytSearchResults.value = [];
-          _ytSearchLoadedCount = 0;
           hasMoreYtResults.value = false;
+          lastQuery = null;
+          lastFilter = null;
           return;
         }
 
-        _searchDebounce = Timer(const Duration(milliseconds: 700), () async {
-          try {
-            final trimmedQuery = query.trim();
-            if (trimmedQuery.isEmpty) return;
+        // A filter-only switch (or a submitted query) has nothing to
+        // debounce: fire immediately. Typing still waits for a short pause.
+        final queryChanged = trimmedQuery != lastQuery;
+        final delay = queryChanged && lastQuery != null && lastFilter == filter
+            ? const Duration(milliseconds: 250)
+            : Duration.zero;
+        lastQuery = trimmedQuery;
+        lastFilter = filter;
 
-            isSearchingYoutube.value = true;
-            debugPrint(
-              'SearchSignal: Debounced search for "$trimmedQuery" (filter: $filter) starting...',
-            );
-
-            _ytSearchLoadedCount = 0;
-            hasMoreYtResults.value = false;
-
-            final rawResults = await youtubeService.search(
-              trimmedQuery,
-              filter: filter,
-              limit: 20,
-            );
-
-            // A newer search superseded this one while we were awaiting.
-            if (gen != _searchGeneration) return;
-
-            _ytSearchLoadedCount = rawResults.length;
-            hasMoreYtResults.value = rawResults.length >= 20;
-            ytSearchResults.value = rawResults;
-
-            if (filter == SearchFilterType.songs || filter == null) {
-              youtubeSearchResults.value = rawResults
-                  .map(youtubeDatasource.mapToSong)
-                  .whereType<Song>()
-                  .toList();
-            } else {
-              youtubeSearchResults.value = [];
+        Future<void> run() async {
+          final key = _searchKey(trimmedQuery, filter);
+          final cached = _cachedSearch(key);
+          if (cached != null) {
+            // Stale-while-revalidate: show the cached page instantly, then
+            // refresh it quietly so a cached filter switch is never stale.
+            if (gen == _searchGeneration) {
+              _showSearchEntry(cached);
+              isSearchingYoutube.value = false;
             }
-
-            debugPrint(
-              'SearchSignal: Search results updated (${rawResults.length} items)',
-            );
-          } catch (e) {
-            debugPrint('SearchSignal: YouTube search error: $e');
-          } finally {
-            isSearchingYoutube.value = false;
+            final fresh = await _fetchSearchEntry(trimmedQuery, filter);
+            if (gen != _searchGeneration || fresh == null) return;
+            // Never replace a longer, already-paged entry with page one.
+            if (fresh.loadedCount >= cached.loadedCount) {
+              _showSearchEntry(fresh);
+            }
+            return;
           }
-        });
+
+          isSearchingYoutube.value = true;
+          try {
+            final entry = await _fetchSearchEntry(trimmedQuery, filter);
+            if (gen != _searchGeneration || entry == null) return;
+            _showSearchEntry(entry);
+            debugPrint(
+              'SearchSignal: Search results updated (${entry.rawResults.length} items)',
+            );
+          } finally {
+            if (gen == _searchGeneration) isSearchingYoutube.value = false;
+          }
+        }
+
+        if (delay == Duration.zero) {
+          unawaited(run());
+        } else {
+          _searchDebounce = Timer(delay, run);
+        }
       }),
     );
   }
@@ -270,36 +399,62 @@ class SearchSignal {
     if (query.isEmpty) return;
 
     final filter = ytSearchFilter.value;
-    final offset = _ytSearchLoadedCount;
+    final key = _searchKey(query, filter);
+    final entry = _cachedSearch(key);
+    if (entry == null || !entry.hasMore) return;
 
+    final gen = _searchGeneration;
     isSearchingYoutube.value = true;
     try {
-      final rawResults = await youtubeService.search(
-        query,
-        filter: filter,
-        limit: offset + 20,
-      );
+      List<Map<String, dynamic>> newItems;
+      String? nextContinuation;
+      if (settingsSignal.useRustYtCatalog.value) {
+        final token = entry.continuation;
+        if (token == null || token.isEmpty) {
+          entry.hasMore = false;
+          hasMoreYtResults.value = false;
+          return;
+        }
+        final page = await ytCatalogRust.searchContinuation(token, filter: filter);
+        if (gen != _searchGeneration) return;
+        newItems = page.items;
+        nextContinuation = page.continuation;
+      } else {
+        final rawResults = await youtubeService.search(
+          query,
+          filter: filter,
+          limit: entry.loadedCount + 20,
+        );
+        if (gen != _searchGeneration) return;
+        if (rawResults.length <= entry.loadedCount) {
+          entry.hasMore = false;
+          hasMoreYtResults.value = false;
+          return;
+        }
+        newItems = rawResults.skip(entry.loadedCount).toList();
+        nextContinuation = null;
+      }
 
-      if (rawResults.length <= offset) {
+      if (newItems.isEmpty) {
+        entry.hasMore = false;
         hasMoreYtResults.value = false;
         return;
       }
 
-      final newItems = rawResults.skip(offset).toList();
-      final currentYt = List<Map<String, dynamic>>.from(ytSearchResults.value);
-      currentYt.addAll(newItems);
-      ytSearchResults.value = currentYt;
+      entry.rawResults = List<Map<String, dynamic>>.from(entry.rawResults)
+        ..addAll(newItems);
+      ytSearchResults.value = entry.rawResults;
 
-      final currentSongs = List<Song>.from(youtubeSearchResults.value);
       if (filter == SearchFilterType.songs || filter == null) {
-        currentSongs.addAll(
-          newItems.map(youtubeDatasource.mapToSong).whereType<Song>(),
-        );
-        youtubeSearchResults.value = currentSongs;
+        entry.songResults = List<Song>.from(entry.songResults)
+          ..addAll(newItems.map(youtubeDatasource.mapToSong).whereType<Song>());
+        youtubeSearchResults.value = entry.songResults;
       }
 
-      _ytSearchLoadedCount = currentYt.length;
-      hasMoreYtResults.value = newItems.isNotEmpty;
+      entry.continuation = nextContinuation;
+      entry.hasMore = nextContinuation != null && nextContinuation.isNotEmpty;
+      hasMoreYtResults.value = entry.hasMore;
+      _cacheSearch(key, entry);
     } catch (e) {
       debugPrint('Error loading more YouTube search results: $e');
     } finally {

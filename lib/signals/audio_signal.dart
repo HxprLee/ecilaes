@@ -138,6 +138,7 @@ class AudioSignal {
   final isYtLibraryGridView = signal<bool>(true); // Default YT library to grid
   final currentPlaylist = signal<Playlist?>(null);
   final isRadioMode = signal<bool>(false);
+  int _radioGeneration = 0;
   final isScanning = signal<bool>(false);
   final scanProgress = signal<double>(0.0);
   final repeatMode = signal<AudioServiceRepeatMode>(
@@ -1140,15 +1141,10 @@ class AudioSignal {
       cacheRadioSongs([song]);
     }
 
-    // Auto-stop radio when a non-YouTube song starts playing.
-    if (!song.isYt && isRadioMode.value) {
-      stopRadio();
-    }
-
-    // Auto-start radio when a YouTube song is played (if not already in radio mode)
-    if (song.isYt && !isRadioMode.value) {
-      await startRadio(song);
-    }
+    // Every new selection supersedes the previous radio generation so an
+    // in-flight or staged batch from the old seed cannot append to this queue.
+    final radioSeed = song.isYt ? song : null;
+    stopRadio();
 
     // Decide the queue contents: explicit fromList > current queue
     // containing the song > full library > single song.
@@ -1156,18 +1152,32 @@ class AudioSignal {
     bool fromListSupplied = fromList != null;
     if (fromList != null) {
       paths = fromList.map((s) => s.path).toList();
-    } else if (handler.queue.value.any((item) => item.id == song.path)) {
-      paths = handler.queue.value.map((item) => item.id).toList();
-    } else if (allSongs.value.any((s) => s.path == song.path)) {
-      paths = allSongs.value.map((s) => s.path).toList();
     } else {
-      paths = [song.path];
+      final index = handler.queue.value.indexWhere((item) => item.id == song.path);
+      if (index != -1) {
+        // Only keep the played prefix — the rest of the old queue may be
+        // stale radio tracks that must not be reinstalled.
+        paths = handler.queue.value
+            .sublist(0, index + 1)
+            .map((item) => item.id)
+            .toList();
+      } else if (allSongs.value.any((s) => s.path == song.path)) {
+        paths = allSongs.value.map((s) => s.path).toList();
+      } else {
+        paths = [song.path];
+      }
     }
 
     // Materialize a Song list in the right order so the handler can build
     // MediaItems. resolveSong() handles library lookups, YT caches, and
-    // the Song.fromPath fallback.
-    final songs = paths.map(resolveSong).toList();
+    // the Song.fromPath fallback; pass the original [song] to the handler
+    // so a tapped YT video keeps isYtVideo/thumbnailUrl even when
+    // resolveSong would otherwise fall back to a bare Song.fromPath.
+    final resolved = paths.map(resolveSong).toList();
+    final songs = [
+      for (var i = 0; i < resolved.length; i++)
+        resolved[i].path == song.path ? song : resolved[i],
+    ];
 
     if (fromListSupplied) {
       // An explicit list was supplied. If shuffle is on, let queueSignal
@@ -1191,6 +1201,12 @@ class AudioSignal {
     }
     _updateDynamicTheme(song);
     _scheduleDiscordPresenceUpdate();
+    // Fire-and-forget after playback starts so the network fetch never delays it.
+    // Collection playback (albums, playlists, artist lists, Play/Shuffle
+    // buttons) passes fromList and keeps its own queue without auto-radio.
+    if (radioSeed != null && fromList == null) {
+      unawaited(startRadio(radioSeed));
+    }
   }
 
   /// Play [songs] as a freshly shuffled queue. The first song is the one
@@ -1209,15 +1225,9 @@ class AudioSignal {
     final paths = songs.map((s) => s.path).toList();
     final playPath = start?.path ?? paths.first;
 
-    // Stop any active radio when playing local / non-yt sources via this
-    // entry point.
-    if (!playPath.isStreaming && isRadioMode.value) {
-      stopRadio();
-    }
-    if (playPath.isStreaming && !isRadioMode.value) {
-      await startRadio(resolveSong(playPath));
-    }
-
+    // Supersede any active radio before installing the new queue so a stale
+    // batch cannot append to it.
+    stopRadio();
     q.queueSignal.shuffleFrom(paths, playPath: playPath);
     // Build the actual play order for the handler.
     await handler.setPlaylist(songs);
@@ -1242,8 +1252,8 @@ class AudioSignal {
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
     } else if (song.isYt) {
-      final videoId = song.path.streamingId;
-      initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isNotEmpty) initialArtUri = Uri.parse(url);
     }
 
     final mediaItem = MediaItem(
@@ -1272,8 +1282,8 @@ class AudioSignal {
     if (cachedPath != null) {
       initialArtUri = Uri.file(cachedPath);
     } else if (song.isYt) {
-      final videoId = song.path.streamingId;
-      initialArtUri = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isNotEmpty) initialArtUri = Uri.parse(url);
     }
 
     final mediaItem = MediaItem(
@@ -1316,77 +1326,129 @@ class AudioSignal {
     }
   }
 
+  /// Restart radio from the currently playing song, replacing the existing
+  /// Up Next queue. Falls back to [fallbackSong] when nothing streamable is
+  /// playing.
+  Future<void> regenerateRadio(Song fallbackSong) async {
+    final current = currentSong.value;
+    final seed = (current != null && current.isYt &&
+            current.path.streamingId.isNotEmpty)
+        ? current
+        : fallbackSong;
+    if (!seed.isYt || seed.path.streamingId.isEmpty) return;
+    if (isRadioMode.value) stopRadio();
+    await clearUpNext();
+    await startRadio(seed);
+  }
+
   /// Start radio mode for the given song, fetching a batch of similar songs
-  /// from YouTube Music's radio endpoint and seeding the prefetch buffer.
+  /// from YouTube Music's radio endpoint and appending them to the queue.
   Future<void> startRadio(Song seedSong) async {
     if (!seedSong.path.isStreaming) return;
     final videoId = seedSong.path.streamingId;
+    if (videoId.isEmpty) return;
 
+    final generation = ++_radioGeneration;
     isRadioMode.value = true;
-    q.queueSignal.updateRadioSeed(videoId);
 
-    // Fetch initial batch from YTM API and seed the prefetch buffer.
     final songs = await youtubeDatasource.getRadioSongs(videoId);
+    if (!mountedRadioActive(generation)) return;
+    // Leave radio mode active on an empty result: _fillRadioQueue retries
+    // with the next playing song instead of dying on one dead seed.
     if (songs.isEmpty) return;
-
-    radioPrefetchBatch.addAll(songs);
-    ytRadioSongs.addAll(songs);
-    audioCacheService.prefetchRadioSongs(songs, limit: 5);
-
-    // Add the batch to the queue in one operation.
-    await _addRadioBatch(songs);
+    await ingestRadioBatchForHandler(songs, seedVideoId: videoId, generation: generation);
   }
 
-  /// Add a list of songs to the playback queue as a batch.
-  Future<void> _addRadioBatch(List<Song> songs) async {
+  /// One ingestion path for radio batches: dedups against the seed, the
+  /// current queue and pending prefetch, then caches, pre-caches audio, and
+  /// appends to the handler queue in one operation.
+  Future<void> ingestRadioBatchForHandler(
+    List<Song> songs, {
+    required String seedVideoId,
+    required int generation,
+  }) async {
+    if (_radioGeneration != generation || !isRadioMode.value) return;
+    final existing = _audioHandler is MyAudioHandler
+        ? _audioHandler.queue.value.map((i) => i.id).toSet()
+        : <String>{};
+    existing.addAll(radioPrefetchBatch.value.map((s) => s.path));
+
+    final fresh = <Song>[];
+    for (final song in songs) {
+      if (song.path.isEmpty || (song.isYt && song.path.streamingId.isEmpty)) continue;
+      if (song.isYt && song.path.streamingId == seedVideoId) continue;
+      if (existing.add(song.path)) fresh.add(song);
+    }
+    if (fresh.isEmpty || _radioGeneration != generation || !isRadioMode.value) return;
+
     if (_audioHandler is! MyAudioHandler) return;
-    final handler = _audioHandler;
-
-    final items = songs.map((song) {
-      Uri? artUri;
-      final cachedPath = albumArtCache.getArtPathSync(song.path);
-      if (cachedPath != null) {
-        artUri = Uri.file(cachedPath);
-      } else if (song.isYt) {
-        artUri = Uri.parse(
-          youtubeDatasource.getArtworkUrl(song.path.streamingId),
-        );
-      }
-      return MediaItem(
-        id: song.path,
-        album: song.album ?? 'YouTube Music',
-        title: song.title,
-        artist: song.artist,
-        duration: song.duration,
-        artUri: artUri,
-        extras: {'path': song.path, 'hasAlbumArt': song.hasAlbumArt},
-      );
-    }).toList();
-
-    await handler.addRadioBatch(items);
+    // Enqueue first: artwork search or audio pre-caching must never sit
+    // between a fetched radio batch and its appearance in Up Next.
+    await _audioHandler.addRadioBatch(fresh.map(_toMediaItem).toList());
+    debugPrint('Radio: enqueued ${fresh.length} tracks (seed $seedVideoId)');
+    cacheRadioSongs(fresh);
+    audioCacheService.prefetchRadioSongs(fresh, limit: 5);
   }
 
-  /// Advance the radio seed to a new videoId and prefetch the next batch.
-  /// Called when a radio song finishes playing so the continuation chain stays fresh.
+  MediaItem _toMediaItem(Song song) {
+    Uri? artUri;
+    final cachedPath = albumArtCache.getArtPathSync(song.path);
+    if (cachedPath != null) {
+      artUri = Uri.file(cachedPath);
+    } else if (song.isYt) {
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isNotEmpty) artUri = Uri.parse(url);
+    }
+    return MediaItem(
+      id: song.path,
+      album: song.album ?? 'YouTube Music',
+      title: song.title,
+      artist: song.artist,
+      duration: song.duration,
+      artUri: artUri,
+      extras: {'path': song.path, 'hasAlbumArt': song.hasAlbumArt},
+    );
+  }
+
+  bool mountedRadioActive(int generation) =>
+      _radioGeneration == generation && isRadioMode.value;
+
+  int get radioGeneration => _radioGeneration;
+
+  /// Prefetch the next radio batch from the advancing seed so low-queue
+  /// refills can drain it without another blocking network round trip.
   void advanceRadioSeed(String videoId) {
-    if (!isRadioMode.value) return;
-    q.queueSignal.updateRadioSeed(videoId);
-    // Kick off a background prefetch of the next batch from the new seed.
+    if (!isRadioMode.value || videoId.isEmpty) return;
     unawaited(_prefetchRadioBatch(videoId));
   }
 
   Future<void> _prefetchRadioBatch(String videoId) async {
+    final generation = _radioGeneration;
     final songs = await youtubeDatasource.getRadioSongs(videoId);
-    if (songs.isEmpty) return;
-    radioPrefetchBatch.addAll(songs);
-    ytRadioSongs.addAll(songs);
-    audioCacheService.prefetchRadioSongs(songs, limit: 5);
+    if (!mountedRadioActive(generation)) return;
+    radioPrefetchBatch.addAll(songs.where((s) => s.path.streamingId != videoId));
+  }
+
+  /// Clear everything after the currently playing song in both the handler's
+  /// canonical queue and [QueueSignal]. In radio mode, stop radio first so
+  /// neither staged batches nor the low-queue fill can resurrect the tail.
+  Future<void> clearUpNext() async {
+    if (isRadioMode.value) stopRadio();
+    if (_audioHandler is MyAudioHandler) {
+      await _audioHandler.clearUpNext();
+    }
+    q.queueSignal.clearUpNext();
   }
 
   /// Stop radio mode — no more auto-filling will occur.
   void stopRadio() {
+    _radioGeneration++;
     isRadioMode.value = false;
-    q.queueSignal.clearRadioSeed();
+    radioPrefetchBatch.clear();
+    final handler = _audioHandler;
+    if (handler is MyAudioHandler) {
+      handler.cancelRadioFill();
+    }
   }
 
   /// Cache songs from radio/fill operations so [resolveSong] can find them for queue display.
@@ -1466,6 +1528,7 @@ class AudioSignal {
       albumGainDb: (json['albumGainDb'] as num?)?.toDouble() ?? 0.0,
       albumPeak: (json['albumPeak'] as num?)?.toDouble() ?? 1.0,
       thumbnailUrl: json['thumbnailUrl'] as String?,
+      isYtVideo: json['isYtVideo'] as bool? ?? false,
     );
   }
 
@@ -1474,15 +1537,27 @@ class AudioSignal {
       // A bare 'yt:' has no playable id; it poisons the queue and artwork URLs.
       if (song.path.isEmpty || (song.isYt && song.path.streamingId.isEmpty)) continue;
       final index = ytRadioSongs.value.indexWhere((s) => s.path == song.path);
+      final cached = index == -1 ? null : ytRadioSongs.value[index];
+      final merged = cached != null &&
+              (song.thumbnailUrl == null || song.thumbnailUrl!.isEmpty) &&
+              cached.thumbnailUrl != null && cached.thumbnailUrl!.isNotEmpty
+          ? song.copyWith(
+              thumbnailUrl: cached.thumbnailUrl,
+              hasAlbumArt: true,
+            )
+          : (song.thumbnailUrl != null && song.thumbnailUrl!.isNotEmpty &&
+                  !song.hasAlbumArt
+              ? song.copyWith(hasAlbumArt: true)
+              : song);
       if (index == -1) {
-        ytRadioSongs.add(song);
+        ytRadioSongs.add(merged);
       } else {
-        ytRadioSongs[index] = song;
+        ytRadioSongs[index] = merged;
       }
       // Persist so YouTube queue entries survive restarts.
       q.queueSignal.service.cacheYtSong(
-        song.path,
-        jsonEncode(_songToJson(song)),
+        merged.path,
+        jsonEncode(_songToJson(merged)),
       );
     }
   }
@@ -1496,6 +1571,7 @@ class AudioSignal {
       'durationMs': song.duration?.inMilliseconds,
       'thumbnailUrl': song.thumbnailUrl,
       'hasAlbumArt': song.hasAlbumArt,
+      'isYtVideo': song.isYtVideo,
       'bitrate': song.bitrate,
       'size': song.size,
       'gainDb': song.gainDb,
@@ -1531,8 +1607,9 @@ class AudioSignal {
 
       if (song.isYt) {
         // Use YouTube Music thumbnail for palette generation (square, hi-res)
-        final videoId = song.path.streamingId;
-        imageProvider = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
+        final url = await youtubeDatasource.getSongArtworkUrl(song);
+        if (generation != _themeGeneration || url.isEmpty) return;
+        imageProvider = NetworkImage(url);
       } else {
         // Use AlbumArtCache to get the file (handles extraction if needed)
         final file = await AlbumArtCache().getArt(song.path);

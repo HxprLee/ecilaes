@@ -63,6 +63,7 @@ fn is_empty_map(v: &HashMap<String, String>) -> bool {
 /// A parsed YouTube Music item. `result_type` matches ytmusicapi_dart's
 /// lowercase strings (`song`, `album`, `artist`, `playlist`, `video`, ...).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct YtItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_type: Option<String>,
@@ -101,6 +102,8 @@ pub struct YtItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_count: Option<i64>,
@@ -137,6 +140,7 @@ pub struct YtItem {
 
 /// A home / explore / mood section.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct YtSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -292,6 +296,51 @@ pub fn first_run_text(value: Option<&Value>) -> Option<String> {
         .get("text")?
         .as_str()
         .map(|s| s.to_string())
+}
+
+/// Artists from a two-row item's subtitle runs (`EP • Artist`, ...).
+/// Linked runs win; plain-text runs (no `navigationEndpoint`) fall back to
+/// the song-run classifier so a bare artist name is not dropped.
+pub fn subtitle_artists(data: &Value) -> Vec<IdName> {
+    let Some(runs) = nav(data, &["subtitle", "runs"]).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let linked: Vec<IdName> = runs
+        .iter()
+        .filter(|r| r.get("navigationEndpoint").is_some())
+        .filter_map(|r| parse_id_name(Some(r)))
+        .collect();
+    if !linked.is_empty() {
+        return linked;
+    }
+    parse_song_runs_skip(nav(data, &["subtitle", "runs"]))
+        .artists
+        .into_iter()
+        .filter(|a| {
+            let t = a.name.trim();
+            !t.is_empty()
+                && t != "•"
+                && t != "·"
+                && !t.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect()
+}
+
+/// Full joined text of `subtitle.runs` (`EP • Artist`), for card fallbacks.
+pub fn subtitle_text(data: &Value) -> Option<String> {
+    runs_text(data.get("subtitle"))
+}
+
+/// Album artists from a `musicResponsiveHeaderRenderer`: `straplineTextOne`
+/// when present (2024+ headers; subtitle is only "EP • 2026"), otherwise the
+/// subtitle-derived fallback.
+pub fn album_header_artists(header: &Value, fallback: &[IdName]) -> Vec<IdName> {
+    let strapline = parse_artists_runs(nav(header, &["straplineTextOne", "runs"]));
+    if !strapline.is_empty() {
+        strapline
+    } else {
+        fallback.to_vec()
+    }
 }
 
 pub fn flex_column(item: &Value, index: usize) -> Option<&Value> {
@@ -644,7 +693,7 @@ pub fn parse_description_runs(runs: Option<&Value>) -> (String, Vec<IdName>) {
 fn item_thumbnails(data: &Value) -> Vec<Thumbnail> {
     thumbnail_list(
         data.get("thumbnails")
-            .or_else(|| data.get("thumbnail"))
+            .or_else(|| nav(data, &["thumbnail", "thumbnails"]))
             .or_else(|| nav(data, &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"]))
             .or_else(|| {
                 nav(
@@ -669,20 +718,13 @@ fn strip_wrapper(data: &Value) -> &Value {
 
 pub fn parse_album(data: &Value) -> YtItem {
     let data = strip_wrapper(data);
-    let subtitle_runs = nav(data, &["subtitle", "runs"]).and_then(|v| v.as_array());
-    let artists = subtitle_runs
-        .map(|runs| {
-            runs.iter()
-                .filter(|r| r.get("navigationEndpoint").is_some())
-                .filter_map(|r| parse_id_name(Some(r)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let artists = subtitle_artists(data);
     let mut item = YtItem {
         result_type: Some("album".into()),
         title: first_run_text(data.get("title")),
+        subtitle: subtitle_text(data),
         artists,
-        browse_id: nav_path(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
+        browse_id: nav_path_str(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
             .map(|s| s.to_string()),
         audio_playlist_id: nav(
             data,
@@ -740,10 +782,13 @@ pub fn parse_album(data: &Value) -> YtItem {
 }
 
 pub fn parse_single(data: &Value) -> YtItem {
+    let data = strip_wrapper(data);
     let mut item = YtItem {
         result_type: Some("single".into()),
         title: first_run_text(data.get("title")),
-        browse_id: nav_path(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
+        subtitle: subtitle_text(data),
+        artists: subtitle_artists(data),
+        browse_id: nav_path_str(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
             .map(|s| s.to_string()),
         thumbnails: thumbnail_list(nav(
             data,
@@ -976,7 +1021,7 @@ pub fn parse_related_artist(data: &Value) -> YtItem {
     YtItem {
         result_type: Some("artist".into()),
         title: first_run_text(data.get("title")),
-        browse_id: nav_path(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
+        browse_id: nav_path_str(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
             .map(|s| s.to_string()),
         subscribers,
         thumbnails: thumbnail_list(nav(
@@ -1086,7 +1131,7 @@ pub fn parse_podcast(data: &Value) -> YtItem {
     YtItem {
         result_type: Some("podcast".into()),
         title: first_run_text(data.get("title")),
-        browse_id: nav_path(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
+        browse_id: nav_path_str(data, &[NavKey::Key("title"), NavKey::Key("runs"), NavKey::Index(0), NavKey::Key("navigationEndpoint"), NavKey::Key("browseEndpoint"), NavKey::Key("browseId")])
             .map(|s| s.to_string()),
         thumbnails: item_thumbnails(data),
         description: runs_text(data.get("description")),
@@ -1709,6 +1754,47 @@ pub fn continuation_token(data: &Value) -> Option<String> {
 /// Builds the `continuation` request body for a token.
 pub fn continuation_body(token: &str) -> Value {
     serde_json::json!({ "continuation": token })
+}
+
+fn shelf_continuation_token(renderer: &Value) -> Option<String> {
+    continuation_token(renderer)
+        .or_else(|| {
+            p_str(
+                renderer,
+                &[
+                    NavKey::Key("continuations"),
+                    NavKey::Index(0),
+                    NavKey::Key("nextContinuationData"),
+                    NavKey::Key("continuation"),
+                ],
+            )
+            .map(str::to_string)
+        })
+        .or_else(|| {
+            p_str(
+                renderer,
+                &[
+                    NavKey::Key("continuations"),
+                    NavKey::Index(0),
+                    NavKey::Key("nextContinuationData"),
+                    NavKey::Key("token"),
+                ],
+            )
+            .map(str::to_string)
+        })
+        .or_else(|| {
+            p_str(
+                renderer,
+                &[
+                    NavKey::Key("continuations"),
+                    NavKey::Index(0),
+                    NavKey::Key("continuationCommand"),
+                    NavKey::Key("token"),
+                ],
+            )
+            .map(str::to_string)
+        })
+        .or_else(|| continuation_token_2025(renderer.get("contents")?.as_array()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -2498,7 +2584,10 @@ impl InnerTube {
                 parse_song_runs(Some(&Value::Array(rest)))
             })
             .unwrap_or_default();
-        album.insert("artists".into(), serde_json::to_value(&info.artists).unwrap_or_default());
+        // Modern headers put the artist in straplineTextOne (ytmusicapi_dart
+        // parseAlbumHeader2024); subtitle is only "EP • 2026".
+        let artists = album_header_artists(header, &info.artists);
+        album.insert("artists".into(), serde_json::to_value(&artists).unwrap_or_default());
         album.insert("year".into(), info.year.map(to_value).unwrap_or(Value::Null));
 
         let second = p_arr(header, &[NavKey::Key("secondSubtitle"), NavKey::Key("runs")]).unwrap_or_default();
@@ -2729,6 +2818,146 @@ impl InnerTube {
 
     // --- Search -----------------------------------------------------------
 
+/// Searches YouTube Music, returning only the first page with its
+    /// continuation token so the UI can render immediately.
+    ///
+    /// The full `search()` below follows continuations sequentially to fill
+    /// `limit` before returning, which stalls first paint when a filter needs
+    /// multiple pages. `YtPage` carries the token so the caller can fetch
+    /// subsequent pages one at a time with `search_continuation`.
+    pub async fn search_page(
+        &self,
+        query: &str,
+        filter: Option<SearchFilter>,
+        scope: Option<&str>,
+    ) -> Result<YtPage, String> {
+        let mut body = serde_json::json!({"query": query});
+        if let Some(params) = search_params(filter, scope, false) {
+            body["params"] = serde_json::json!(params);
+        }
+        let response = self.request("search", body, "").await?;
+        if response.get("contents").is_none() {
+            return Ok(YtPage::default());
+        }
+        let contents = if let Some(tabbed) = p(&response, &[NavKey::Key("contents"), NavKey::Key("tabbedSearchResultsRenderer")]) {
+            let index = if scope.is_none() || filter.is_none() {
+                0
+            } else {
+                usize::from(scope == Some("uploads")) + 1
+            };
+            p(tabbed, &[NavKey::Key("tabs"), NavKey::Index(index as i64), NavKey::Key("tabRenderer"), NavKey::Key("content")])
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            response["contents"].clone()
+        };
+        let sections = p_arr(&contents, &[NavKey::Key("sectionListRenderer"), NavKey::Key("contents")]).unwrap_or_default();
+        if sections.len() == 1 && sections[0].get("itemSectionRenderer").is_some() {
+            return Ok(YtPage::default());
+        }
+
+        let internal_filter = match filter {
+            Some(SearchFilter::Playlists | SearchFilter::FeaturedPlaylists | SearchFilter::CommunityPlaylists) => Some(SearchFilter::Playlists),
+            _ => filter,
+        };
+        let mut result_type: Option<String> = match internal_filter {
+            Some(SearchFilter::Uploads) => Some("upload".into()),
+            Some(f) if scope != Some("uploads") => Some(f.as_str().trim_end_matches('s').to_string()),
+            _ => None,
+        };
+
+        let mut page = YtPage::default();
+        for res in sections {
+            if let Some(card) = res.get("musicCardShelfRenderer") {
+                page.items.push(parse_top_result(card));
+                let mut shelf = p_arr(card, &[NavKey::Key("contents")]).unwrap_or(&[]).to_vec();
+                let mut category: Option<String> = None;
+                if shelf.first().and_then(|x| x.get("messageRenderer")).is_some() {
+                    category = first_text(p(&shelf.remove(0), &[NavKey::Key("messageRenderer"), NavKey::Key("runs")]));
+                }
+                if !shelf.is_empty() {
+                    page.items.extend(parse_search_results(&shelf, None, category.as_deref()));
+                }
+                continue;
+            }
+            let (shelf, category) = if let Some(s) = res.get("musicShelfRenderer") {
+                (
+                    p_arr(s, &[NavKey::Key("contents")]).unwrap_or(&[]),
+                    first_text(p(s, &[NavKey::Key("title"), NavKey::Key("runs")])),
+                )
+            } else if let Some(item_section) = res.get("itemSectionRenderer") {
+                let contents = p_arr(item_section, &[NavKey::Key("contents")]).unwrap_or_default();
+                if contents.first().and_then(|x| x.get("musicResponsiveListItemRenderer")).is_none() {
+                    continue;
+                }
+                (contents, None)
+            } else {
+                continue;
+            };
+            let parsed = parse_search_results(shelf, None, category.as_deref());
+            // Search filters (e.g. "videos") must not override the renderer's
+            // real musicVideoType: ATV items are audio-video songs with YTM art,
+            // while OMV/UGC items are videos with YT frames.
+            let parsed: Vec<YtItem> = parsed
+                .into_iter()
+                .map(|mut item| {
+                    if result_type.as_deref() == Some("video")
+                        && item.video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV")
+                    {
+                        item.result_type = Some("song".into());
+                    }
+                    item
+                })
+                .collect();
+            if !parsed.is_empty() {
+                page.items.extend(parsed);
+                if let Some(s) = res.get("musicShelfRenderer") {
+                    page.continuation = shelf_continuation_token(s);
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    /// Fetches one continuation page of a search using the token from
+    /// `search_page` (or a previous `search_continuation` call).
+    pub async fn search_continuation(
+        &self,
+        token: &str,
+        filter: Option<SearchFilter>,
+    ) -> Result<YtPage, String> {
+        let encoded: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+        let params = format!("&ctoken={encoded}&continuation={encoded}");
+        let response = self.request("search", serde_json::json!({"query": ""}), &params).await?;
+        let Some(cont) = response
+            .get("continuationContents")
+            .and_then(|c| c.get("musicShelfContinuation"))
+        else {
+            return Ok(YtPage::default());
+        };
+        let result_type = filter
+            .filter(|f| !matches!(f, SearchFilter::Playlists | SearchFilter::FeaturedPlaylists | SearchFilter::CommunityPlaylists | SearchFilter::Uploads))
+            .map(|f| f.as_str().trim_end_matches('s').to_string());
+        let parsed = continuation_slice(cont)
+            .map(|slice| parse_search_results(slice, result_type.as_deref(), None))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut item| {
+                if result_type.as_deref() == Some("video")
+                    && item.video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV")
+                {
+                    item.result_type = Some("song".into());
+                }
+                item
+            })
+            .collect();
+        Ok(YtPage {
+            items: parsed,
+            continuation: shelf_continuation_token(cont),
+            sections: Vec::new(),
+        })
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -2902,14 +3131,7 @@ impl InnerTube {
                         .collect();
                     explore.insert("top_songs".into(), serde_json::json!({"playlist": browse_id, "items": items}));
                 }
-                id if id.starts_with("VLOLA") => {
-                    let items: Vec<Value> = contents
-                        .iter()
-                        .filter_map(|c| c.get("musicResponsiveListItemRenderer"))
-                        .map(|d| serde_json::to_value(parse_song_flat(d, true)).unwrap_or_default())
-                        .collect();
-                    explore.insert("trending".into(), serde_json::json!({"playlist": browse_id, "items": items}));
-                }
+                id if id.starts_with("VLOLA") => {}
                 _ => {}
             }
         }
@@ -3272,6 +3494,88 @@ impl InnerTube {
 
     // --- Watch ------------------------------------------------------------
 
+    /// Some seeds (regular YouTube videos, not YTM ATV tracks) have no
+    /// `musicQueueRenderer` on `music.youtube.com`. Ask `www.youtube.com`'s
+    /// watch-next endpoint for its related playlist and normalize the items
+    /// into the same `YtItem` shape.
+    async fn watch_next_youtube(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let client = &crate::innertube::YouTubeClient::ANDROID;
+        let body = serde_json::json!({
+            "videoId": video_id,
+            "context": client.context(self.visitor_data.read().ok().and_then(|v| v.clone()).as_deref()),
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "html5Preference": "HTML5_PREF_WANTS"
+                }
+            }
+        });
+        let mut req = self.http.post(format!("{}/next?prettyPrint=false", client.api_base()))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", client.user_agent)
+            .header("X-YouTube-Client-Name", client.id)
+            .header("X-YouTube-Client-Version", client.version)
+            .header("X-Origin", client.origin())
+            .header("Referer", format!("{}/", client.origin()));
+        if let Some(visitor) = self.visitor_data.read().ok().and_then(|v| v.clone()) {
+            req = req.header("X-Goog-Visitor-Id", visitor);
+        }
+        let response = req.json(&body).send().await.map_err(|e| format!("Network error: {e}"))?;
+        let response: Value = response.json().await.map_err(|e| format!("Invalid response: {e}"))?;
+
+        let contents = nav_path(
+            &response,
+            &[
+                NavKey::Key("contents"),
+                NavKey::Key("twoColumnWatchNextResults"),
+                NavKey::Key("secondaryResults"),
+                NavKey::Key("secondaryResults"),
+                NavKey::Key("results"),
+            ],
+        ).or_else(|| {
+            nav_path(
+                &response,
+                &[
+                    NavKey::Key("contents"),
+                    NavKey::Key("twoColumnWatchNextResults"),
+                    NavKey::Key("playlist"),
+                    NavKey::Key("playlist"),
+                    NavKey::Key("contents"),
+                ],
+            )
+        });
+        let Some(contents) = contents.and_then(|v| v.as_array()) else {
+            return Err("No related videos returned by the server.".into());
+        };
+        let mut tracks: Vec<Value> = contents
+            .iter()
+            .filter_map(|entry| {
+                let renderer = entry.get("compactVideoRenderer")
+                    .or_else(|| entry.get("playlistPanelVideoRenderer"));
+                let data = renderer?;
+                let video_id = data.get("videoId")?.as_str()?;
+                if data.get("unplayableText").is_some() {
+                    return None;
+                }
+                let mut item = parse_watch_playlist_item(data);
+                item.result_type = Some("video".into());
+                item.video_id = Some(video_id.to_string());
+                serde_json::to_value(item).ok()
+            })
+            .take(limit)
+            .collect();
+        if tracks.is_empty() {
+            return Err("No related videos returned by the server.".into());
+        }
+        if let Some(first) = tracks.first_mut().and_then(|v| v.as_object_mut()) {
+            first.remove("result_type");
+        }
+        Ok(serde_json::json!({ "tracks": tracks }))
+    }
+
     pub async fn get_watch_playlist(
         &self,
         video_id: Option<&str>,
@@ -3338,6 +3642,11 @@ impl InnerTube {
 
         let panel = nav_path(renderer, &[NavKey::Key("tabs"), NavKey::Index(0), NavKey::Key("tabRenderer"), NavKey::Key("content"), NavKey::Key("musicQueueRenderer"), NavKey::Key("content"), NavKey::Key("playlistPanelRenderer")]);
         let Some(panel) = panel else {
+            if radio {
+                if let Some(vid) = video_id {
+                    return self.watch_next_youtube(vid, limit).await;
+                }
+            }
             return Err("No content returned by the server. Ensure you have access to this playlist - a private playlist may cause this.".into());
         };
         let contents = p_arr(panel, &[NavKey::Key("contents")]).unwrap_or_default();
@@ -3503,6 +3812,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shelf_continuation_token_reads_next_continuation_data() {
+        let shelf = serde_json::json!({
+            "continuations": [{"nextContinuationData": {"continuation": "TOKEN123"}}]
+        });
+        assert_eq!(shelf_continuation_token(&shelf).as_deref(), Some("TOKEN123"));
+    }
+
+    #[test]
     fn nav_is_null_safe_on_missing_and_wrong_types() {
         let data = serde_json::json!({"a": {"b": [{"c": "ok"}]}});
         assert_eq!(
@@ -3583,6 +3900,12 @@ mod tests {
         assert_eq!(tracks[0].video_id.as_deref(), Some("abc"));
         assert_eq!(tracks[0].duration_seconds, Some(200));
         assert_eq!(tracks[0].artists.first().map(|a| a.name.as_str()), Some("Singer"), "track={:?}", tracks[0]);
+        assert_eq!(
+            tracks[0].thumbnails.first().map(|t| t.url.as_str()),
+            Some("https://img/1.jpg"),
+            "track={:?}",
+            tracks[0]
+        );
     }
 
     #[test]
@@ -3629,5 +3952,65 @@ mod tests {
         assert_eq!(menu.in_library, Some(true));
         assert_eq!(menu.feedback_tokens.get("add").map(String::as_str), Some("add-tok"));
         assert_eq!(menu.feedback_tokens.get("remove").map(String::as_str), Some("remove-tok"));
+    }
+
+    #[test]
+    fn parse_album_plain_text_artist_and_subtitle() {
+        // New Releases card: EP • 菜小花 with no navigationEndpoint on the artist run.
+        let data = serde_json::json!({"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "Can't Give Up", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_5N2bMIpmdhe"}}}]},
+            "subtitle": {"runs": [{"text": "EP"}, {"text": " • "}, {"text": "菜小花"}]}
+        }});
+        let item = parse_album(&data);
+        assert_eq!(item.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["菜小花"]);
+        assert_eq!(item.subtitle.as_deref(), Some("EP • 菜小花"));
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["browseId"].as_str(), Some("MPREb_5N2bMIpmdhe"));
+        assert_eq!(v["artists"][0]["name"].as_str(), Some("菜小花"));
+    }
+
+    #[test]
+    fn parse_album_linked_artists_win_over_plain_text() {
+        let data = serde_json::json!({
+            "title": {"runs": [{"text": "Album A"}]},
+            "subtitle": {"runs": [
+                {"text": "Album"}, {"text": " • "},
+                {"text": "Artist A", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1"}}},
+                {"text": " & "},
+                {"text": "Artist B", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC2"}}}
+            ]}
+        });
+        let item = parse_album(&data);
+        assert_eq!(item.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Artist A", "Artist B"]);
+        assert_eq!(item.artists[0].id.as_deref(), Some("UC1"));
+    }
+
+    #[test]
+    fn parse_single_extracts_artist_and_subtitle() {
+        let data = serde_json::json!({"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "Single A"}]},
+            "subtitle": {"runs": [{"text": "Single"}, {"text": " • "}, {"text": "菜小花"}]}
+        }});
+        let item = parse_single(&data);
+        assert_eq!(item.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["菜小花"]);
+        assert_eq!(item.subtitle.as_deref(), Some("Single • 菜小花"));
+        assert_eq!(item.type_name.as_deref(), Some("Single"));
+    }
+
+    #[test]
+    fn album_header_artists_prefers_strapline_then_fallback() {
+        // Can't Give Up header: subtitle is EP • 2026, artist is in straplineTextOne.
+        let header = serde_json::json!({
+            "subtitle": {"runs": [{"text": "EP"}, {"text": " • "}, {"text": "2026"}]},
+            "straplineTextOne": {"runs": [{"text": "菜小花", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCdQxaeA6_xiNXD5zYgbbDsA"}}}]}
+        });
+        let artists = album_header_artists(&header, &[]);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "菜小花");
+        assert_eq!(artists[0].id.as_deref(), Some("UCdQxaeA6_xiNXD5zYgbbDsA"));
+
+        let fallback = vec![IdName { name: "Sub Artist".into(), id: None }];
+        let bare = serde_json::json!({"subtitle": {"runs": [{"text": "EP"}]}});
+        assert_eq!(album_header_artists(&bare, &fallback), fallback);
     }
 }

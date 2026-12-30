@@ -21,7 +21,7 @@ import '../../signals/audio_signal.dart';
 import '../../router/routes.dart';
 import '../../utils/navigation.dart';
 import '../../widgets/components/sliver_page_header.dart';
-import '../../models/song.dart';
+import '../../services/youtube_datasource.dart';
 
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
@@ -120,9 +120,6 @@ class _SearchScreenState extends State<SearchScreen> {
               if (exploreData['new_videos'] != null)
                 _buildSection(context, 'New Music Videos', 'new_videos', exploreData['new_videos']),
 
-              if (exploreData['trending'] != null && exploreData['trending']['items'] != null)
-                _buildSection(context, 'Trending', 'trending', exploreData['trending']['items']),
-
               if (exploreData['new_releases'] != null)
                 _buildSection(context, 'New Releases', 'new_releases', exploreData['new_releases']),
 
@@ -181,13 +178,25 @@ class _SearchScreenState extends State<SearchScreen> {
               itemBuilder: (context, index) {
                 final item = items[index] as Map<String, dynamic>;
                 final titleText = item['title'] ?? item['name'] ?? 'Unknown';
+                final isVideo = sectionKey == 'new_videos' || item['resultType'] == 'video';
                 final thumbnails = item['thumbnails'];
                 String thumbnailUrl = '';
                 if (thumbnails is List && thumbnails.isNotEmpty) {
-                  thumbnailUrl = thumbnails.last['url'] ?? '';
-                  if (thumbnailUrl.startsWith('//')) {
-                    thumbnailUrl = 'https:$thumbnailUrl';
+                  for (var i = thumbnails.length - 1; i >= 0; i--) {
+                    final url = youtubeDatasource.transformThumbnail(
+                      thumbnails[i]['url']?.toString() ?? '',
+                      isYtVideo: isVideo,
+                    );
+                    if (url.isNotEmpty) {
+                      thumbnailUrl = url;
+                      break;
+                    }
                   }
+                } else if (item['thumbnailUrl'] != null) {
+                  thumbnailUrl = youtubeDatasource.transformThumbnail(
+                    item['thumbnailUrl'].toString(),
+                    isYtVideo: isVideo,
+                  );
                 }
                 
                 final artists = item['artists'];
@@ -202,25 +211,35 @@ class _SearchScreenState extends State<SearchScreen> {
                   width: 160,
                   child: InkWell(
                     onTap: () {
-                      if (item['videoId'] != null) {
-                        final song = Song(
-                          path: 'yt:${item['videoId']}',
-                          title: titleText,
-                          artist: subtitle,
-                          hasAlbumArt: true,
-                        );
-                        audioSignal.playSong(song);
+                      final videoId = item['videoId']?.toString() ?? '';
+                      if (videoId.isNotEmpty) {
+                        final song = youtubeDatasource.mapToSong({
+                          ...item,
+                          'title': titleText,
+                          'videoId': videoId,
+                          'thumbnails': thumbnailUrl.isNotEmpty ? [{'url': thumbnailUrl}] : null,
+                          'resultType': isVideo ? 'video' : item['resultType'],
+                        });
+                        if (song != null) audioSignal.playSong(song);
                       } else if (item['browseId'] != null) {
-                        if (item['type'] == 'Album') {
+                        final browseId = item['browseId'].toString();
+                        if (item['type'] == 'Album' || browseId.startsWith('MPRE')) {
                           navigatePush(
                             context,
-                            '/youtube/album/${Uri.encodeComponent(item['browseId'])}',
+                            '${AppRoutes.youtubeMusic}/album/${Uri.encodeComponent(browseId)}',
                             extra: {'title': titleText, 'thumbnailUrl': thumbnailUrl},
                           );
-                        } else {
+                        } else if (browseId.startsWith('UC') || browseId.startsWith('MPLA')) {
                           navigatePush(
                             context,
-                            '/youtube/playlist/${Uri.encodeComponent(item['browseId'])}',
+                            '${AppRoutes.youtubeMusic}/artist/${Uri.encodeComponent(browseId)}',
+                            extra: {'name': titleText, 'thumbnailUrl': thumbnailUrl},
+                          );
+                        } else {
+                          final playlistId = browseId.startsWith('VL') ? browseId.substring(2) : browseId;
+                          navigatePush(
+                            context,
+                            '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(playlistId)}',
                             extra: {'title': titleText, 'thumbnailUrl': thumbnailUrl},
                           );
                         }

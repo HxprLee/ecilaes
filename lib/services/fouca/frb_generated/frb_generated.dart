@@ -325,6 +325,19 @@ abstract class FoucaCoreApi extends BaseApi {
     required bool ignoreSpelling,
   });
 
+  Future<String> crateApiYtCatalogBridgeSearchContinuation({
+    required YtCatalogBridge that,
+    required String token,
+    String? filter,
+  });
+
+  Future<String> crateApiYtCatalogBridgeSearchPage({
+    required YtCatalogBridge that,
+    required String query,
+    String? filter,
+    String? scope,
+  });
+
   Future<void> crateApiYtCatalogBridgeSetAuth({
     required YtCatalogBridge that,
     String? authJson,
@@ -1955,6 +1968,64 @@ class FoucaCoreApiImpl extends FoucaCoreApiImplPlatform implements FoucaCoreApi 
   TaskConstMeta get kCrateApiYtCatalogBridgeSearchConstMeta => const TaskConstMeta(
     debugName: "yt_catalog_bridge_search",
     argNames: ["that", "query", "filter", "scope", "limit", "ignoreSpelling"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSearchContinuation({
+    required YtCatalogBridge that,
+    required String token,
+    String? filter,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(token, serializer);
+          sse_encode_opt_String(filter, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 75, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSearchContinuationConstMeta,
+        argValues: [that, token, filter],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSearchContinuationConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_search_continuation",
+    argNames: ["that", "token", "filter"],
+  );
+
+  @override
+  Future<String> crateApiYtCatalogBridgeSearchPage({
+    required YtCatalogBridge that,
+    required String query,
+    String? filter,
+    String? scope,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_yt_catalog_bridge(that, serializer);
+          sse_encode_String(query, serializer);
+          sse_encode_opt_String(filter, serializer);
+          sse_encode_opt_String(scope, serializer);
+          pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 74, port: port_);
+        },
+        codec: SseCodec(decodeSuccessData: sse_decode_String, decodeErrorData: sse_decode_String),
+        constMeta: kCrateApiYtCatalogBridgeSearchPageConstMeta,
+        argValues: [that, query, filter, scope],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiYtCatalogBridgeSearchPageConstMeta => const TaskConstMeta(
+    debugName: "yt_catalog_bridge_search_page",
+    argNames: ["that", "query", "filter", "scope"],
   );
 
   @override

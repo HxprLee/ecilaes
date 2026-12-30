@@ -113,7 +113,6 @@ class MyAudioHandler extends BaseAudioHandler {
   bool _isFillingRadio = false;
   Timer? _radioFillDebounce;
   int _radioFillAttempts = 0;
-  String? _lastRadioSeedVideoId;
 
   // Audio normalization
   bool _normalizationEnabled = false;
@@ -285,11 +284,9 @@ class MyAudioHandler extends BaseAudioHandler {
   void _onPlaybackCompleted() {
     if (_isDisposed) return;
 
-    // Advance the radio seed so the continuation chain stays fresh.
+    // Keep the radio continuation chain fresh as the playhead advances.
     final current = mediaItem.value;
-    if (current != null &&
-        current.id.isYt &&
-        audioSignal.isRadioMode.value) {
+    if (current != null && current.id.isYt && audioSignal.isRadioMode.value) {
       audioSignal.advanceRadioSeed(current.id.streamingId);
     }
 
@@ -339,7 +336,6 @@ class MyAudioHandler extends BaseAudioHandler {
       );
 
     final mediaItems = songs.map(_toMediaItem).toList(growable: false);
-
     queue.add(mediaItems);
     _currentIndex = 0;
   }
@@ -374,9 +370,8 @@ class MyAudioHandler extends BaseAudioHandler {
     if (cached != null) {
       artUri = Uri.file(cached);
     } else if (song.isYt) {
-      artUri = Uri.parse(
-        youtubeDatasource.getArtworkUrl(song.path.streamingId),
-      );
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      if (url.isNotEmpty) artUri = Uri.parse(url);
     }
 
     return MediaItem(
@@ -393,9 +388,27 @@ class MyAudioHandler extends BaseAudioHandler {
   /// Add a batch of songs as a single radio fill operation.
   /// Does NOT cancel pending radio fills — use this instead of multiple addQueueItem calls.
   Future<void> addRadioBatch(List<MediaItem> items) async {
-    if (items.isEmpty) return;
+    if (items.isEmpty || _isDisposed || !audioSignal.isRadioMode.value) return;
     final newQueue = [...queue.value, ...items];
     queue.add(newQueue);
+    _syncQueueSignal();
+  }
+
+  /// Truncate the handler's canonical queue to the played prefix (including
+  /// the current item) and mirror it into [QueueSignal]. Cancels any pending
+  /// radio fill so truncation cannot immediately be undone by a refill.
+  Future<void> clearUpNext() async {
+    _radioFillDebounce?.cancel();
+    _radioFillDebounce = null;
+    _radioFillAttempts = 0;
+    final keep = _currentIndex >= 0
+        ? (_currentIndex + 1).clamp(0, queue.value.length)
+        : 0;
+    if (keep == queue.value.length) {
+      _syncQueueSignal();
+      return;
+    }
+    queue.add(queue.value.sublist(0, keep));
     _syncQueueSignal();
   }
 
@@ -791,6 +804,13 @@ class MyAudioHandler extends BaseAudioHandler {
     queueSignal.history.value = next;
   }
 
+  void cancelRadioFill() {
+    _radioFillDebounce?.cancel();
+    _radioFillDebounce = null;
+    _isFillingRadio = false;
+    _radioFillAttempts = 0;
+  }
+
   void _scheduleRadioFill() {
     if (!audioSignal.isRadioMode.value) return;
     if (mediaItem.value == null) return;
@@ -805,34 +825,33 @@ class MyAudioHandler extends BaseAudioHandler {
   }
 
   Future<void> _fillRadioQueue() async {
-    if (_isFillingRadio || _isDisposed) return;
+    if (_isFillingRadio || _isDisposed || !audioSignal.isRadioMode.value) return;
     final current = mediaItem.value;
     if (current == null || !current.id.isYt) return;
+    final videoId = current.id.streamingId;
+    final generation = audioSignal.radioGeneration;
 
     _isFillingRadio = true;
     try {
-      // Drain the prefetch batch first — no API call needed.
+      // Drain the staging buffer first — no API call needed.
       if (audioSignal.radioPrefetchBatch.value.isNotEmpty) {
-        _lastRadioSeedVideoId = current.id.streamingId;
         _radioFillAttempts = 0;
         final batch = audioSignal.radioPrefetchBatch.value.toList();
         audioSignal.radioPrefetchBatch.clear();
-        audioSignal.cacheRadioSongs(batch);
-        audioCacheService.prefetchRadioSongs(batch, limit: 5);
-        await _addRadioBatchItems(batch);
+        await audioSignal.ingestRadioBatchForHandler(
+          batch,
+          seedVideoId: videoId,
+          generation: generation,
+        );
         return;
       }
 
-      // Prefetch batch is empty — need to fetch from API.
-      final videoId = current.id.streamingId;
-
-      // Cancel if the queue has drifted away from radio (user skipped/seeked).
-      if (_lastRadioSeedVideoId != null && _lastRadioSeedVideoId != videoId) {
-        return;
-      }
+      // A single dead seed should not hammer the API on every sync.
+      if (_radioFillAttempts >= 3) return;
 
       final songs = await youtubeDatasource.getRadioSongs(videoId);
-      if (_isDisposed) return;
+      if (_isDisposed || generation != audioSignal.radioGeneration) return;
+      if (audioSignal.radioPrefetchBatch.value.isNotEmpty) return;
 
       if (songs.isEmpty) {
         _radioFillAttempts++;
@@ -840,34 +859,15 @@ class MyAudioHandler extends BaseAudioHandler {
         return;
       }
       _radioFillAttempts = 0;
-      _lastRadioSeedVideoId = videoId;
 
-      audioSignal.cacheRadioSongs(songs);
-      audioSignal.radioPrefetchBatch.addAll(songs);
-      audioCacheService.prefetchRadioSongs(songs, limit: 5);
-      await _addRadioBatchItems(songs);
+      await audioSignal.ingestRadioBatchForHandler(
+        songs,
+        seedVideoId: videoId,
+        generation: generation,
+      );
     } finally {
       _isFillingRadio = false;
     }
-  }
-
-  Future<void> _addRadioBatchItems(List<Song> songs) async {
-    final items = songs.map((song) {
-      final songVideoId = song.isYt
-          ? song.path.streamingId
-          : '';
-      final artUri = Uri.parse(youtubeDatasource.getArtworkUrl(songVideoId));
-      return MediaItem(
-        id: song.path,
-        album: song.album ?? 'YouTube Music',
-        title: song.title,
-        artist: song.artist,
-        duration: song.duration,
-        artUri: artUri,
-        extras: {'path': song.path, 'hasAlbumArt': song.hasAlbumArt},
-      );
-    }).toList();
-    await addRadioBatch(items);
   }
 
   // ---------------------------------------------------------------------------
@@ -917,6 +917,7 @@ class MyAudioHandler extends BaseAudioHandler {
 
         await engine.play();
         _consecutiveErrors = 0;
+        audioSignal.lastPlaybackError.value = null;
         return;
       }
 
@@ -932,6 +933,7 @@ class MyAudioHandler extends BaseAudioHandler {
 
       await engine.play();
       _consecutiveErrors = 0;
+      audioSignal.lastPlaybackError.value = null;
 
       // The engine crossfades into the next track, so it has to be told
       // about it while the current one is still playing.
@@ -1003,7 +1005,7 @@ class MyAudioHandler extends BaseAudioHandler {
     if (!item.id.isStreaming &&
         item.artUri == null &&
         item.extras?['hasAlbumArt'] == true) {
-      final uri = await _artCache.getArtUri(item.id);
+      final uri = await _artCache.getArtUri(item.id, song: audioSignal.resolveSong(item.id));
       if (token != _activeToken || _isDisposed) return item;
       if (uri == null) return item;
       final updated = item.copyWith(artUri: uri);
@@ -1014,13 +1016,15 @@ class MyAudioHandler extends BaseAudioHandler {
     }
 
     if (item.id.isYt) {
-      final videoId = item.id.streamingId;
       final cached = _artCache.getArtPathSync(item.id);
       if (cached != null) return item.copyWith(artUri: Uri.file(cached));
 
-      final thumb = Uri.parse(youtubeDatasource.getArtworkUrl(videoId));
-      _artCache.getArt(item.id); // background download
-      return item.copyWith(artUri: thumb);
+      final song = audioSignal.resolveSong(item.id);
+      // Sync cache-only lookup: the YTM artwork search must never sit on the
+      // playback critical path ahead of _resolveSource.
+      final url = youtubeDatasource.getCachedSongArtworkUrl(song);
+      unawaited(_artCache.getArt(item.id, song: song)); // background download
+      return url.isEmpty ? item : item.copyWith(artUri: Uri.parse(url));
     }
 
     return item;

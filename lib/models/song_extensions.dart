@@ -73,6 +73,7 @@ class AudioAssetRef {
 extension SongExt on Song {
   /// True when this is a YouTube Music stream (`yt:<videoId>`).
   bool get isYt => streamingSource == SongSource.youtubeMusic;
+  bool get isYtMusic => isYt && !isYtVideo;
 
   /// True when this is a streamed song (YouTube Music, etc.).
   /// Alias for [isStreaming].

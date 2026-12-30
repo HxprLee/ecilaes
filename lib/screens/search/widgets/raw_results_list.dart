@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'package:material_ui/material_ui.dart';
+import '../../../router/routes.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../signals/audio_signal.dart';
@@ -54,11 +55,21 @@ class RawResultsList {
                     item['type']?.toString() ??
                     '');
           final thumbnails = item['thumbnails'];
-          final thumbnailUrl = (thumbnails is List && thumbnails.isNotEmpty)
-              ? youtubeDatasource.transformThumbnail(
-                  thumbnails.last['url'] ?? '',
-                )
-              : '';
+          final isVideo = filterType == SearchFilterType.videos ||
+              item['resultType'] == 'video';
+          String thumbnailUrl = '';
+          if (thumbnails is List && thumbnails.isNotEmpty) {
+            for (var i = thumbnails.length - 1; i >= 0; i--) {
+              final url = youtubeDatasource.transformThumbnail(
+                thumbnails[i]['url']?.toString() ?? '',
+                isYtVideo: isVideo,
+              );
+              if (url.isNotEmpty) {
+                thumbnailUrl = url;
+                break;
+              }
+            }
+          }
           final isCircular = filterType == SearchFilterType.artists;
 
           return ListTile(
@@ -121,7 +132,7 @@ class RawResultsList {
                 : null,
             onTap: () {
               if (filterType == SearchFilterType.videos &&
-                  item['videoId'] != null) {
+                  (item['videoId']?.toString().isNotEmpty ?? false)) {
                 final song = youtubeDatasource.mapToSong(item);
                 if (song == null) return;
                 searchSignal.ytBrowseResults.value = [
@@ -137,14 +148,14 @@ class RawResultsList {
                   item['browseId'] != null) {
                 navigatePush(
                   context,
-                  '/youtube/album/${Uri.encodeComponent(item['browseId'])}',
+                  '${AppRoutes.youtubeMusic}/album/${Uri.encodeComponent(item['browseId'])}',
                   extra: {'title': title, 'thumbnailUrl': thumbnailUrl},
                 );
               } else if (filterType == SearchFilterType.artists &&
                   (item['browseId'] != null)) {
                 navigatePush(
                   context,
-                  '/youtube/artist/${Uri.encodeComponent(item['browseId'])}',
+                  '${AppRoutes.youtubeMusic}/artist/${Uri.encodeComponent(item['browseId'])}',
                   extra: {'name': title, 'thumbnailUrl': thumbnailUrl},
                 );
               } else if ((filterType == SearchFilterType.community_playlists ||
@@ -157,10 +168,10 @@ class RawResultsList {
                 }
                 navigatePush(
                   context,
-                  '/youtube/playlist/${Uri.encodeComponent(playlistId)}',
+                  '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(playlistId)}',
                   extra: {'title': title, 'thumbnailUrl': thumbnailUrl},
                 );
-              } else if (item['videoId'] != null) {
+              } else if ((item['videoId']?.toString().isNotEmpty ?? false)) {
                 final song = youtubeDatasource.mapToSong(item);
                 if (song == null) return;
                 searchSignal.ytBrowseResults.value = [

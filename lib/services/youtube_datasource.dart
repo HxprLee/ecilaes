@@ -89,6 +89,7 @@ class YoutubeDatasource implements StreamingDatasource {
   /// In-memory LRU cache of radio song lists keyed by videoId. Bounded so
   /// power-radio users don't accumulate unbounded memory.
   final _LruCache<String, List<Song>> _radioCache = _LruCache(maxSize: 100);
+  Timer? _persistDebounce;
   bool _initialized = false;
   bool _initializing = false;
   String? _cookies;
@@ -97,24 +98,110 @@ class YoutubeDatasource implements StreamingDatasource {
   /// Cache: videoId → high-res YouTube Music thumbnail URL (square).
   /// Bounded so the URL cache cannot grow forever across the session.
   final _LruCache<String, String> _thumbnailCache = _LruCache(maxSize: 500);
+  final Map<String, Future<String>> _artworkLookups = {};
+
+  static const _ytFrameFallback = 'https://i.ytimg.com/vi/';
+
+  static String _ytVideoFrame(String videoId) =>
+      videoId.isEmpty ? '' : '$_ytFrameFallback$videoId/sddefault.jpg';
+
+  static bool _isYtVideoThumbnail(String? url) {
+    if (url == null || url.isEmpty) return false;
+    final uri = Uri.tryParse(url.startsWith('//') ? 'https:$url' : url);
+    final host = uri?.host.toLowerCase() ?? '';
+    return host == 'img.youtube.com' || host == 'i.ytimg.com';
+  }
+
+  /// Returns cached YTM square artwork for [videoId], fetching it once via
+  /// YTM search on a miss. Falls back to a YouTube video frame so a genuine
+  /// video always has thumbnail art.
+  Future<String> _ytmArtworkFor(String videoId) async {
+    if (videoId.isEmpty) return '';
+    final cached = _thumbnailCache.get(videoId);
+    if (cached != null && !_isYtVideoThumbnail(cached)) return cached;
+
+    final pending = _artworkLookups[videoId];
+    if (pending != null) return pending;
+
+    final lookup = _fetchYtmArtwork(videoId).whenComplete(
+      () => _artworkLookups.remove(videoId),
+    );
+    _artworkLookups[videoId] = lookup;
+    return lookup;
+  }
+
+  Future<String> _fetchYtmArtwork(String videoId) async {
+    try {
+      final results = await _sendRequest('search', {
+        'query': videoId,
+        'params': 'EgWKAQIIAWoMEA4QChADEAQQCRAF',
+      });
+      final sections = nav(results, [
+        ...SINGLE_COLUMN_TAB,
+        ...SECTION_LIST,
+      ], nullIfAbsent: true) as List?;
+      if (sections != null) {
+        for (final section in sections) {
+          final contents = (section as Map)['contents'] ?? section['items'];
+          if (contents is! List) continue;
+          for (final raw in contents) {
+            if (raw is! Map) continue;
+            final item = _normalizeYtmItem(Map<String, dynamic>.from(raw));
+            if (item['videoId'] == videoId) {
+              final song = mapToSong(item);
+              final url = song?.thumbnailUrl;
+              if (url != null && url.isNotEmpty && !_isYtVideoThumbnail(url)) {
+                _thumbnailCache.put(videoId, url);
+                return url;
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('YTM artwork lookup error for $videoId: $e');
+    }
+    return _ytVideoFrame(videoId);
+  }
 
   /// Get the cached YouTube Music artwork URL for a video ID.
-  /// Falls back to YouTube video thumbnail if not cached.
+  /// Resolves uncached IDs through YTM, falling back to a YT video frame.
   @override
-  String getArtworkUrl(String videoId) {
+  Future<String> getArtworkUrl(String videoId) => _ytmArtworkFor(videoId);
+
+  /// Synchronous cache-only lookup for UI builders. Returns a YT video frame
+  /// on miss; await [getArtworkUrl] to try the YTM square artwork lookup.
+  String getCachedArtworkUrl(String videoId) {
     final cached = _thumbnailCache.get(videoId);
-    if (cached != null) return cached;
-    if (videoId.isEmpty) return '';
-    return 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
+    if (cached != null && !_isYtVideoThumbnail(cached)) return cached;
+    return _ytVideoFrame(videoId);
   }
 
   /// Get the artwork URL for a Song.
-  /// Returns the thumbnailUrl stored on the Song if available (from YTM API),
-  /// otherwise falls back to the thumbnail cache, then YouTube CDN.
+  /// Returns [song.thumbnailUrl] when it is YTM artwork or a video frame,
+  /// otherwise falls back to the cached/looked-up artwork.
   @override
-  String getSongArtworkUrl(Song song) {
+  Future<String> getSongArtworkUrl(Song song) async {
     if (!song.isYt) return '';
-    return song.thumbnailUrl ?? getArtworkUrl(song.path.streamingId);
+    final url = song.thumbnailUrl;
+    if (url != null &&
+        url.isNotEmpty &&
+        (song.isYtVideo || !_isYtVideoThumbnail(url))) {
+      return url;
+    }
+    return getArtworkUrl(song.path.streamingId);
+  }
+
+  /// Synchronous cache-only variant of [getSongArtworkUrl] for UI builders.
+  String getCachedSongArtworkUrl(Song song) {
+    if (!song.isYt) return '';
+    final url = song.thumbnailUrl;
+    if (url != null &&
+        url.isNotEmpty &&
+        (song.isYtVideo || !_isYtVideoThumbnail(url))) {
+      return url;
+    }
+    return getCachedArtworkUrl(song.path.streamingId);
   }
 
   @override
@@ -325,7 +412,7 @@ class YoutubeDatasource implements StreamingDatasource {
   }
 
   @override
-  String transformThumbnail(String? url) {
+  String transformThumbnail(String? url, {bool isYtVideo = false}) {
     if (url == null || url.isEmpty) return '';
 
     // Fix protocol-relative URLs (e.g. //lh3.googleusercontent.com/...).
@@ -333,23 +420,20 @@ class YoutubeDatasource implements StreamingDatasource {
       url = 'https:$url';
     }
 
-    // For i.ytimg.com (YouTube CDN), strip only the token parameters that
-    // cause connection resets. Keep the rest of the query string intact so
-    // URLs with encoded sizing tokens still resolve correctly.
-    if (url.contains('i.ytimg.com')) {
+    if (_isYtVideoThumbnail(url)) {
+      // YTM video results carry sqp/rs tokens that can reset the connection.
       final uri = Uri.tryParse(url);
       if (uri != null && uri.hasQuery) {
-        final params = uri.queryParameters;
-        final safe = params.entries
+        final safe = uri.queryParameters.entries
             .where((e) => e.key != 'sqp' && e.key != 'rs')
-            .toList();
-        if (safe.isNotEmpty) {
-          final qs = safe.map((e) => '${e.key}=${e.value}').join('&');
-          url = '${uri.scheme}://${uri.host}${uri.path}?$qs';
-        } else {
-          url = '${uri.scheme}://${uri.host}${uri.path}';
-        }
+            .map((e) => '${e.key}=${e.value}')
+            .join('&');
+        url = safe.isEmpty
+            ? '${uri.scheme}://${uri.host}${uri.path}'
+            : '${uri.scheme}://${uri.host}${uri.path}?$safe';
       }
+      // Upgrade lower-res frames only; never downgrade maxresdefault.jpg.
+      return url.replaceAll(RegExp(r'/(hq|mq)default\.jpg$'), '/sddefault.jpg');
     }
 
     // Upgrade Google-hosted image size parameters to high-res.
@@ -358,6 +442,77 @@ class YoutubeDatasource implements StreamingDatasource {
         .replaceAll('=s60', '=s600')
         .replaceAll('=s120', '=s600')
         .replaceAll('=s68', '=s600');
+  }
+
+  /// Pick the highest-resolution thumbnail URL from a raw item.
+  /// Prefers YTM square art for music; video frames only for video items.
+  static String? _pickThumbnailUrl(Map<String, dynamic> dItem, {bool isYtVideo = false}) {
+    for (final key in ['thumbnails', 'thumbnail']) {
+      final dynamic value = dItem[key];
+      if (value is List) {
+        for (var i = value.length - 1; i >= 0; i--) {
+          final url = value[i]['url']?.toString();
+          if (url != null && url.isNotEmpty &&
+              (isYtVideo || !_isYtVideoThumbnail(url))) {
+            return url;
+          }
+        }
+      } else if (value is Map) {
+        final nested = value['thumbnails'];
+        final candidates = nested is List
+            ? nested.reversed
+            : [value];
+        for (final entry in candidates) {
+          final url = entry is Map ? entry['url']?.toString() : null;
+          if (url != null && url.isNotEmpty &&
+              (isYtVideo || !_isYtVideoThumbnail(url))) {
+            return url;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  static String? _staticNavString(dynamic node, List<String> path) {
+    dynamic current = node;
+    for (final key in path) {
+      if (current is! Map) return null;
+      current = current[key];
+    }
+    return current is String ? current : null;
+  }
+
+  static bool _isVideoItem(dynamic item) {
+    if (item is! Map) return false;
+    final resultType = (item['resultType'] ?? item['result_type'])?.toString().toLowerCase();
+    if (resultType == 'video') return true;
+    if (resultType == 'song') return false;
+    final videoType = (item['videoType'] ?? item['video_type'])?.toString();
+    if (videoType != null && videoType.isNotEmpty) {
+      return videoType != 'MUSIC_VIDEO_TYPE_ATV';
+    }
+    final category = (item['category'] ?? item['type'])?.toString().toLowerCase();
+    if (category == 'videos' || category == 'video') return true;
+    // Raw YTM home/browse renderers mark official music videos with
+    // MUSIC_VIDEO_TYPE_OMV / MUSIC_VIDEO_TYPE_UGC instead of ATV.
+    final raw = item['musicResponsiveListItemRenderer'] ??
+        item['musicTwoRowItemRenderer'];
+    if (raw is Map) {
+      final mvType = _staticNavString(raw, [
+        'overlay', 'musicItemThumbnailOverlayRenderer', 'content',
+        'musicPlayButtonRenderer', 'playNavigationEndpoint',
+        'watchEndpointMusicSupportedConfigs', 'watchEndpointMusicConfig',
+        'musicVideoType',
+      ]) ?? _staticNavString(raw, [
+        'navigationEndpoint', 'watchEndpointMusicSupportedConfigs',
+        'watchEndpointMusicConfig', 'musicVideoType',
+      ]);
+      if (mvType != null && mvType.isNotEmpty) {
+        return mvType != 'MUSIC_VIDEO_TYPE_ATV';
+      }
+    }
+    return false;
   }
 
   @override
@@ -388,32 +543,19 @@ class YoutubeDatasource implements StreamingDatasource {
         }
       }
 
-      final int? durationMs = dItem['durationMs'];
+      final int? durationMs = dItem['durationMs'] ??
+          (dItem['durationSeconds'] is num
+              ? (dItem['durationSeconds'] as num).toInt() * 1000
+              : null);
 
-      // Cache the YouTube Music thumbnail (square, high-res) and extract for the Song.
-      // Check 'thumbnails' first (YTM thumbnail list), then 'thumbnail' (raw YouTube thumbnail from watch playlist).
-      String? cachedThumbnailUrl;
-      if (videoId.isNotEmpty) {
-        // YTM thumbnail list (preferred) — used by search, albums, playlists, etc.
-        final thumbnails = dItem['thumbnails'];
-        if (thumbnails is List && thumbnails.isNotEmpty) {
-          final rawUrl = thumbnails.last['url']?.toString() ?? '';
-          if (rawUrl.isNotEmpty) {
-            cachedThumbnailUrl = transformThumbnail(rawUrl);
-            _thumbnailCache.put(videoId, cachedThumbnailUrl);
-          }
-        }
-        // Raw YouTube thumbnail — used by watch playlist (radio)
-        if (cachedThumbnailUrl == null) {
-          final rawThumb = dItem['thumbnail'];
-          if (rawThumb is List && rawThumb.isNotEmpty) {
-            final rawUrl = rawThumb.last['url']?.toString() ?? '';
-            if (rawUrl.isNotEmpty) {
-              cachedThumbnailUrl = transformThumbnail(rawUrl);
-              _thumbnailCache.put(videoId, cachedThumbnailUrl);
-            }
-          }
-        }
+      final isYtVideo = _isVideoItem(dItem);
+      final rawUrl = _pickThumbnailUrl(dItem, isYtVideo: isYtVideo);
+      final transformed = transformThumbnail(rawUrl, isYtVideo: isYtVideo);
+      final String? thumbnailUrl = transformed.isNotEmpty
+          ? transformed
+          : (isYtVideo ? _ytVideoFrame(videoId) : _thumbnailCache.get(videoId));
+      if (thumbnailUrl != null && !isYtVideo) {
+        _thumbnailCache.put(videoId, thumbnailUrl);
       }
 
       return Song(
@@ -422,8 +564,9 @@ class YoutubeDatasource implements StreamingDatasource {
         artist: artistName,
         album: albumName,
         duration: durationMs != null && durationMs > 0 ? Duration(milliseconds: durationMs) : null,
-        hasAlbumArt: true,
-        thumbnailUrl: cachedThumbnailUrl,
+        hasAlbumArt: thumbnailUrl != null,
+        thumbnailUrl: thumbnailUrl,
+        isYtVideo: isYtVideo,
       );
     } catch (e) {
       // Fallback for malformed track data (e.g. watch playlist items with non-standard structure)
@@ -436,6 +579,8 @@ class YoutubeDatasource implements StreamingDatasource {
         path: 'yt:$videoId',
         title: title,
         hasAlbumArt: true,
+        thumbnailUrl: _isVideoItem(dItem) ? _ytVideoFrame(videoId) : null,
+        isYtVideo: _isVideoItem(dItem),
       );
     }
   }
@@ -472,7 +617,27 @@ class YoutubeDatasource implements StreamingDatasource {
     await init();
     if (settingsSignal.useRustYtCatalog.value) {
       try {
-        return await ytCatalogRust.search(query, filter: filter, limit: limit);
+        final page = await ytCatalogRust.searchPage(
+          query,
+          filter: filter,
+        );
+        final results = page.items;
+        // Only follow continuations when a caller asks for more than the
+        // first page; the UI loads extra pages incrementally instead.
+        var token = page.continuation;
+        var remaining = limit - results.length;
+        while (token != null && token.isNotEmpty && remaining > 0) {
+          final next = await ytCatalogRust.searchContinuation(
+            token,
+            filter: filter,
+          );
+          final items = next.items;
+          if (items.isEmpty) break;
+          results.addAll(items.take(remaining));
+          token = next.continuation;
+          remaining -= items.length;
+        }
+        return results;
       } catch (e) {
         debugPrint('YTM search (Rust) error ($filter): $e');
         return [];
@@ -488,7 +653,13 @@ class YoutubeDatasource implements StreamingDatasource {
         filter: filter == null ? null : ytmusic_enums.SearchFilterType.values.byName(filter.name),
         limit: limit,
       );
-      return results.map((r) => r is Map ? Map<String, dynamic>.from(r) : <String, dynamic>{}).toList();
+      return results.map((r) {
+        final map = r is Map ? Map<String, dynamic>.from(r) : <String, dynamic>{};
+        if (filter == SearchFilterType.videos && map['resultType'] == null) {
+          map['resultType'] = 'video';
+        }
+        return map;
+      }).toList();
     } catch (e) {
       debugPrint('YTM search error ($filter): $e');
       return [];
@@ -519,7 +690,7 @@ class YoutubeDatasource implements StreamingDatasource {
       final sections = nav(results, [
         ...SINGLE_COLUMN_TAB,
         ...SECTION_LIST,
-      ]).toList();
+      ]) as List;
       for (final section in sections) {
         final contents = (section as Map)['contents'] ?? section['items'];
         if (contents is! List) continue;
@@ -527,7 +698,11 @@ class YoutubeDatasource implements StreamingDatasource {
           if (raw is! Map) continue;
           final item = _normalizeYtmItem(Map<String, dynamic>.from(raw));
           if (item['videoId'] == videoId) {
-            return mapToSong(item) ?? Song.fromPath('yt:$videoId');
+            final song = mapToSong(item);
+            if (song?.thumbnailUrl != null && song!.thumbnailUrl!.isNotEmpty) {
+              _thumbnailCache.put(videoId, song.thumbnailUrl!);
+            }
+            return song ?? Song.fromPath('yt:$videoId');
           }
         }
       }
@@ -546,25 +721,102 @@ class YoutubeDatasource implements StreamingDatasource {
   /// Call this on every item to ensure the thumbnail cache is populated.
   void cacheThumbnailsFromItem(Map<String, dynamic> item) {
     final videoId = item['videoId'];
-    if (videoId != null && videoId is String && videoId.isNotEmpty) {
-      final thumbnails = item['thumbnails'];
-      if (thumbnails is List && thumbnails.isNotEmpty) {
-        final rawUrl = thumbnails.last['url']?.toString() ?? '';
-        if (rawUrl.isNotEmpty) {
-          _thumbnailCache.put(videoId, transformThumbnail(rawUrl));
-        }
+    if (videoId is String && videoId.isNotEmpty) {
+      final rawUrl = _pickThumbnailUrl(item, isYtVideo: _isVideoItem(item));
+      if (rawUrl != null && rawUrl.isNotEmpty) {
+        final url = transformThumbnail(rawUrl);
+        if (url.isNotEmpty) _thumbnailCache.put(videoId, url);
       }
     }
   }
 
+  @visibleForTesting
+  List<Map<String, dynamic>> parseWatchPlaylistSafeForTest(List<dynamic> contents) =>
+      _parseWatchPlaylistSafe(contents);
+
+  @visibleForTesting
+  dynamic homeContinuation(Map<String, dynamic> response) => nav(response, [
+        ...SINGLE_COLUMN_TAB,
+        'sectionListRenderer',
+        'continuations',
+        0,
+      ], nullIfAbsent: true);
+
   @override
   Future<List<Map<String, dynamic>>> getHomeSections() async {
+    await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        final sections = await ytCatalogRust.getHomeSections();
+        final mapped = sections.map((section) {
+          final items = (section['items'] as List? ?? []).map((item) {
+            if (item is! Map) return <String, dynamic>{};
+            final normalized = Map<String, dynamic>.from(item);
+            if (_isVideoItem(item)) normalized['resultType'] = 'video';
+            final browseId = normalized['browseId']?.toString() ?? '';
+            if (browseId.startsWith('VL')) {
+              normalized['browseId'] = browseId.substring(2);
+            }
+            return normalized;
+          }).toList();
+          return <String, dynamic>{'title': section['title'], 'items': items};
+        }).toList();
+        YTCacheHelper.writeStampedCache('home_sections', mapped);
+        return mapped;
+      } catch (e) {
+        debugPrint('YTM getHomeSections (Rust) error: $e');
+        return [];
+      }
+    }
     try {
-      final response = await _sendRequest('browse', {'browseId': 'FEmusic_home'});
+      final body = <String, dynamic>{'browseId': 'FEmusic_home'};
+      final response = await _sendRequest('browse', body);
       final results = nav(response, [...SINGLE_COLUMN_TAB, ...SECTION_LIST]);
       final home = parseMixedContent(List<Map<String, dynamic>>.from(results as List));
 
-      final mapped = home.map((section) {
+      // Rust get_home follows sectionListContinuation up to the section
+      // limit; mirror that so both catalog paths show the same sections.
+      const maxSections = 40;
+      const maxContinuations = 20;
+      dynamic continuation = homeContinuation(response);
+      for (var page = 0;
+          page < maxContinuations && home.length < maxSections && continuation != null;
+          page++) {
+        String? token;
+        if (continuation is Map) {
+          token = continuation['continuationCommand']?['token']?.toString() ??
+              continuation['nextContinuationData']?['continuation']?.toString() ??
+              continuation['nextContinuationData']?['token']?.toString();
+        }
+        if (token == null || token.isEmpty) break;
+        final encoded = Uri.encodeComponent(token);
+        final Map<String, dynamic> next;
+        try {
+          next = await _sendRequest(
+            'browse',
+            {'browseId': 'FEmusic_home'},
+            additionalParams: '&ctoken=$encoded&continuation=$encoded',
+          );
+        } catch (e) {
+          debugPrint('YTM getHome continuation error: $e');
+          break;
+        }
+        final rows = nav(next, [
+          'continuationContents',
+          'sectionListContinuation',
+          'items',
+        ], nullIfAbsent: true) as List?;
+        if (rows == null || rows.isEmpty) break;
+        home.addAll(parseMixedContent(List<Map<String, dynamic>>.from(rows)));
+        continuation = nav(next, [
+          'continuationContents',
+          'sectionListContinuation',
+          'continuations',
+          0,
+        ], nullIfAbsent: true);
+      }
+
+      final mapped = home.take(maxSections).map((section) {
         final contents = section['contents'] as List? ?? [];
         final normalizedContents = contents.map((item) {
           if (item is Map) {
@@ -682,7 +934,11 @@ class YoutubeDatasource implements StreamingDatasource {
     }
   }
 
-  Future<Map<String, dynamic>> _sendRequest(String endpoint, Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> _sendRequest(
+    String endpoint,
+    Map<String, dynamic> body, {
+    String additionalParams = '',
+  }) async {
     final rawUserCookie = settingsSignal.ytAuthCookie.value;
     final userCookie = rawUserCookie?.replaceAll(RegExp(r'[^\x20-\x7E]'), '');
     
@@ -727,7 +983,7 @@ class YoutubeDatasource implements StreamingDatasource {
     try {
       final response = await http
           .post(
-            Uri.parse('https://music.youtube.com/youtubei/v1/$endpoint?alt=json'),
+            Uri.parse('https://music.youtube.com/youtubei/v1/$endpoint?alt=json$additionalParams'),
             headers: headers,
             body: jsonEncode(body),
           )
@@ -830,6 +1086,14 @@ class YoutubeDatasource implements StreamingDatasource {
 
     // Already flat (e.g. search results, album tracks)
     if (dItem.containsKey('videoId') && dItem['videoId'] is String) {
+      if (dItem['resultType'] == null) {
+        final videoType = dItem['videoType'];
+        if (videoType != null && videoType.toString().isNotEmpty) {
+          dItem['resultType'] = videoType.toString() == 'MUSIC_VIDEO_TYPE_ATV'
+              ? 'song'
+              : 'video';
+        }
+      }
       return dItem;
     }
 
@@ -849,6 +1113,7 @@ class YoutubeDatasource implements StreamingDatasource {
       if (watchVid != null && watchVid is String && watchVid.isNotEmpty) {
         normalized['videoId'] = watchVid;
       }
+      if (_isVideoItem(twoRow)) normalized['resultType'] = 'video';
 
       // Subtitle -> artists + album
       final subtitleRuns = twoRow['subtitle']?['runs'];
@@ -928,6 +1193,7 @@ class YoutubeDatasource implements StreamingDatasource {
 
       // playlistId at top level
       normalized['playlistId'] = dItem['playlistId'] ?? '';
+      if (_isVideoItem(renderer)) normalized['resultType'] = 'video';
 
       return normalized;
     }
@@ -955,7 +1221,7 @@ class YoutubeDatasource implements StreamingDatasource {
     }
   }
 
-  List<Map<String, dynamic>> _parseTwoRowItems(List<dynamic> items) {
+  List<Map<String, dynamic>> _parseTwoRowItems(List<dynamic> items, {bool isVideoSection = false}) {
     final List<Map<String, dynamic>> parsed = [];
     for (final item in items) {
       final renderer = item['musicTwoRowItemRenderer'];
@@ -968,9 +1234,17 @@ class YoutubeDatasource implements StreamingDatasource {
 
       String thumbnailUrl = '';
       final thumbnails = renderer['thumbnailRenderer']?['musicThumbnailRenderer']?['thumbnail']?['thumbnails'];
+      final isVideo = isVideoSection || _isVideoItem(renderer);
       if (thumbnails is List && thumbnails.isNotEmpty) {
-        thumbnailUrl = transformThumbnail(thumbnails.last['url'] ?? '');
+        for (var i = thumbnails.length - 1; i >= 0; i--) {
+          final url = transformThumbnail(thumbnails[i]['url']?.toString(), isYtVideo: isVideo);
+          if (url.isNotEmpty) {
+            thumbnailUrl = url;
+            break;
+          }
+        }
       }
+      final watchVid = renderer['navigationEndpoint']?['watchEndpoint']?['videoId'];
 
       String subtitle = '';
       final subtitles = renderer['subtitle']?['runs'];
@@ -984,14 +1258,40 @@ class YoutubeDatasource implements StreamingDatasource {
         parsedThumbs = [{'url': thumbnailUrl}];
       }
 
-      if (browseId.isNotEmpty) {
-        parsed.add({
+      if (browseId.isNotEmpty || (isVideo && watchVid is String && watchVid.isNotEmpty)) {
+        final entry = <String, dynamic>{
           'title': title,
-          'browseId': browseId,
           'thumbnailUrl': thumbnailUrl,
           'thumbnails': parsedThumbs,
+          'subtitle': subtitle,
           'description': subtitle,
-        });
+          'resultType': isVideo ? 'video' : null,
+        };
+        if (browseId.isNotEmpty) entry['browseId'] = browseId;
+        if (isVideo && watchVid is String && watchVid.isNotEmpty) {
+          entry['videoId'] = watchVid;
+        }
+        parsed.add(entry);
+      }
+    }
+    return parsed;
+  }
+
+  List<Map<String, dynamic>> parseExploreSongRowsForTest(List<dynamic> items) =>
+      _parseExploreSongRows(items);
+
+  /// Parses song carousels in Explore (Top Songs). Those rows use
+  /// `musicResponsiveListItemRenderer`, which carries a videoId rather than a
+  /// browseId, so `_parseTwoRowItems` would drop every one of them.
+  List<Map<String, dynamic>> _parseExploreSongRows(List<dynamic> items) {
+    final parsed = <Map<String, dynamic>>[];
+    for (final item in items) {
+      if (item is! Map) continue;
+      final mrlir = item['musicResponsiveListItemRenderer'];
+      if (mrlir is Map) {
+        parsed.add(_normalizeYtmItem({'musicResponsiveListItemRenderer': mrlir}));
+      } else if (item['musicTwoRowItemRenderer'] is Map) {
+        parsed.addAll(_parseTwoRowItems([item]));
       }
     }
     return parsed;
@@ -1000,6 +1300,16 @@ class YoutubeDatasource implements StreamingDatasource {
   @override
   Future<Map<String, dynamic>> getExplore() async {
     await init();
+    if (settingsSignal.useRustYtCatalog.value) {
+      try {
+        final explore = await ytCatalogRust.getExplore();
+        YTCacheHelper.writeStampedCache('explore', explore);
+        return explore;
+      } catch (e) {
+        debugPrint('YTM getExplore (Rust) error: $e');
+        return {};
+      }
+    }
     try {
       final response = await _sendRequest('browse', {'browseId': 'FEmusic_explore'});
       
@@ -1031,17 +1341,14 @@ class YoutubeDatasource implements StreamingDatasource {
             }
             explore['moods_and_genres'] = categoryList;
           } else if (browseId == 'FEmusic_new_releases_videos') {
-            explore['new_videos'] = _parseTwoRowItems(contents);
+            explore['new_videos'] = _parseTwoRowItems(contents, isVideoSection: true);
           } else if (browseId.startsWith('VLPL')) {
             explore['top_songs'] = {
               'playlist': browseId,
-              'items': _parseTwoRowItems(contents),
+              'items': _parseExploreSongRows(contents),
             };
           } else if (browseId.startsWith('VLOLA')) {
-            explore['trending'] = {
-              'playlist': browseId,
-              'items': _parseTwoRowItems(contents),
-            };
+            // Trending is intentionally omitted from both catalog paths.
           }
         }
       }
@@ -1402,25 +1709,22 @@ class YoutubeDatasource implements StreamingDatasource {
         }).toList();
       }
 
-      // Get albums list (raw maps with browseId, title, thumbnails, year)
-      final albumsSection = artist['albums'];
-      List<Map<String, dynamic>> albums = [];
-      if (albumsSection is Map && albumsSection['results'] is List) {
-        albums = (albumsSection['results'] as List).map((a) {
-          final m = a is Map ? Map<String, dynamic>.from(a) : <String, dynamic>{};
-          return m;
-        }).toList();
+      List<Map<String, dynamic>> rawList(dynamic section) {
+        if (section is List) {
+          return section
+              .map((a) => a is Map ? Map<String, dynamic>.from(a) : <String, dynamic>{})
+              .toList();
+        }
+        if (section is Map && section['results'] is List) {
+          return (section['results'] as List)
+              .map((a) => a is Map ? Map<String, dynamic>.from(a) : <String, dynamic>{})
+              .toList();
+        }
+        return [];
       }
 
-      // Singles
-      final singlesSection = artist['singles'];
-      List<Map<String, dynamic>> singles = [];
-      if (singlesSection is Map && singlesSection['results'] is List) {
-        singles = (singlesSection['results'] as List).map((a) {
-          final m = a is Map ? Map<String, dynamic>.from(a) : <String, dynamic>{};
-          return m;
-        }).toList();
-      }
+      final albums = rawList(artist['albums']);
+      final singles = rawList(artist['singles']);
 
       return {
         'name': artist['name'] ?? 'Unknown Artist',
@@ -1484,41 +1788,60 @@ class YoutubeDatasource implements StreamingDatasource {
   /// Uses YouTube Music's native radio endpoint (getWatchPlaylist with radio=true).
   /// The first track is skipped since it is the seed/current song.
   @override
-  Future<List<Song>> getRadioSongs(String videoId, {int limit = 25}) async {
+  Future<List<Song>> getRadioSongs(String videoId, {int limit = 51}) async {
     await init();
-    if (_ytm == null) return [];
-
     final cached = _radioCache.get(videoId);
     if (cached != null) {
       return cached;
     }
 
     List<Song>? result;
-    for (int attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) {
-        await Future.delayed(Duration(milliseconds: 200 * (1 << attempt)));
-      }
+    if (settingsSignal.useRustYtCatalog.value) {
       try {
-        // Bypass ytmusicapi_dart's parseWatchPlaylist (force-unwraps null
-        // primaryRenderer / counterpart / tabs and throws TypeError on
-        // malformed watch items). We send the same 'next' request ourselves
-        // and parse the raw panel contents locally.
-        final rawContents = await _fetchRadioPanelContents(videoId, limit: limit);
-        if (rawContents.isNotEmpty) {
-          final parsed = _parseWatchPlaylistSafe(rawContents);
-          if (parsed.isNotEmpty) {
-            result = parsed.skip(1).map(mapToSong).whereType<Song>().toList();
-            break;
-          }
-        }
-      } on TypeError {
-        // Deterministic cast failure — retrying yields the same error.
-        debugPrint(
-          'YTM getRadioSongs: parse error in response, returning empty',
-        );
-        break;
+        final watch = await ytCatalogRust.getRadio(videoId, limit: limit);
+        final tracks = watch['tracks'] as List? ?? [];
+        result = tracks
+            .map(mapToSong)
+            .whereType<Song>()
+            .where((s) => s.path.streamingId != videoId)
+            .toList();
       } catch (e) {
-        debugPrint('YTM getRadioSongs error (attempt ${attempt + 1}): $e');
+        debugPrint('YTM getRadioSongs (Rust) error: $e');
+      }
+    }
+    // The Rust catalog can return an empty list for a seed it cannot serve
+    // (e.g. a plain YouTube video); fall through to the 3-retry Dart path.
+    if (result == null || result.isEmpty) {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          await Future.delayed(Duration(milliseconds: 200 * (1 << attempt)));
+        }
+        try {
+          // Bypass ytmusicapi_dart's parseWatchPlaylist (force-unwraps null
+          // primaryRenderer / counterpart / tabs and throws TypeError on
+          // malformed watch items). We send the same 'next' request ourselves
+          // and parse the raw panel contents locally.
+          final rawContents = await _fetchRadioPanelContents(videoId);
+          if (rawContents.isNotEmpty) {
+            final parsed = _parseWatchPlaylistSafe(rawContents);
+            if (parsed.isNotEmpty) {
+              result = parsed
+                  .where((t) => t['videoId'] != videoId)
+                  .map(mapToSong)
+                  .whereType<Song>()
+                  .toList();
+              break;
+            }
+          }
+        } on TypeError {
+          // Deterministic cast failure — retrying yields the same error.
+          debugPrint(
+            'YTM getRadioSongs: parse error in response, returning empty',
+          );
+          break;
+        } catch (e) {
+          debugPrint('YTM getRadioSongs error (attempt ${attempt + 1}): $e');
+        }
       }
     }
 
@@ -1535,13 +1858,7 @@ class YoutubeDatasource implements StreamingDatasource {
   /// upstream `parseWatchPlaylist` because it throws on malformed items.
   /// Continuations are intentionally skipped — the first page is enough
   /// to seed a radio queue.
-  Future<List<dynamic>> _fetchRadioPanelContents(
-    String videoId, {
-    int limit = 25,
-  }) async {
-    final ytm = _ytm;
-    if (ytm == null) return const [];
-
+  Future<List<dynamic>> _fetchRadioPanelContents(String videoId) async {
     final body = <String, dynamic>{
       'enablePersistentPlaylistPanel': true,
       'isAudioOnly': true,
@@ -1550,8 +1867,7 @@ class YoutubeDatasource implements StreamingDatasource {
       'playlistId': 'RDAMVM$videoId',
       'params': 'wAEB',
     };
-
-    final response = await ytm.sendRequest('next', body);
+    final response = await _sendRequest('next', body);
 
     final watchNextRenderer = nav(response, [
       'contents',
@@ -1568,7 +1884,6 @@ class YoutubeDatasource implements StreamingDatasource {
 
     if (panel is! Map) return const [];
     final contents = panel['contents'];
-    if (contents is List && contents.length >= limit) return contents;
     return contents is List ? contents : const [];
   }
 
@@ -1614,6 +1929,7 @@ class YoutubeDatasource implements StreamingDatasource {
             nullIfAbsent: true,
           ),
           'thumbnail': nav(data, THUMBNAIL, nullIfAbsent: true),
+          'thumbnails': nav(data, THUMBNAIL, nullIfAbsent: true),
         };
 
         final longByline = data['longBylineText'];
@@ -1639,13 +1955,19 @@ class YoutubeDatasource implements StreamingDatasource {
 
   void _cacheRadioSongs(String videoId, List<Song> songs) {
     _radioCache.put(videoId, songs);
-    _persistRadioCache();
+    // ponytail: single trailing write; radio_cache.json is best-effort,
+    // the in-memory LRU is the authority for the session.
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(const Duration(milliseconds: 500), () {
+      unawaited(_persistRadioCache());
+    });
   }
 
   Future<void> _persistRadioCache() async {
-    if (_cacheDir == null) return;
+    final cacheDir = _cacheDir;
+    if (cacheDir == null) return;
     try {
-      final file = File('$_cacheDir/radio_cache.json');
+      final file = File('$cacheDir/radio_cache.json');
       final data = <String, List<Map<String, dynamic>>>{};
       for (final entry in _radioCache.entries) {
         data[entry.key] = entry.value.map(_songToJson).toList();
@@ -1664,6 +1986,11 @@ class YoutubeDatasource implements StreamingDatasource {
         final songs = (value as List)
             .map((e) => _songFromJson(e as Map<String, dynamic>))
             .toList();
+        // Drop seeds whose radio batch was cached with missing artwork — they
+        // were produced by the old thumbnail parser and must be re-fetched.
+        if (songs.any((s) => s.thumbnailUrl == null || s.thumbnailUrl!.isEmpty)) {
+          return;
+        }
         _radioCache.put(key, songs);
       });
     } catch (_) {}
@@ -1783,22 +2110,27 @@ Map<String, dynamic> _adaptArtistDetail(Map<String, dynamic> artist) {
     topSongs = (songsSection['results'] as List).map(mapToSong).whereType<Song>().toList();
   }
   List<Map<String, dynamic>> toRawList(dynamic section) {
-    if (section is Map && section['results'] is List) {
-      return (section['results'] as List)
+    final list = section is Map ? section['results'] : section;
+    if (list is List) {
+      return list
           .map((e) => e is Map ? Map<String, dynamic>.from(e) : <String, dynamic>{})
           .toList();
     }
     return [];
   }
   return {
+    'name': artist['name'] ?? 'Unknown Artist',
     'title': artist['name'] ?? 'Unknown Artist',
     'thumbnailUrl': thumbnailUrl,
+    'subscribers': artist['subscribers'] ?? '',
+    'channelId': artist['channelId'] ?? '',
+    'topSongs': topSongs,
     'songs': {'results': topSongs},
-    'albums': {'results': toRawList(artist['albums'])},
-    'singles': {'results': toRawList(artist['singles'])},
-    'videos': {'results': toRawList(artist['videos'])},
-    'playlists': {'results': toRawList(artist['playlists'])},
-    'related': {'results': toRawList(artist['related'])},
+    'albums': toRawList(artist['albums']),
+    'singles': toRawList(artist['singles']),
+    'videos': toRawList(artist['videos']),
+    'playlists': toRawList(artist['playlists']),
+    'related': toRawList(artist['related']),
     'description': artist['description'] ?? '',
   };
 }

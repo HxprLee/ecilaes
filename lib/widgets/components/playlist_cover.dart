@@ -125,9 +125,13 @@ class PlaylistCover extends StatelessWidget {
 
   Widget _buildSongArt(Song song, String? artDir) {
     if (song.isYt) {
-      final videoId = song.path.streamingId;
-      return _buildImage(
-        NetworkImage(youtubeDatasource.getArtworkUrl(videoId)),
+      return FutureBuilder<String>(
+        future: youtubeDatasource.getSongArtworkUrl(song),
+        builder: (context, snapshot) {
+          final url = snapshot.data;
+          if (url == null || url.isEmpty) return _buildPlaceholder(context);
+          return _buildImage(NetworkImage(url));
+        },
       );
     }
     final path = SongTile.getArtPath(song.path, artDir);
@@ -213,17 +217,7 @@ child: FaIcon(
   }
 
   Widget _buildGridItem(Song song, String? artDir) {
-    ImageProvider image;
-    if (song.isYt) {
-      final videoId = song.path.streamingId;
-      image = NetworkImage(youtubeDatasource.getArtworkUrl(videoId));
-    } else {
-      image = FileImage(File(SongTile.getArtPath(song.path, artDir)));
-    }
-    return Container(
-      decoration: BoxDecoration(
-        image: DecorationImage(image: image, fit: BoxFit.cover),
-      ),
-    );
+    if (song.isYt) return _buildSongArt(song, artDir);
+    return _buildImage(FileImage(File(SongTile.getArtPath(song.path, artDir))));
   }
 }

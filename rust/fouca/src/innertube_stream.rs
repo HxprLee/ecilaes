@@ -42,6 +42,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::innertube::{pick_stream, check_playability, InnerTube, StreamInfo, YouTubeClient};
+use crate::innertube::{has_playable_aac, playable_formats};
 use crate::stream::LoudnessMode;
 
 pub const CIPHER_REASON: &str =
@@ -49,12 +50,14 @@ pub const CIPHER_REASON: &str =
 
 /// The ordered client rotation, best-first.
 ///
-/// `VISION_OS` and `IPAD_OS` are first because they historically return
-/// unciphered progressive URLs; the rest are fallbacks when YouTube
-/// refuses those clients.
+/// `VISION_OS`, `IPAD_OS`, and `ANDROID` return unciphered progressive URLs;
+/// `ANDROID` is also the main client for regular YouTube videos, which the
+/// music clients refuse with "The page needs to be reloaded." or
+/// `LOGIN_REQUIRED`.
 pub const STREAM_CLIENTS: &[&YouTubeClient] = &[
     &YouTubeClient::VISION_OS,
     &YouTubeClient::IPAD_OS,
+    &YouTubeClient::ANDROID,
     &YouTubeClient::ANDROID_MUSIC,
     &YouTubeClient::TVHTML5,
     &YouTubeClient::WEB_REMIX,
@@ -78,16 +81,19 @@ pub enum YtStreamPlan {
 }
 
 impl YtStreamPlan {
-    /// Loudness correction to pass into `StreamBuffer`.
+    /// Loudness to pass into `StreamBuffer`, with its mode.
     ///
-    /// `loudnessDb` is a boost YouTube already applied to the encoded
-    /// audio, so the engine has to negate it (never apply it again).
+    /// `loudnessDb` is the raw boost YouTube already applied to the encoded
+    /// audio, carried verbatim with `UndoAppliedBoost`: the engine negates
+    /// it in `track_gain_correction_db`. Negating here too would cancel
+    /// that out and play the track *louder* by the full boost (the cached
+    /// path, which writes the raw value to the sidecar, would disagree).
     pub fn loudness(&self) -> Option<(f64, LoudnessMode)> {
         let db = match self {
             Self::Direct(info) => info.loudness_db,
             Self::Fragments { loudness_db, .. } => *loudness_db,
         };
-        db.map(|v| (-v, LoudnessMode::UndoAppliedBoost))
+        db.map(|v| (v, LoudnessMode::UndoAppliedBoost))
     }
 
     pub fn bitrate_kbps(&self) -> Option<u32> {
@@ -98,9 +104,8 @@ impl YtStreamPlan {
     }
 }
 
-/// Per-client health: a client that returned a bot-check or refusal is
-/// skipped for a short cooldown, so a failing client doesn't cost a round
-/// trip on every track.
+/// Per-client health: a client that hit a bot-check is skipped for a short
+/// cooldown, so a failing client doesn't cost a round trip on every track.
 #[derive(Default)]
 struct ClientHealth {
     failed_at: Mutex<HashMap<&'static str, Instant>>,
@@ -119,6 +124,14 @@ fn is_cooling_down(client: &YouTubeClient) -> bool {
         .get(client.name)
         .map(|t| t.elapsed() < COOLDOWN)
         .unwrap_or(false)
+}
+
+/// Only a bot-check is a temporary client outage worth a cooldown.
+/// `UNPLAYABLE` ("The page needs to be reloaded.") and `LOGIN_REQUIRED`
+/// are video- or client-specific, so cooling a client down for them would
+/// skip a working client on the next track.
+fn is_temporary_refusal(reason: &str) -> bool {
+    reason.contains("not a bot")
 }
 
 fn mark_failed(client: &YouTubeClient) {
@@ -172,7 +185,7 @@ pub async fn extract(
                 r
             }
             Err(reason) => {
-                if reason.contains("not a bot") || reason.contains("LOGIN_REQUIRED") {
+                if is_temporary_refusal(&reason) {
                     mark_failed(client);
                 }
                 reasons.push(format!("{}: {}", client.name, reason));
@@ -204,7 +217,7 @@ pub async fn extract(
     }
     Err(reasons
         .into_iter()
-        .next()
+        .last()
         .unwrap_or_else(|| "YouTube returned no playable stream for this track".to_string()))
 }
 
@@ -230,17 +243,17 @@ async fn extract_fallback(
         .iter()
         .filter(|f| {
             let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-            mime.starts_with("audio/mp4") || mime.starts_with("audio/webm")
+            has_playable_aac(f)
+                || mime.starts_with("audio/webm")
+                || (mime.starts_with("video/webm") && mime.contains("opus"))
         })
         .collect();
     audio.sort_by_key(|f| {
-        let is_mp4 = f
-            .get("mimeType")
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .starts_with("audio/mp4");
+        let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+        let adaptive = mime.starts_with("audio/");
+        let is_mp4 = has_playable_aac(f);
         let bitrate = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-        (is_mp4, bitrate)
+        (adaptive, is_mp4, bitrate)
     });
 
     for format in audio.iter().rev() {
@@ -262,14 +275,10 @@ async fn extract_fallback(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let mime = format
-            .get("mimeType")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
         return Ok(YtStreamPlan::Direct(StreamInfo {
             url,
             headers: client.stream_headers(),
-            codec: if mime.starts_with("audio/mp4") { "AAC" } else { "Opus" }.into(),
+            codec: if has_playable_aac(format) { "AAC" } else { "Opus" }.into(),
             bitrate: format.get("bitrate").and_then(|v| v.as_i64()),
             loudness_db: format.get("loudnessDb").and_then(|v| v.as_f64()).or(loudness),
             duration_ms: format.get("approxDurationMs").and_then(|v| v.as_u64()),
@@ -688,6 +697,25 @@ mod tests {
     }
 
     #[test]
+    fn the_client_rotation_covers_regular_youtube_videos() {
+        assert_eq!(
+            STREAM_CLIENTS.iter().position(|c| c.name == "ANDROID"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn unplayable_does_not_cool_down_a_client() {
+        assert!(!is_temporary_refusal("The page needs to be reloaded."));
+        assert!(!is_temporary_refusal("LOGIN_REQUIRED: Please sign in"));
+        assert!(is_temporary_refusal("Sign in to confirm you're not a bot"));
+        mark_failed(&YouTubeClient::VISION_OS);
+        assert!(is_cooling_down(&YouTubeClient::VISION_OS));
+        client_health().failed_at.lock().unwrap().remove("VISIONOS");
+        assert!(!is_cooling_down(&YouTubeClient::VISION_OS));
+    }
+
+    #[test]
     fn sabr_and_po_token_are_detected() {
         let data = json!({
             "streamingData": {"serverAbrStreamingUrl": "https://rr1.googlevideo.com/sabr"}
@@ -705,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn loudness_plan_negates_youtubes_applied_boost() {
+    fn loudness_plan_carries_youtubes_boost_verbatim() {
         let info = StreamInfo {
             url: "https://rr1.googlevideo.com/a".into(),
             headers: HashMap::new(),
@@ -718,7 +746,12 @@ mod tests {
             init_range_end: None,
         };
         let plan = YtStreamPlan::Direct(info);
-        assert_eq!(plan.loudness(), Some((-6.69, LoudnessMode::UndoAppliedBoost)));
+        let (db, mode) = plan.loudness().expect("the plan should carry loudness");
+        assert_eq!(db, 6.69);
+        assert_eq!(mode, LoudnessMode::UndoAppliedBoost);
+        // The engine reads UndoAppliedBoost as "negate this", so plan +
+        // engine together must attenuate by the boost, never boost twice.
+        assert_eq!(crate::core::track_gain_correction_db(plan.loudness()), -6.69);
         assert_eq!(plan.bitrate_kbps(), Some(128));
     }
 

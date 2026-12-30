@@ -37,8 +37,11 @@ use serde_json::{json, Value};
 
 use crate::innertube_auth::{user_context, AuthState, YtAuthConfig};
 
-/// The InnerTube endpoint every request goes to.
+/// The InnerTube base every player request goes to for music clients.
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
+
+/// The base for regular YouTube clients (`ANDROID`, `WEB`, ...).
+const YT_API_BASE: &str = "https://www.youtube.com/youtubei/v1";
 
 /// The YouTube Music web origin.
 pub const YTM_DOMAIN: &str = "https://music.youtube.com";
@@ -216,24 +219,33 @@ impl YouTubeClient {
     pub fn stream_headers(&self) -> HashMap<String, String> {
         let mut h = HashMap::new();
         h.insert("User-Agent".to_string(), self.user_agent.to_string());
-        let is_remix = self.name == "WEB_REMIX";
-        h.insert(
-            "Referer".to_string(),
-            if is_remix {
-                "https://music.youtube.com/".to_string()
-            } else {
-                "https://www.youtube.com/".to_string()
-            },
-        );
-        h.insert(
-            "Origin".to_string(),
-            if is_remix {
-                "https://music.youtube.com".to_string()
-            } else {
-                "https://www.youtube.com".to_string()
-            },
-        );
+        h.insert("Referer".to_string(), format!("{}/", self.origin()));
+        h.insert("Origin".to_string(), self.origin().to_string());
         h
+    }
+
+    /// The InnerTube API base this client speaks to. Regular YouTube clients
+    /// (`ANDROID`, `WEB`, `VISIONOS`, ...) are sent to `www.youtube.com`,
+    /// while YouTube Music clients stay on `music.youtube.com`.
+    pub fn api_base(&self) -> &'static str {
+        if self.is_music() {
+            API_BASE
+        } else {
+            YT_API_BASE
+        }
+    }
+
+    /// The browser origin matching [Self::api_base].
+    pub fn origin(&self) -> &'static str {
+        if self.is_music() {
+            YTM_DOMAIN
+        } else {
+            "https://www.youtube.com"
+        }
+    }
+
+    fn is_music(&self) -> bool {
+        matches!(self.name, "WEB_REMIX" | "ANDROID_MUSIC" | "IOS_MUSIC")
     }
 }
 
@@ -303,7 +315,7 @@ pub struct InnerTube {
     /// Used for stream calls; it has a shorter timeout and follows no
     /// redirects beyond the first.
     stream_http: reqwest::Client,
-    visitor_data: RwLock<Option<String>>,
+    pub(crate) visitor_data: RwLock<Option<String>>,
     pub(crate) stream_cache: RwLock<HashMap<String, StreamInfo>>,
     auth: Arc<AuthState>,
 }
@@ -442,7 +454,7 @@ impl InnerTube {
         mut body: Value,
         query: &[(&str, &str)],
     ) -> Result<Value, String> {
-        let mut url = format!("{API_BASE}/{endpoint}?prettyPrint=false");
+        let mut url = format!("{}/{endpoint}?prettyPrint=false", client.api_base());
         for (k, v) in query {
             let encoded_v: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
             url.push_str(&format!("&{k}={encoded_v}"));
@@ -469,8 +481,8 @@ impl InnerTube {
             .header("X-Goog-Api-Format-Version", "1")
             .header("X-YouTube-Client-Name", client.id)
             .header("X-YouTube-Client-Version", client.version)
-            .header("X-Origin", "https://music.youtube.com")
-            .header("Referer", "https://music.youtube.com/");
+            .header("X-Origin", client.origin())
+            .header("Referer", format!("{}/", client.origin()));
 
         if let Some(ref v) = visitor {
             req = req.header("X-Goog-Visitor-Id", v);
@@ -666,6 +678,34 @@ pub fn check_playability(response: &Value) -> Result<Value, String> {
 /// The best AAC in an MP4 wins, because the decoder plays it everywhere.
 /// Opus in a WebM is only a last resort: the decoder has no Opus codec, so
 /// a WebM would be a track that cannot play.
+/// True when a format carries a playable AAC track (`mp4a` in its codecs).
+pub fn has_playable_aac(format: &Value) -> bool {
+    let mime = format.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+    mime.starts_with("audio/mp4")
+        || (mime.starts_with("video/mp4") && mime.contains("mp4a."))
+}
+
+/// Formats YouTube can actually decode: adaptive AAC/Opus plus progressive
+/// muxed `video/mp4` with an AAC track. Regular YouTube videos often offer
+/// no direct `audio/mp4` adaptive format, only a muxed progressive one.
+pub fn playable_formats(response: &Value) -> Vec<&Value> {
+    let Some(streaming) = response.get("streamingData") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["adaptiveFormats", "formats"] {
+        if let Some(arr) = streaming.get(key).and_then(|v| v.as_array()) {
+            out.extend(arr.iter().filter(|f| {
+                let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+                has_playable_aac(f)
+                    || mime.starts_with("audio/webm")
+                    || (mime.starts_with("video/webm") && mime.contains("opus"))
+            }));
+        }
+    }
+    out
+}
+
 pub fn pick_stream(response: &Value, client: &YouTubeClient) -> Option<StreamInfo> {
     let streaming = response.get("streamingData")?;
     let lifetime = streaming
@@ -684,31 +724,15 @@ pub fn pick_stream(response: &Value, client: &YouTubeClient) -> Option<StreamInf
         .and_then(|a| a.get("loudnessDb"))
         .and_then(|v| v.as_f64());
 
-    let mut audio: Vec<&Value> = streaming
-        .get("adaptiveFormats")
-        .and_then(|v| v.as_array())
-        .map(|formats| {
-            formats
-                .iter()
-                .filter(|f| {
-                    let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
-                    (mime.starts_with("audio/mp4") || mime.starts_with("audio/webm"))
-                        && f.get("url").and_then(|u| u.as_str()).is_some()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // AAC in an MP4 first, because the decoder plays it everywhere, then
-    // the higher bitrate.
+    // Prefer audio-only adaptive AAC over muxed progressive formats (less
+    // data to download), then MP4/AAC over WebM/Opus, then higher bitrate.
+    let mut audio = playable_formats(response);
     audio.sort_by_key(|f| {
-        let is_mp4 = f
-            .get("mimeType")
-            .and_then(|m| m.as_str())
-            .unwrap_or_default()
-            .starts_with("audio/mp4");
+        let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+        let adaptive = mime.starts_with("audio/");
+        let is_mp4 = has_playable_aac(f);
         let bitrate = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-        (if is_mp4 { 1 } else { 0 }, bitrate)
+        (adaptive, is_mp4, bitrate)
     });
 
     // The best AAC stream, which is the best the decoder can play.
@@ -723,20 +747,17 @@ pub fn pick_stream(response: &Value, client: &YouTubeClient) -> Option<StreamInf
     // reached when YouTube offers no AAC at all.
     let format = audio
         .iter()
-        .rfind(|f| {
-            f.get("mimeType")
-                .and_then(|m| m.as_str())
-                .unwrap_or_default()
-                .starts_with("audio/mp4")
-        })
-        .or_else(|| audio.last())?;
+        .rev()
+        .find(|f| has_playable_aac(f) && f.get("url").and_then(|u| u.as_str()).is_some())
+        .or_else(|| {
+            audio
+                .iter()
+                .rev()
+                .find(|f| f.get("url").and_then(|u| u.as_str()).is_some())
+        })?;
 
     let url = format.get("url").and_then(|u| u.as_str())?.to_string();
-    let mime = format
-        .get("mimeType")
-        .and_then(|m| m.as_str())
-        .unwrap_or_default();
-    let codec = if mime.starts_with("audio/mp4") {
+    let codec = if has_playable_aac(format) {
         "AAC".to_string()
     } else {
         "Opus".to_string()
@@ -895,6 +916,30 @@ mod tests {
     /// The stream picker has to prefer AAC over Opus, because the decoder
     /// cannot play a WebM.
     #[test]
+    fn player_host_follows_client_family() {
+        assert_eq!(
+            YouTubeClient::ANDROID.api_base(),
+            "https://www.youtube.com/youtubei/v1"
+        );
+        assert_eq!(
+            YouTubeClient::ANDROID.origin(),
+            "https://www.youtube.com"
+        );
+        assert_eq!(
+            YouTubeClient::WEB_REMIX.api_base(),
+            "https://music.youtube.com/youtubei/v1"
+        );
+        assert_eq!(
+            YouTubeClient::ANDROID_MUSIC.origin(),
+            "https://music.youtube.com"
+        );
+        assert_eq!(
+            YouTubeClient::VISION_OS.stream_headers().get("Origin"),
+            Some(&"https://www.youtube.com".to_string())
+        );
+    }
+
+    #[test]
     fn the_stream_picker_prefers_aac() {
         let response = json!({
             "streamingData": {
@@ -972,6 +1017,57 @@ mod tests {
         let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
         assert_eq!(info.codec, "Opus");
         assert_eq!(info.url, "https://example.test/opus");
+    }
+
+    /// Regular YouTube videos on ANDROID often offer only a muxed
+    /// progressive `video/mp4` with an AAC track. It has to be playable.
+    #[test]
+    fn the_stream_picker_accepts_progressive_muxed_aac() {
+        let response = json!({
+            "streamingData": {
+                "expiresInSeconds": 21540,
+                "formats": [
+                    {
+                        "mimeType": "video/mp4; codecs=\"avc1.64001f, mp4a.40.2\"",
+                        "url": "https://example.test/progressive",
+                        "bitrate": 500000
+                    }
+                ]
+            }
+        });
+
+        let info = pick_stream(&response, &YouTubeClient::ANDROID).expect("a stream");
+        assert_eq!(info.codec, "AAC");
+        assert_eq!(info.url, "https://example.test/progressive");
+        assert_eq!(info.bitrate, Some(500000));
+    }
+
+    /// Adaptive audio-only AAC still wins when a progressive muxed format
+    /// is present alongside it.
+    #[test]
+    fn the_stream_picker_prefers_adaptive_aac_over_progressive() {
+        let response = json!({
+            "streamingData": {
+                "expiresInSeconds": 21540,
+                "formats": [
+                    {
+                        "mimeType": "video/mp4; codecs=\"avc1.64001f, mp4a.40.2\"",
+                        "url": "https://example.test/progressive",
+                        "bitrate": 500000
+                    }
+                ],
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "url": "https://example.test/adaptive",
+                        "bitrate": 128000
+                    }
+                ]
+            }
+        });
+
+        let info = pick_stream(&response, &YouTubeClient::ANDROID).expect("a stream");
+        assert_eq!(info.url, "https://example.test/adaptive");
     }
 
     #[test]

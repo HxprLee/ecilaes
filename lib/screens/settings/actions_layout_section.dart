@@ -29,6 +29,7 @@ class ActionsLayoutSection extends StatelessWidget {
     'add_to_playlist',
     'play_next',
     'add_to_queue',
+    'start_radio',
     'remove_from_playlist',
     'go_to_album',
     'go_to_artist',
@@ -438,6 +439,7 @@ class ActionsLayoutSection extends StatelessWidget {
       case 'add_to_playlist': return Icons.playlist_add;
       case 'play_next': return Icons.playlist_play;
       case 'add_to_queue': return Icons.queue_music;
+      case 'start_radio': return Icons.podcasts;
       case 'remove_from_playlist': return Icons.playlist_remove;
       case 'go_to_album': return Icons.album_outlined;
       case 'go_to_artist': return Icons.person_outline;
@@ -461,6 +463,7 @@ class ActionsLayoutSection extends StatelessWidget {
       case 'add_to_playlist': return 'Add to playlist';
       case 'play_next': return 'Play next';
       case 'add_to_queue': return 'Add to queue';
+      case 'start_radio': return 'Start radio';
       case 'remove_from_playlist': return 'Remove from playlist';
       case 'go_to_album': return 'Go to album';
       case 'go_to_artist': return 'Go to artist';

@@ -50,14 +50,14 @@ class DiscordArtworkResolver {
   @visibleForTesting
   DiscordArtworkResolver.withResolvers({
     required Future<String?> Function(Song song) localArtwork,
-    required String? Function(Song song) streamingArtwork,
+    required Future<String?> Function(Song song) streamingArtwork,
     Duration negativeTtl = _defaultNegativeTtl,
   }) : _localArtwork = localArtwork,
        _streamingArtwork = streamingArtwork,
        _negativeTtl = negativeTtl;
 
   final Future<String?> Function(Song song) _localArtwork;
-  final String? Function(Song song) _streamingArtwork;
+  final Future<String?> Function(Song song) _streamingArtwork;
   final Duration _negativeTtl;
 
   static const int _maxEntries = 400;
@@ -75,17 +75,13 @@ class DiscordArtworkResolver {
 
   /// The artwork known right now, without waiting on the network.
   ///
-  /// Streaming providers answer synchronously, so their URL is cached here and
-  /// callers get it on the first try — [resolve] would only repeat the work.
+  /// Streaming providers answer from their cache synchronously, so their URL
+  /// is cached here and callers get it on the first try — [resolve] would only
+  /// repeat the work.
   String? artworkFor(Song song) {
     final entry = _entryFor(song);
     if (entry != null) return entry.url.isEmpty ? null : entry.url;
-    if (song.streamingSource == null) return null;
-
-    final url = _streamingArtwork(song)?.trim();
-    if (url == null || url.isEmpty) return null;
-    _put(song, url);
-    return url;
+    return null;
   }
 
   /// Whether a lookup has already completed for [song].
@@ -118,7 +114,9 @@ class DiscordArtworkResolver {
     final isStreaming = song.streamingSource != null;
     String? url;
     try {
-      url = isStreaming ? _streamingArtwork(song) : await _localArtwork(song);
+      url = isStreaming
+          ? await _streamingArtwork(song)
+          : await _localArtwork(song);
     } catch (e) {
       debugPrint('DiscordArtworkResolver: artwork lookup failed: $e');
       return null;
@@ -193,12 +191,12 @@ class DiscordArtworkResolver {
     return null;
   }
 
-  static String? _defaultStreamingArtwork(Song song) {
+  static Future<String?> _defaultStreamingArtwork(Song song) async {
     final source = song.streamingSource;
     if (source == null) return null;
     if (!providerRegistry.has(source)) return null;
     try {
-      return providerRegistry.datasource(source).getSongArtworkUrl(song);
+      return await providerRegistry.datasource(source).getSongArtworkUrl(song);
     } catch (e) {
       debugPrint('DiscordArtworkResolver: provider artwork failed: $e');
       return null;

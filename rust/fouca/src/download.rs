@@ -464,6 +464,15 @@ pub async fn fetch_segments(
     let client = reqwest::Client::new();
     let mut written = 0u64;
 
+    // The fragment path has no player answer of its own, so the cache
+    // sidecars are inherited from the buffer the caller already filled.
+    // Without this a cached fragment track would replay at the wrong
+    // level (no sidecar -> no correction) while the live play corrected.
+    if let Some(writer) = cache.as_mut() {
+        writer.set_loudness(buffer.loudness());
+        writer.set_bitrate_kbps(buffer.bitrate_kbps());
+    }
+
     for (index, url) in urls.iter().enumerate() {
         let mut last_status = None;
         let mut fetched = false;
@@ -663,6 +672,39 @@ mod tests {
         let mut all = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut all).unwrap();
         assert_eq!(all, b"abcdef");
+    }
+
+    /// A cached fragment track must keep the loudness and bitrate sidecars
+    /// from the live stream, so the second play matches the first.
+    #[test]
+    fn cached_fragments_keep_the_loudness_and_bitrate() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (base, _) = serve(vec![b"abc".to_vec()]);
+        let dir = std::env::temp_dir().join("fouca_fragment_sidecar_test");
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        let buffer = StreamBuffer::new();
+        buffer.set_loudness(Some((9.29, LoudnessMode::UndoAppliedBoost)));
+        buffer.set_bitrate_kbps(Some(131));
+
+        let writer = CacheWriter::create(&audio).expect("the writer should open");
+        runtime.block_on(fetch_segments(
+            vec![format!("{base}/1")],
+            Vec::new(),
+            buffer,
+            Some(writer),
+            None,
+        ));
+
+        assert_eq!(
+            read_loudness_sidecar(&audio),
+            Some((9.29, LoudnessMode::UndoAppliedBoost))
+        );
+        assert_eq!(read_bitrate_sidecar(&audio), Some(131));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A segment that never arrives fails the whole track, with its index.

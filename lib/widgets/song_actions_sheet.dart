@@ -66,9 +66,9 @@ void showSongMoreActionsSheet({
             final artDir = audioSignal.albumArtDir.value;
 
             final isYoutube = song.isYt;
-            final ytThumbnailUrl = isYoutube
-                ? youtubeDatasource.getSongArtworkUrl(song)
-                : null;
+      final ytThumbnailUrl = isYoutube
+          ? youtubeDatasource.getCachedSongArtworkUrl(song)
+          : null;
 
             File? effectiveArt = albumArt;
             if (effectiveArt == null &&
@@ -96,9 +96,12 @@ void showSongMoreActionsSheet({
                             height: 54,
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(4),
-                              image: isYoutube && song.hasAlbumArt
+                              image: isYoutube &&
+                                      song.hasAlbumArt &&
+                                      ytThumbnailUrl != null &&
+                                      ytThumbnailUrl.isNotEmpty
                                   ? DecorationImage(
-                                      image: NetworkImage(ytThumbnailUrl!),
+                                      image: NetworkImage(ytThumbnailUrl),
                                       fit: BoxFit.cover,
                                     )
                                   : effectiveArt != null
@@ -453,7 +456,9 @@ ActionInfo? _getActionInfo(String id) {
       return ActionInfo(
         icon: Icons.podcasts,
         label: 'Start radio',
-        onTap: (context, song, _) => audioSignal.startRadio(song),
+        onTap: (context, song, _) => audioSignal.isRadioMode.value
+            ? audioSignal.regenerateRadio(song)
+            : audioSignal.startRadio(song),
       );
     default:
       return null;

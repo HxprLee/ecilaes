@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'package:material_ui/material_ui.dart';
+import '../../../router/routes.dart';
 import 'package:signals/signals_flutter.dart';
 import '../../../signals/audio_signal.dart';
 import '../../../services/youtube_datasource.dart';
@@ -151,7 +152,7 @@ class _MoodScreenState extends State<MoodScreen> {
                       if (browseId != null) {
                         navigatePush(
                           context,
-                          '/youtube/playlist/${Uri.encodeComponent(browseId)}',
+                          '${AppRoutes.youtubeMusic}/playlist/${Uri.encodeComponent(browseId)}',
                           extra: {
                             'title': itemTitle,
                             'thumbnailUrl': thumbnailUrl,

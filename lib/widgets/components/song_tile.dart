@@ -72,7 +72,9 @@ class SongTile extends StatelessWidget {
       final isYoutube = song.isYt;
       final hasArt = song.hasAlbumArt && (artDir != null || isYoutube);
       final artPath = hasArt && !isYoutube ? SongTile.getArtPath(song.path, artDir) : '';
-      final ytThumbnailUrl = isYoutube ? youtubeDatasource.getSongArtworkUrl(song) : null;
+      final String? ytThumbnailUrl = isYoutube
+          ? youtubeDatasource.getCachedSongArtworkUrl(song)
+          : null;
 
       return ListTile(
         contentPadding: TileConstants.tileContentPadding,
@@ -167,12 +169,25 @@ class _SongTileArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final url = ytThumbnailUrl;
     if (hasArt && isYoutube) {
+      if (url == null || url.isEmpty) {
+        return _box(
+          context,
+          child: Center(
+            child: FaIcon(
+              FontAwesomeIcons.music,
+              size: 18,
+              color: context.disabledIcon(0.24),
+            ),
+          ),
+        );
+      }
       return _box(
         context,
         image: DecorationImage(
           image: ResizeImage(
-            NetworkImage(ytThumbnailUrl!),
+            NetworkImage(url),
             width: TileConstants.tileLeadingSize.round(),
           ),
           fit: BoxFit.cover,
