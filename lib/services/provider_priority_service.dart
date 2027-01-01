@@ -85,16 +85,54 @@ class ProviderPriorityService {
     return assets;
   }
 
-  /// The first asset the [AudioIntent.download] order would use, for
-  /// precaching the next track.
+  /// The first asset the [AudioIntent.download] order would use.
   Future<AudioAssetRef?> firstForDownload(
     String id,
     String title,
     String artist,
-    int durationMs,
-  ) async {
+    int durationMs, {
+    Set<SongSource> exclude = const {},
+  }) =>
+      _firstForIntent(
+        AudioIntent.download,
+        id,
+        title,
+        artist,
+        durationMs,
+        exclude: exclude,
+      );
+
+  /// The first asset to pre-cache for upcoming playback. Defaults to
+  /// [AudioIntent.stream] so pre-caching warms the same provider playback
+  /// will actually use next.
+  Future<AudioAssetRef?> firstForPreCache(
+    String id,
+    String title,
+    String artist,
+    int durationMs, {
+    AudioIntent intent = AudioIntent.stream,
+    Set<SongSource> exclude = const {},
+  }) =>
+      _firstForIntent(
+        intent,
+        id,
+        title,
+        artist,
+        durationMs,
+        exclude: exclude,
+      );
+
+  Future<AudioAssetRef?> _firstForIntent(
+    AudioIntent intent,
+    String id,
+    String title,
+    String artist,
+    int durationMs, {
+    Set<SongSource> exclude = const {},
+  }) async {
     final ytId = id.streamingId;
-    for (final source in order(AudioIntent.download)) {
+    for (final source in order(intent)) {
+      if (exclude.contains(source)) continue;
       switch (source) {
         case SongSource.youtubeMusic:
           if (id.isYt) return AudioAssetRef(source, ytId);
