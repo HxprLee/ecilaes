@@ -271,6 +271,10 @@ pub struct StreamInfo {
     pub content_length: Option<u64>,
     /// Where the fMP4 init segment ends.
     pub init_range_end: Option<u64>,
+    /// Which InnerTube client produced this stream URL.
+    pub client_name: &'static str,
+    /// The visitorData snapshot used when resolving this stream URL.
+    pub visitor_data: Option<String>,
 }
 
 impl StreamInfo {
@@ -316,6 +320,9 @@ pub struct InnerTube {
     /// redirects beyond the first.
     stream_http: reqwest::Client,
     pub(crate) visitor_data: RwLock<Option<String>>,
+    /// Serializes visitorData fetches and rotations so concurrent downloads
+    /// never clear visitorData out from under sibling requests.
+    visitor_refresh: tokio::sync::Mutex<()>,
     pub(crate) stream_cache: RwLock<HashMap<String, StreamInfo>>,
     auth: Arc<AuthState>,
 }
@@ -337,7 +344,8 @@ impl InnerTube {
             .build()
             .unwrap_or_default();
         let stream_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
         let auth = Arc::new(AuthState::new(config));
@@ -346,6 +354,7 @@ impl InnerTube {
             http,
             stream_http,
             visitor_data,
+            visitor_refresh: tokio::sync::Mutex::new(()),
             stream_cache: RwLock::new(HashMap::new()),
             auth,
         }
@@ -369,8 +378,14 @@ impl InnerTube {
         &self.stream_http
     }
 
-    /// Fetches the visitor id, once.
+    /// Fetches the visitor id, once (single-flight across concurrent tasks).
     pub async fn ensure_visitor_data(&self) -> Option<String> {
+        if let Ok(existing) = self.visitor_data.read() {
+            if let Some(v) = existing.clone() {
+                return Some(v);
+            }
+        }
+        let _guard = self.visitor_refresh.lock().await;
         if let Ok(existing) = self.visitor_data.read() {
             if let Some(v) = existing.clone() {
                 return Some(v);
@@ -386,28 +401,69 @@ impl InnerTube {
         fetched
     }
 
+    /// Atomically rotates the visitor id when `stale` was rejected.
+    ///
+    /// If another concurrent task already rotated `visitor_data` away from
+    /// `stale`, its fresh value is reused without hitting `sw.js_data` again.
+    /// The existing value is never cleared to `None` while fetching.
+    pub async fn refresh_visitor_data(&self, stale: Option<&str>) -> Option<String> {
+        let _guard = self.visitor_refresh.lock().await;
+        if let Ok(existing) = self.visitor_data.read() {
+            if let Some(ref curr) = *existing {
+                if Some(curr.as_str()) != stale {
+                    return Some(curr.clone());
+                }
+            }
+        }
+        let fresh = self.fetch_visitor_data().await;
+        if let Some(ref v) = fresh {
+            if let Ok(mut w) = self.visitor_data.write() {
+                *w = Some(v.clone());
+            }
+            write_cached_visitor(v);
+        }
+        fresh
+    }
+
     /// Throws the visitor id away, so the next request gets a fresh one.
     pub async fn reset_visitor_data(&self) {
+        let _guard = self.visitor_refresh.lock().await;
         if let Ok(mut w) = self.visitor_data.write() {
             *w = None;
         }
         let _ = std::fs::remove_file(visitor_cache_path());
     }
 
-    /// Scrapes the visitor id out of YouTube's bootstrap script, falling
-    /// back to the `ytcfg.set(...)` block on the music home page.
+    /// Scrapes the visitor id out of YouTube's bootstrap script, falling back
+    /// from `music.youtube.com` to `www.youtube.com`, then to the
+    /// `ytcfg.set(...)` block on the music home page.
     async fn fetch_visitor_data(&self) -> Option<String> {
-        if let Some(v) = self.scrape_sw_js_data().await {
+        if let Some(v) = self
+            .fetch_visitor_data_from(
+                "https://music.youtube.com/sw.js_data",
+                YouTubeClient::WEB_REMIX_USER_AGENT,
+            )
+            .await
+        {
+            return Some(v);
+        }
+        if let Some(v) = self
+            .fetch_visitor_data_from(
+                "https://www.youtube.com/sw.js_data",
+                YouTubeClient::WEB_USER_AGENT,
+            )
+            .await
+        {
             return Some(v);
         }
         self.scrape_ytcfg().await
     }
 
-    async fn scrape_sw_js_data(&self) -> Option<String> {
+    async fn fetch_visitor_data_from(&self, url: &str, user_agent: &str) -> Option<String> {
         let resp = self
             .http
-            .get("https://music.youtube.com/sw.js_data")
-            .header("User-Agent", YouTubeClient::WEB_REMIX_USER_AGENT)
+            .get(url)
+            .header("User-Agent", user_agent)
             .send()
             .await
             .ok()?;
@@ -451,25 +507,44 @@ impl InnerTube {
         &self,
         endpoint: &str,
         client: &YouTubeClient,
-        mut body: Value,
+        body: Value,
         query: &[(&str, &str)],
     ) -> Result<Value, String> {
-        let mut url = format!("{}/{endpoint}?prettyPrint=false", client.api_base());
+        let visitor = self.visitor_data.read().ok().and_then(|v| v.clone());
+        self.post_to_base(
+            client.api_base(),
+            endpoint,
+            client,
+            body,
+            query,
+            visitor.as_deref(),
+        )
+        .await
+    }
+
+    async fn post_to_base(
+        &self,
+        api_base: &str,
+        endpoint: &str,
+        client: &YouTubeClient,
+        mut body: Value,
+        query: &[(&str, &str)],
+        visitor: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut url = format!("{api_base}/{endpoint}?prettyPrint=false");
         for (k, v) in query {
             let encoded_v: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
             url.push_str(&format!("&{k}={encoded_v}"));
         }
 
-        let visitor = self
-            .visitor_data
-            .read()
-            .ok()
-            .and_then(|v| v.clone());
+        let origin = if api_base.contains("www.youtube.com") {
+            "https://www.youtube.com"
+        } else {
+            "https://music.youtube.com"
+        };
+
         if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "context".to_string(),
-                client.context(visitor.as_deref()),
-            );
+            obj.insert("context".to_string(), client.context(visitor));
         }
 
         let mut req = self
@@ -481,10 +556,10 @@ impl InnerTube {
             .header("X-Goog-Api-Format-Version", "1")
             .header("X-YouTube-Client-Name", client.id)
             .header("X-YouTube-Client-Version", client.version)
-            .header("X-Origin", client.origin())
-            .header("Referer", format!("{}/", client.origin()));
+            .header("X-Origin", origin)
+            .header("Referer", format!("{origin}/"));
 
-        if let Some(ref v) = visitor {
+        if let Some(v) = visitor {
             req = req.header("X-Goog-Visitor-Id", v);
         }
 
@@ -577,8 +652,10 @@ impl InnerTube {
 
     /// Asks YouTube where a track's audio lives.
     ///
-    /// Tries two clients before giving up, because a bot check usually
-    /// clears with a fresh visitor id.
+    /// Uses `VISIONOS` with atomic `visitorData` rotation, then falls back to
+    /// `VISIONOS` on `www.youtube.com`. `IPAD_OS` (`IOS`) always returns 403
+    /// past 1 MiB, so it is only accepted if the entire track fits in one
+    /// chunk.
     pub async fn stream(&self, video_id: &str) -> Result<StreamInfo, String> {
         if let Ok(cache) = self.stream_cache.read() {
             if let Some(cached) = cache.get(video_id) {
@@ -588,41 +665,77 @@ impl InnerTube {
             }
         }
 
-        self.ensure_visitor_data().await;
+        let mut visitor = self.ensure_visitor_data().await;
         let mut reasons = Vec::new();
-        let clients = [YouTubeClient::VISION_OS, YouTubeClient::IPAD_OS];
 
-        for client in &clients {
-            let mut answer = self.player(client, video_id).await;
-            // A bot check usually clears with a fresh visitor id, and it is
-            // worth one more ask: only the visionOS links play to the end.
-            if let Err(reason) = &answer {
-                if reason.contains("not a bot") {
-                    self.reset_visitor_data().await;
-                    self.ensure_visitor_data().await;
-                    answer = self.player(client, video_id).await;
+        // 1. VISIONOS on music.youtube.com (rotate visitorData once on failure).
+        let mut vision_music = self
+            .player_at(API_BASE, &YouTubeClient::VISION_OS, video_id, visitor.as_deref())
+            .await;
+        if vision_music.is_err() {
+            visitor = self.refresh_visitor_data(visitor.as_deref()).await;
+            vision_music = self
+                .player_at(API_BASE, &YouTubeClient::VISION_OS, video_id, visitor.as_deref())
+                .await;
+        }
+        match vision_music {
+            Ok(resp) => {
+                if let Some(mut info) = pick_stream(&resp, &YouTubeClient::VISION_OS) {
+                    info.visitor_data = visitor.clone();
+                    if let Ok(mut cache) = self.stream_cache.write() {
+                        cache.insert(video_id.to_string(), info.clone());
+                    }
+                    return Ok(info);
                 }
+                reasons.push("VISIONOS: no playable stream found".to_string());
             }
-            let response = match answer {
-                Ok(r) => r,
-                Err(reason) => {
-                    reasons.push(format!("{}: {}", client.name, reason));
-                    continue;
-                }
-            };
-
-            let Some(info) = pick_stream(&response, client) else {
-                reasons.push(format!("{}: no playable stream found", client.name));
-                continue;
-            };
-
-            if let Ok(mut cache) = self.stream_cache.write() {
-                cache.insert(video_id.to_string(), info.clone());
+            Err(reason) => {
+                reasons.push(format!("VISIONOS: {reason}"));
             }
-            return Ok(info);
         }
 
-        self.reset_visitor_data().await;
+        // 2. VISIONOS on www.youtube.com.
+        match self
+            .player_at(
+                YT_API_BASE,
+                &YouTubeClient::VISION_OS,
+                video_id,
+                visitor.as_deref(),
+            )
+            .await
+        {
+            Ok(resp) => {
+                if let Some(mut info) = pick_stream(&resp, &YouTubeClient::VISION_OS) {
+                    info.visitor_data = visitor.clone();
+                    if let Ok(mut cache) = self.stream_cache.write() {
+                        cache.insert(video_id.to_string(), info.clone());
+                    }
+                    return Ok(info);
+                }
+                reasons.push("VISIONOS(www): no playable stream found".to_string());
+            }
+            Err(reason) => {
+                reasons.push(format!("VISIONOS(www): {reason}"));
+            }
+        }
+
+        // 3. Last resort: IPAD_OS only when the track fits in <= 1 MiB.
+        if let Ok(resp) = self
+            .player_at(API_BASE, &YouTubeClient::IPAD_OS, video_id, visitor.as_deref())
+            .await
+        {
+            if let Some(mut info) = pick_stream(&resp, &YouTubeClient::IPAD_OS) {
+                if info.content_length.is_some_and(|len| len <= (1 << 20)) {
+                    info.visitor_data = visitor.clone();
+                    if let Ok(mut cache) = self.stream_cache.write() {
+                        cache.insert(video_id.to_string(), info.clone());
+                    }
+                    return Ok(info);
+                }
+                reasons.push("IOS: skipped (>1 MiB tracks return HTTP 403)".to_string());
+            }
+        }
+
         Err(reasons
             .into_iter()
             .next()
@@ -639,8 +752,21 @@ impl InnerTube {
     /// One client's player answer, or YouTube's reason when it won't play
     /// the track for that client.
     pub async fn player(&self, client: &YouTubeClient, video_id: &str) -> Result<Value, String> {
+        let visitor = self.visitor_data.read().ok().and_then(|v| v.clone());
+        self.player_at(client.api_base(), client, video_id, visitor.as_deref())
+            .await
+    }
+
+    async fn player_at(
+        &self,
+        api_base: &str,
+        client: &YouTubeClient,
+        video_id: &str,
+        visitor: Option<&str>,
+    ) -> Result<Value, String> {
         let response = self
-            .post(
+            .post_to_base(
+                api_base,
                 "player",
                 client,
                 json!({
@@ -649,6 +775,7 @@ impl InnerTube {
                     "racyCheckOk": true,
                 }),
                 &[],
+                visitor,
             )
             .await?;
         check_playability(&response)
@@ -671,6 +798,12 @@ pub fn check_playability(response: &Value) -> Result<Value, String> {
         return Err(reason.to_string());
     }
     Ok(response.clone())
+}
+
+/// Parses a `u64` from either a JSON integer or a JSON string (YouTube sends
+/// `contentLength`, `approxDurationMs`, and `initRange.end` as strings).
+pub(crate) fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())
 }
 
 /// Picks the best audio format out of a player answer.
@@ -769,13 +902,19 @@ pub fn pick_stream(response: &Value, client: &YouTubeClient) -> Option<StreamInf
         codec,
         bitrate: format.get("bitrate").and_then(|v| v.as_i64()),
         loudness_db: format.get("loudnessDb").and_then(|v| v.as_f64()).or(loudness),
-        duration_ms: format.get("approxDurationMs").and_then(|v| v.as_u64()),
+        duration_ms: format
+            .get("approxDurationMs")
+            .and_then(json_u64),
         expires_at_unix,
-        content_length: format.get("contentLength").and_then(|v| v.as_u64()),
+        content_length: format
+            .get("contentLength")
+            .and_then(json_u64),
         init_range_end: format
             .get("initRange")
             .and_then(|r| r.get("end"))
-            .and_then(|v| v.as_u64()),
+            .and_then(json_u64),
+        client_name: client.name,
+        visitor_data: None,
     })
 }
 
@@ -1094,5 +1233,46 @@ mod tests {
     fn a_response_without_a_stream_has_no_pick() {
         let response = json!({ "playabilityStatus": { "status": "OK" } });
         assert!(pick_stream(&response, &YouTubeClient::VISION_OS).is_none());
+    }
+
+    #[test]
+    fn pick_stream_parses_string_numeric_fields_and_records_client() {
+        let response = json!({
+            "streamingData": {
+                "expiresInSeconds": 21540,
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "url": "https://example.test/aac",
+                        "bitrate": 131129,
+                        "contentLength": "2393707",
+                        "approxDurationMs": "148000",
+                        "initRange": { "start": "0", "end": "739" }
+                    }
+                ]
+            }
+        });
+
+        let info = pick_stream(&response, &YouTubeClient::VISION_OS).expect("a stream");
+        assert_eq!(info.content_length, Some(2_393_707));
+        assert_eq!(info.duration_ms, Some(148_000));
+        assert_eq!(info.init_range_end, Some(739));
+        assert_eq!(info.client_name, "VISIONOS");
+        assert!(info.visitor_data.is_none());
+    }
+
+    #[test]
+    fn refresh_visitor_data_reuses_already_rotated_value() {
+        let tube = InnerTube::new();
+        {
+            let mut w = tube.visitor_data.write().unwrap();
+            *w = Some("CgtNEW".to_string());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let got = runtime.block_on(tube.refresh_visitor_data(Some("CgtOLD")));
+        assert_eq!(got.as_deref(), Some("CgtNEW"));
     }
 }

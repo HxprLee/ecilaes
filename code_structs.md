@@ -97,6 +97,7 @@ rust/
     │   ├── innertube_stream.rs      ← resilient stream extraction
     │   ├── download.rs              ← progressive downloader + cache write-through
     │   ├── crossfade.rs             ← equal-power crossfade curves
+    │   ├── loudness.rs              ← BS.1770 loudness meter + per-track normalizer
     │   └── generated_io.rs          ← generated FRB Rust glue
     └── tests/
         └── decode.rs                ← integration tests (real audio files)
@@ -552,7 +553,9 @@ The Dart facade over the Rust engine, built on `flutter_rust_bridge`.
 | Member | Purpose |
 |---|---|
 | `FoucaEngine.create()` | Loads the native library and builds the bridge. Returns null when unavailable. |
-| `setFile(path)` | Loads a local file and starts decoding. |
+| `setFile(path, {knownLufs})` | Loads a local file and starts decoding, optionally seeding `Normalizer` with a cached full-track LUFS. |
+| `setTrackLoudness(path, lufs)` | Upgrades a loaded/queued file's `Normalizer` to a trusted full-track LUFS after a background scan. |
+| `measureFileLufs(path)` (static) | Decodes a local file without DSP and returns its full-track BS.1770 integrated LUFS. |
 | `play()` / `pause()` / `stop()` / `seek(position)` | Transport control. |
 | `setVolume` / `setSpeed` / `setPitch` | Live parameter updates. |
 | `setPlaybackParams(speed, pitchCents, syncPitch)` | Pushes the speed, the pitch offset and the sync flag together. |
@@ -562,6 +565,8 @@ The Dart facade over the Rust engine, built on `flutter_rust_bridge`.
 | `queueNext(path)` | Pre-loads the next track so the engine can crossfade into it. |
 | `FoucaEngine.openStream(videoId, cachePath)` (static) | Opens a progressive stream and returns its handle. The resolution is awaited, so a refused track throws with the native reason. `cachePath` is where the finished file is written. |
 | `FoucaEngine.downloadToFile(videoId, outputPath)` (static) | Downloads a track straight to disk. Replaces the old `yt-dlp` path. |
+| `FoucaEngine.cancelStream(handle)` (static) | Cancels a progressive stream and removes its Rust handle. No-op when the bridge is not initialized. |
+| `FoucaEngine.cancelAllDownloads()` (static) | Cancels all in-flight background file downloads. No-op when the bridge is not initialized. |
 | `readTags(path)` (static) | Reads tags without loading the track. |
 | `readCover(path)` (static) | Reads embedded cover art bytes. |
 | `stateStream` / `positionStream` / `durationStream` / `completedStream` / `metadataStream` / `errorStream` | Native event streams. `errorStream` carries the native reason. |
@@ -584,6 +589,7 @@ there is none.
 | `innertube_stream.rs` | Multi-client stream extraction with cipher/SABR/PO-token handling and signed URL validation. |
 | `download.rs` | The progressive downloader: range requests, link-expiry resume, the size-consistency guard, the stall guard, the cache write-through. Also the `.loudness` sidecar, which carries YouTube's boost next to the cached file so a cached track plays at the same level as a downloading one. |
 | `crossfade.rs` | The equal-power crossfade curves and the two-track overlap mixer. |
+| `loudness.rs` | Volume normalization. `LoudnessMeter` is a BS.1770 integrated meter (K-weighting, 400 ms / 100 ms-hop blocks, -70 LUFS absolute and -10 LU relative gates; mono counts as dual mono). `LoudnessHint` turns YouTube's `loudnessDb` (`Trusted`), a cached full-track scan (`known_lufs`, `Trusted`), a local ReplayGain tag (`Trusted`), a provider ReplayGain (`Estimate`) or nothing (`Unknown`) into the decoded signal's loudness. `Normalizer`, owned by each `DecodeSession`, applies `target_lufs - loudness` (clamped -24..+12 dB, slewed at 10 dB/s) when `DspParams::normalization_enabled` is on, or the provider correction alone when it is off. Live fallback metering integrates the first 30 s of audible audio; `set_trusted_lufs` upgrades an untrusted session when a background `core::measure_file_lufs` scan finishes. |
 | `dsp.rs` | The 10-band EQ / reverb / gain chain. Also `sync_pitch_shifter`, which decides the offset the shifter applies (with or without the speed's own pitch shift). |
 | `dsee.rs` | The high-frequency restoration stage modelled on DSEE HX, an independent pure-Rust implementation (no reference C code or tables are vendored). `DseeConfig::for_source` decides activity from the rate family (44.1 kHz → 176.4 kHz, 48 kHz → 192 kHz) and channel count. The HEQ lattice shapes the high band, then a windowed overlap-add spectral replica fills the band above `cutoff_hz` from mirrored low-band content, attenuating with distance and limiting against the low-band energy. It preserves the frame count exactly, so the playhead, resampler, seek and exact-frame crossfade see one rate. Preallocated state lives in `DspChain`, which owns it on the decode worker; the CPAL callback never touches it. |
 | `wsola.rs` | The WSOLA pitch shifter. Time-stretches by the pitch ratio, then reads the stretched signal back at that ratio. The stretch belongs in the *analysis* hop, so consecutive windows always overlap by half and the crossfade has something to work with. The output is always exactly as long as the input. |

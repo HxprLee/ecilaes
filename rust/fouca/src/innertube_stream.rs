@@ -41,8 +41,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::innertube::{pick_stream, check_playability, InnerTube, StreamInfo, YouTubeClient};
-use crate::innertube::{has_playable_aac, playable_formats};
+use crate::innertube::{
+    check_playability, has_playable_aac, json_u64, pick_stream, InnerTube, StreamInfo,
+    YouTubeClient,
+};
 use crate::stream::LoudnessMode;
 
 pub const CIPHER_REASON: &str =
@@ -281,10 +283,12 @@ async fn extract_fallback(
             codec: if has_playable_aac(format) { "AAC" } else { "Opus" }.into(),
             bitrate: format.get("bitrate").and_then(|v| v.as_i64()),
             loudness_db: format.get("loudnessDb").and_then(|v| v.as_f64()).or(loudness),
-            duration_ms: format.get("approxDurationMs").and_then(|v| v.as_u64()),
+            duration_ms: format.get("approxDurationMs").and_then(json_u64),
             expires_at_unix: now + lifetime - 60,
-            content_length: format.get("contentLength").and_then(|v| v.as_u64()),
+            content_length: format.get("contentLength").and_then(json_u64),
             init_range_end: None,
+            client_name: client.name,
+            visitor_data: None,
         }));
     }
 
@@ -744,6 +748,8 @@ mod tests {
             expires_at_unix: i64::MAX,
             content_length: None,
             init_range_end: None,
+            client_name: "VISIONOS",
+            visitor_data: None,
         };
         let plan = YtStreamPlan::Direct(info);
         let (db, mode) = plan.loudness().expect("the plan should carry loudness");

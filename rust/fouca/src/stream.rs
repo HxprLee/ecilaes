@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -59,6 +60,10 @@ struct Bytes {
     total_expected: bool,
     done: bool,
     failed: bool,
+    /// Set when the engine abandoned this stream (skip, new load, stop).
+    cancelled: bool,
+    /// File-only downloads never keep bytes in RAM; only metadata is kept.
+    discard_data: bool,
     /// Why the download failed.
     ///
     /// A generic "the download failed" tells the user nothing, so the
@@ -82,11 +87,24 @@ pub struct StreamBuffer {
     ///
     /// A stream has no tags to read it from, so it travels here instead.
     bitrate_kbps: Mutex<Option<u32>>,
+    /// How many bytes of `bytes.data` the decoder has consumed.
+    read_pos: AtomicU64,
 }
 
 impl StreamBuffer {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Creates a buffer for file-only downloads that never keeps bytes in RAM.
+    pub fn new_sink() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Mutex::new(Bytes {
+                discard_data: true,
+                ..Bytes::default()
+            }),
+            ..Self::default()
+        })
     }
 
     /// Announces the track's loudness and how to read it.
@@ -137,7 +155,9 @@ impl StreamBuffer {
     pub fn set_total(&self, total: u64) {
         if let Ok(mut b) = self.bytes.lock() {
             b.total = Some(total);
-            b.data.reserve((total as usize).min(MAX_RESERVE));
+            if !b.discard_data {
+                b.data.reserve((total as usize).min(MAX_RESERVE));
+            }
         }
         self.arrived.notify_all();
     }
@@ -145,6 +165,9 @@ impl StreamBuffer {
     /// Adds a chunk of audio.
     pub fn push(&self, chunk: &[u8]) {
         if let Ok(mut b) = self.bytes.lock() {
+            if b.discard_data {
+                return;
+            }
             b.data.extend_from_slice(chunk);
         }
         self.arrived.notify_all();
@@ -172,6 +195,20 @@ impl StreamBuffer {
         self.arrived.notify_all();
     }
 
+    /// Whether the engine abandoned this stream.
+    pub fn cancelled(&self) -> bool {
+        self.bytes.lock().map(|b| b.cancelled).unwrap_or(true)
+    }
+
+    /// Marks the stream as abandoned so the download loop stops and aborts
+    /// its cache file.
+    pub fn cancel(&self) {
+        if let Ok(mut b) = self.bytes.lock() {
+            b.cancelled = true;
+        }
+        self.arrived.notify_all();
+    }
+
     /// Why the download failed, if it did.
     pub fn error(&self) -> Option<String> {
         self.bytes.lock().ok().and_then(|b| b.error.clone())
@@ -194,6 +231,21 @@ impl StreamBuffer {
     /// there.
     pub fn len(&self) -> u64 {
         self.bytes.lock().map(|b| b.data.len() as u64).unwrap_or(0)
+    }
+
+    /// How many bytes of the buffer the decoder has already read.
+    pub fn read_pos(&self) -> u64 {
+        self.read_pos.load(Ordering::Relaxed)
+    }
+
+    /// Records the decoder's read position.
+    pub fn set_read_pos(&self, pos: u64) {
+        self.read_pos.store(pos, Ordering::Relaxed);
+    }
+
+    /// Whether the download has finished (successfully or not).
+    pub fn is_done(&self) -> bool {
+        self.bytes.lock().map(|b| b.done).unwrap_or(true)
     }
 
     /// The whole track's size in bytes, once it is known.
@@ -258,9 +310,10 @@ impl Read for StreamReader {
                 let n = out.len().min(b.data.len() - start);
                 out[..n].copy_from_slice(&b.data[start..start + n]);
                 self.pos += n as u64;
+                self.buffer.set_read_pos(self.pos);
                 return Ok(n);
             }
-            if b.failed {
+            if b.failed || b.cancelled {
                 // The reason travels with the buffer, so the user is told
                 // *why* the track could not be played.
                 let reason = b
@@ -298,6 +351,7 @@ impl Seek for StreamReader {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"));
         }
         self.pos = target as u64;
+        self.buffer.set_read_pos(self.pos);
         Ok(self.pos)
     }
 }
@@ -339,14 +393,55 @@ pub fn get(id: u64) -> Option<Arc<StreamBuffer>> {
     registry().lock().ok()?.get(&id).cloned()
 }
 
-/// Forgets a stream's handle.
+/// Forgets a stream's handle and cancels its download.
 ///
-/// Called when the engine session that owned the handle is torn down, so the
-/// buffer can be freed. A missing entry is a no-op, because a session may end
-/// after the handle was already taken or never registered.
+/// Called when the engine session that owned the handle is torn down or
+/// replaced by a new track. The download loop checks `cancelled()` and
+/// aborts its `.part` cache file; a skipped track is no longer cached.
 pub fn unregister(id: u64) {
-    if let Ok(mut map) = registry().lock() {
+    let buffer = if let Ok(mut map) = registry().lock() {
+        map.remove(&id)
+    } else {
+        None
+    };
+    if let Some(buffer) = buffer {
+        buffer.cancel();
+    }
+}
+
+/// Registry for background file downloads (separate from playback streams).
+/// Their buffers are sinks (`new_sink`), so cancelling them only flips the
+/// cancelled flag the download loop polls; no bytes are held.
+fn download_registry() -> &'static Mutex<HashMap<u64, Arc<StreamBuffer>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<StreamBuffer>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a background file download and returns its id.
+pub fn register_download(buffer: Arc<StreamBuffer>) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = download_registry().lock() {
+        map.insert(id, buffer);
+    }
+    id
+}
+
+/// Removes a download from the registry without cancelling (normal completion).
+pub fn unregister_download(id: u64) {
+    if let Ok(mut map) = download_registry().lock() {
         map.remove(&id);
+    }
+}
+
+/// Cancels every in-flight background file download and clears the registry.
+pub fn cancel_all_downloads() {
+    let buffers: Vec<Arc<StreamBuffer>> = match download_registry().lock() {
+        Ok(mut map) => map.drain().map(|(_, v)| v).collect(),
+        Err(_) => Vec::new(),
+    };
+    for buffer in buffers {
+        buffer.cancel();
     }
 }
 
@@ -487,6 +582,49 @@ mod tests {
         // Idempotent: a second teardown is a no-op.
         unregister(id);
         assert!(get(id).is_none());
+    }
+
+    #[test]
+    fn sink_buffer_discards_bytes_and_tracks_failure_and_cancel() {
+        let buffer = StreamBuffer::new_sink();
+        buffer.set_total(1_000_000);
+        buffer.push(b"abc");
+        buffer.push(b"def");
+        {
+            let b = buffer.bytes.lock().unwrap();
+            assert!(b.data.is_empty(), "sink must not retain bytes");
+            assert_eq!(b.total, Some(1_000_000));
+            assert!(b.data.capacity() < MAX_RESERVE);
+        }
+        assert_eq!(buffer.len(), 0);
+        assert_eq!(buffer.total_bytes(), Some(1_000_000));
+        buffer.fail("gone");
+        assert!(buffer.failed());
+        assert_eq!(buffer.error().as_deref(), Some("gone"));
+        buffer.cancel();
+        assert!(buffer.cancelled());
+    }
+
+    #[test]
+    fn cancel_all_downloads_cancels_registered_sinks_and_clears_registry() {
+        let a = StreamBuffer::new_sink();
+        let b = StreamBuffer::new_sink();
+        let id_a = register_download(Arc::clone(&a));
+        let id_b = register_download(Arc::clone(&b));
+        cancel_all_downloads();
+        assert!(a.cancelled());
+        assert!(b.cancelled());
+        // Registry cleared: unregistering a cancelled id is a no-op, and a
+        // fresh registration gets a fresh id.
+        unregister_download(id_a);
+        unregister_download(id_b);
+        let c = StreamBuffer::new_sink();
+        let id_c = register_download(Arc::clone(&c));
+        assert_ne!(id_c, id_a);
+        assert_ne!(id_c, id_b);
+        assert!(!c.cancelled());
+        unregister_download(id_c);
+        assert!(!c.cancelled(), "unregister without cancel keeps it running");
     }
 
     /// The reservation is capped, but the size is still recorded.

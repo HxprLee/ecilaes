@@ -892,3 +892,208 @@ fn a_pause_can_be_resumed() {
         "the engine never reported the pause/resume: {states:?}"
     );
 }
+
+/// Writes a 16-bit stereo WAV holding a 1 kHz sine at `amplitude`.
+fn write_sine_wav(path: &std::path::Path, sample_rate: u32, secs: f32, amplitude: f32) {
+    let frames = (sample_rate as f32 * secs) as u32;
+    let data_len = frames * 4;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let v = amplitude
+            * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sample_rate as f32).sin();
+        let s = (v * i16::MAX as f32) as i16;
+        bytes.extend_from_slice(&s.to_le_bytes());
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Decodes a file with normalization set as given and returns the RMS of
+/// its last second.
+fn tail_rms(path: &str, normalization: bool, target_lufs: f32) -> f32 {
+    let mut session = DecodeSession::open(path).expect("wav should open");
+    let channels = session.channels as usize;
+    let sample_rate = session.sample_rate as usize;
+    let mut params = DspParams::default();
+    params.normalization_enabled = normalization;
+    params.target_lufs = target_lufs;
+    session.set_dsp_params(params);
+
+    let mut buffer = vec![0.0f32; 4096 * channels];
+    let mut all = Vec::new();
+    loop {
+        let written = session.decode_next(&mut buffer).expect("decode should work");
+        if written == 0 {
+            break;
+        }
+        all.extend_from_slice(&buffer[..written]);
+    }
+    let tail = &all[all.len().saturating_sub(sample_rate * channels)..];
+    (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt()
+}
+
+/// An untagged local file is measured and brought to the target loudness,
+/// and switching normalization off restores the original level.
+///
+/// This is the regression for the toggle that had no audible effect: the
+/// gain used to stay at 0 dB for every track without ReplayGain tags.
+#[test]
+fn normalization_changes_an_untagged_track() {
+    let dir = std::env::temp_dir().join(format!("fouca_norm_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("loud.wav");
+    // A 1 kHz stereo sine at -8 dBFS reads about -8 LUFS.
+    write_sine_wav(&path, 48_000, 5.0, 10f32.powf(-8.0 / 20.0));
+    let path = path.to_str().unwrap();
+
+    let off = tail_rms(path, false, -20.0);
+    let on = tail_rms(path, true, -20.0);
+    let delta_db = 20.0 * (on / off).log10();
+    assert!(
+        (delta_db + 12.0).abs() < 0.5,
+        "normalization moved the level by {delta_db:.2} dB, expected about -12"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes a 16-bit stereo WAV holding sequential 1 kHz sine segments.
+fn write_segmented_sine_wav(
+    path: &std::path::Path,
+    sample_rate: u32,
+    segments: &[(f32, f32)], // (secs, amplitude)
+) {
+    let total_frames: u32 = segments
+        .iter()
+        .map(|(secs, _)| (sample_rate as f32 * secs) as u32)
+        .sum();
+    let data_len = total_frames * 4;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    let mut frame_idx = 0u32;
+    for (secs, amplitude) in segments {
+        let frames = (sample_rate as f32 * secs) as u32;
+        for _ in 0..frames {
+            let v = amplitude
+                * (2.0 * std::f32::consts::PI * 1000.0 * frame_idx as f32 / sample_rate as f32)
+                    .sin();
+            let s = (v * i16::MAX as f32) as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
+            bytes.extend_from_slice(&s.to_le_bytes());
+            frame_idx += 1;
+        }
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Full-track pre-scan integrates past the 30 s live window, and opening
+/// a session with that cached LUFS applies the full-track gain from the
+/// very first decoded chunk.
+#[test]
+fn measure_file_lufs_integrates_past_30_seconds() {
+    let dir = std::env::temp_dir().join(format!("fouca_prescan_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dynamic.wav");
+    write_segmented_sine_wav(
+        &path,
+        48_000,
+        &[
+            (30.0, 10f32.powf(-26.0 / 20.0)),
+            (10.0, 10f32.powf(-6.0 / 20.0)),
+        ],
+    );
+    let path_str = path.to_str().unwrap();
+
+    let lufs = fouca::core::measure_file_lufs(path_str)
+        .expect("scan should succeed")
+        .expect("signal is audible");
+    // The -26 dBFS opening falls below the -10 LU relative gate once the
+    // loud final 10 s is included, so integrated loudness lands near -6 LUFS.
+    assert!(
+        lufs > -10.0 && lufs < -5.0,
+        "expected full-track LUFS near -6 dB, got {lufs:.2}"
+    );
+
+    let mut session =
+        DecodeSession::open_with_loudness(path_str, Some(lufs)).expect("wav should open");
+    let mut params = DspParams::default();
+    params.normalization_enabled = true;
+    params.target_lufs = -14.0;
+    session.set_dsp_params(params);
+
+    let mut buf = vec![0.0f32; 4096 * session.channels as usize];
+    let n = session.decode_next(&mut buf).expect("decode should work");
+    assert!(n > 0);
+    let expected_gain = -14.0 - lufs;
+    assert!(
+        (session.track_gain_db() - expected_gain).abs() < 0.1,
+        "expected immediate gain {expected_gain:.2} dB, got {:.2} dB",
+        session.track_gain_db()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Upgrading an active untagged session with a trusted full-track LUFS
+/// drops the live meter and smoothly slews to the target gain.
+#[test]
+fn set_trusted_lufs_upgrades_playing_session() {
+    let dir = std::env::temp_dir().join(format!("fouca_upgrade_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tone.wav");
+    write_sine_wav(&path, 48_000, 3.0, 10f32.powf(-10.0 / 20.0));
+    let path_str = path.to_str().unwrap();
+
+    let mut session = DecodeSession::open(path_str).expect("wav should open");
+    let mut params = DspParams::default();
+    params.normalization_enabled = true;
+    params.target_lufs = -14.0;
+    session.set_dsp_params(params);
+
+    // Initial chunk starts at 0 dB (before 1 s of audible audio is metered).
+    let mut buf = vec![0.0f32; 4096 * session.channels as usize];
+    assert!(session.decode_next(&mut buf).unwrap() > 0);
+    assert!(session.track_gain_db().abs() < 0.01);
+
+    // Mid-stream upgrade to trusted -20 LUFS -> target +6 dB, slewed at 10 dB/s.
+    session.set_trusted_lufs(-20.0);
+    assert!(session.decode_next(&mut buf).unwrap() > 0);
+    let after_one_chunk = session.track_gain_db();
+    assert!(
+        after_one_chunk > 0.5 && after_one_chunk < 2.0,
+        "expected slewed gain near +0.85 dB after one 4096-frame chunk, got {after_one_chunk:.2}"
+    );
+
+    // Remaining audio completes the ramp to +6 dB.
+    while session.decode_next(&mut buf).unwrap() > 0 {}
+    assert!(
+        (session.track_gain_db() - 6.0).abs() < 0.1,
+        "expected settled gain +6.0 dB, got {:.2}",
+        session.track_gain_db()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

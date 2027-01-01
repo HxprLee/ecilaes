@@ -277,14 +277,26 @@ pub enum AudioEvent {
 }
 
 enum Command {
-    Load(String),
+    Load {
+        path: String,
+        known_lufs: Option<f32>,
+    },
     /// Loads a track that is still downloading.
     LoadStream(u64),
     /// The track that plays after the current one.
     ///
     /// The engine crossfades into it, so it has to be ready before the
     /// current track runs out.
-    QueueNext(String),
+    QueueNext {
+        path: String,
+        known_lufs: Option<f32>,
+    },
+    /// Upgrades the loudness of a loaded or queued file once a full-track
+    /// pre-scan completes.
+    SetTrackLoudness {
+        path: String,
+        lufs: f32,
+    },
     Play,
     Pause,
     Stop,
@@ -468,7 +480,15 @@ impl FoucaEngine {
 
     /// Loads a file and starts decoding.
     pub fn load(&self, path: &str) {
-        let _ = self.tx.send(Command::Load(path.to_string()));
+        self.load_with_loudness(path, None);
+    }
+
+    /// Loads a file with a cached full-track integrated loudness, if known.
+    pub fn load_with_loudness(&self, path: &str, known_lufs: Option<f32>) {
+        let _ = self.tx.send(Command::Load {
+            path: path.to_string(),
+            known_lufs,
+        });
     }
 
     /// Loads a track that is still downloading.
@@ -485,7 +505,23 @@ impl FoucaEngine {
     /// The engine crossfades into it, so the file has to be readable when
     /// the current track runs out.
     pub fn queue_next(&self, path: &str) {
-        let _ = self.tx.send(Command::QueueNext(path.to_string()));
+        self.queue_next_with_loudness(path, None);
+    }
+
+    /// Queues the next file with a cached full-track integrated loudness.
+    pub fn queue_next_with_loudness(&self, path: &str, known_lufs: Option<f32>) {
+        let _ = self.tx.send(Command::QueueNext {
+            path: path.to_string(),
+            known_lufs,
+        });
+    }
+
+    /// Upgrades a loaded or queued file's loudness after a background scan.
+    pub fn set_track_loudness(&self, path: &str, lufs: f32) {
+        let _ = self.tx.send(Command::SetTrackLoudness {
+            path: path.to_string(),
+            lufs,
+        });
     }
 
     /// Sets the crossfade length, in seconds.
@@ -607,6 +643,19 @@ impl Worker {
     }
 }
 
+/// How many bytes must be buffered before opening a streamed decoder.
+///
+/// Enough for the FLAC header plus several seconds of audio, so a normal
+/// network hiccup does not stall the engine right after playback starts.
+const PREBUFFER_BYTES: u64 = 256 * 1024;
+
+/// A load waiting for enough bytes to arrive before it can block the worker.
+struct PendingLoad {
+    source: SourceKind,
+    /// A seek requested while the load was pending.
+    seek_ms: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     rx: Receiver<Command>,
@@ -632,6 +681,7 @@ fn worker_loop(
     let mut mixer = Mixer::new();
     let mut dsp_params = DspParams::default();
     let mut wants_play = false;
+    let mut pending: Option<PendingLoad> = None;
     // When the last device check happened, so the check does not run on
     // every tick.
     let mut device_checked = std::time::Instant::now();
@@ -640,7 +690,8 @@ fn worker_loop(
         // Block for the next command with a short timeout so the running
         // flag is re-checked regularly.
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Command::Load(path)) => {
+            Ok(Command::Load { path, known_lufs }) => {
+                cancel_pending(&mut pending);
                 load_source(
                     &mut output,
                     &mut mixer,
@@ -648,22 +699,48 @@ fn worker_loop(
                     &worker,
                     dsp_params,
                     SourceKind::File(path),
+                    None,
+                    known_lufs,
                 );
             }
             Ok(Command::LoadStream(id)) => {
-                load_source(
-                    &mut output,
-                    &mut mixer,
-                    &mut wants_play,
-                    &worker,
-                    dsp_params,
-                    SourceKind::Stream(id),
-                );
+                // Opening a streamed decoder blocks on the download buffer.
+                // Stop whatever was playing and queue the new stream as
+                // pending so commands keep flowing until enough bytes arrive.
+                cancel_pending(&mut pending);
+                release_stream_sources(&mut mixer);
+                mixer.current = None;
+                mixer.fade = None;
+                mixer.fade_next = None;
+                mixer.queued = None;
+                if let Some(o) = output.as_mut() {
+                    o.pause();
+                    o.flush();
+                }
+                if let Some(buffer) = crate::stream::get(id) {
+                    if buffer.failed() {
+                        worker.set_state(EngineState::Error);
+                        let reason = buffer
+                            .error()
+                            .unwrap_or_else(|| "the download failed".to_string());
+                        worker.emit(AudioEvent::Error(reason));
+                        crate::stream::unregister(id);
+                    } else {
+                        pending = Some(PendingLoad {
+                            source: SourceKind::Stream(id),
+                            seek_ms: None,
+                        });
+                        worker.set_state(EngineState::Loading);
+                    }
+                } else {
+                    worker.set_state(EngineState::Error);
+                    worker.emit(AudioEvent::Error(format!("stream {id} is not known to the engine")));
+                }
             }
-            Ok(Command::QueueNext(path)) => {
+            Ok(Command::QueueNext { path, known_lufs }) => {
                 // The next track is opened now, so it is ready when the
                 // current one runs out.
-                match DecodeSession::open(&path) {
+                match DecodeSession::open_with_loudness(&path, known_lufs) {
                     Ok(mut s) => {
                         // Opened with defaults: give it the live params now,
                         // or it would start a crossfade with the wrong EQ.
@@ -671,6 +748,31 @@ fn worker_loop(
                         mixer.queued = Some(s);
                     }
                     Err(e) => worker.emit(AudioEvent::Error(format!("{e}"))),
+                }
+            }
+            Ok(Command::SetTrackLoudness { path, lufs }) => {
+                let current_gain = if let Some(track) = mixer.current.as_mut() {
+                    if track.session.matches_file(&path) {
+                        track.session.set_trusted_lufs(lufs);
+                        Some(track.session.track_gain_db())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(gain) = current_gain {
+                    publish(&worker.stats, |s| s.track_gain_db = gain);
+                }
+                if let Some(session) = mixer.queued.as_mut() {
+                    if session.matches_file(&path) {
+                        session.set_trusted_lufs(lufs);
+                    }
+                }
+                if let Some(session) = mixer.fade_next.as_mut() {
+                    if session.matches_file(&path) {
+                        session.set_trusted_lufs(lufs);
+                    }
                 }
             }
             Ok(Command::SetCrossfade(seconds)) => {
@@ -702,6 +804,8 @@ fn worker_loop(
             Ok(Command::Stop) => {
                 crate::flog!(1, "transport: stop");
                 wants_play = false;
+                cancel_pending(&mut pending);
+                release_stream_sources(&mut mixer);
                 output.as_mut().map(|o| o.pause());
                 mixer = Mixer::new();
                 worker.position_ms.store(0, Ordering::Relaxed);
@@ -710,6 +814,11 @@ fn worker_loop(
             }
             Ok(Command::Seek(ms)) => {
                 crate::flog!(1, "seek: {ms} ms");
+                if let Some(pending) = pending.as_mut() {
+                    pending.seek_ms = Some(ms);
+                    worker.position_ms.store(ms, Ordering::Relaxed);
+                    continue;
+                }
                 // A seek mid-fade cancels the overlap: its buffers hold
                 // pre-seek audio from both tracks. The incoming partner
                 // goes back to the queue so gapless/crossfade can re-arm.
@@ -787,6 +896,56 @@ fn worker_loop(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        // Once enough bytes have arrived (or the download failed), open the
+        // pending stream without blocking command handling on the network.
+        if let Some(pending_load) = pending.take() {
+            match &pending_load.source {
+                SourceKind::Stream(id) => {
+                    if let Some(buffer) = crate::stream::get(*id) {
+                        if buffer.failed() {
+                            worker.set_state(EngineState::Error);
+                            let reason = buffer.error().unwrap_or_else(|| "the download failed".to_string());
+                            worker.emit(AudioEvent::Error(reason));
+                            crate::stream::unregister(*id);
+                            pending = None;
+                        } else if buffer.has_enough(PREBUFFER_BYTES as usize) {
+                            let seek_ms = pending_load.seek_ms;
+                            load_source(
+                                &mut output,
+                                &mut mixer,
+                                &mut wants_play,
+                                &worker,
+                                dsp_params,
+                                pending_load.source,
+                                seek_ms,
+                                None,
+                            );
+                        } else {
+                            pending = Some(pending_load);
+                        }
+                    } else {
+                        worker.set_state(EngineState::Error);
+                        worker.emit(AudioEvent::Error(format!(
+                            "stream {id} is not known to the engine"
+                        )));
+                    }
+                }
+                SourceKind::File(_) => {
+                    let seek_ms = pending_load.seek_ms;
+                    load_source(
+                        &mut output,
+                        &mut mixer,
+                        &mut wants_play,
+                        &worker,
+                        dsp_params,
+                        pending_load.source,
+                        seek_ms,
+                        None,
+                    );
+                }
+            }
+        }
+
         // The sound output can go away (headphones unplugged) or the
         // system's default output can change (a speaker was switched on).
         // Either way the output is rebuilt and the track carries on where
@@ -830,6 +989,8 @@ fn worker_loop(
                     &worker,
                     dsp_params,
                     source,
+                    None,
+                    track.session.normalizer.measured_lufs(),
                 );
                 if let Some(o) = output.as_mut() {
                     o.rebase_played_frames(position, dsp_params.speed);
@@ -854,7 +1015,12 @@ fn worker_loop(
                     }
                 }
                 None => {
-                    wants_play = false;
+                    // Keep `wants_play` armed while a streamed track is still
+                    // prebuffering on the first load (before `OutputStream`
+                    // has been opened).
+                    if pending.is_none() {
+                        wants_play = false;
+                    }
                 }
             }
         }
@@ -887,13 +1053,28 @@ fn worker_loop(
 
     // The worker is done, so the streams it owned are done too: their handles
     // would otherwise keep every buffer alive until the process exits.
+    cancel_pending(&mut pending);
+    release_stream_sources(&mut mixer);
+
+    output.as_mut().map(|o| o.pause());
+}
+
+/// Cancels a pending load and releases its stream handle.
+fn cancel_pending(pending: &mut Option<PendingLoad>) {
+    if let Some(load) = pending.take() {
+        if let SourceKind::Stream(id) = load.source {
+            crate::stream::unregister(id);
+        }
+    }
+}
+
+/// Unregisters every stream handle the mixer still holds.
+fn release_stream_sources(mixer: &mut Mixer) {
     for source in mixer.take_sources() {
         if let SourceKind::Stream(id) = source {
             crate::stream::unregister(id);
         }
     }
-
-    output.as_mut().map(|o| o.pause());
 }
 
 /// How often the output device is checked.
@@ -940,7 +1121,12 @@ fn load_source(
     worker: &Worker,
     dsp_params: DspParams,
     source: SourceKind,
+    seek_ms: Option<u64>,
+    known_lufs: Option<f32>,
 ) {
+    // The previous track's stream handle is no longer needed once this
+    // load replaces it, so its download can be cancelled.
+    release_stream_sources(mixer);
     worker.set_state(EngineState::Loading);
     crate::flog!(1, "load: opening {source:?}");
 
@@ -951,6 +1137,9 @@ fn load_source(
                 *output = Some(stream);
             }
             Err(e) => {
+                if let SourceKind::Stream(id) = source {
+                    crate::stream::unregister(id);
+                }
                 worker.set_state(EngineState::Error);
                 worker.emit(AudioEvent::Error(format!(
                     "audio output unavailable: {e}"
@@ -960,7 +1149,7 @@ fn load_source(
         }
     }
 
-    match DecodeSession::open_source(&source) {
+    match DecodeSession::open_source_with_loudness(&source, known_lufs) {
         Ok(mut new_session) => {
             if let Some(meta) = new_session.metadata.clone() {
                 worker.emit(AudioEvent::Metadata(Box::new(meta)));
@@ -1006,7 +1195,7 @@ fn load_source(
                     // A cached stream is an ordinary file.
                     SourceKind::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
                 };
-                s.track_gain_db = new_session.track_gain_db;
+                s.track_gain_db = new_session.track_gain_db();
                 s.dsp = new_session.dsp_params();
             });
             // A new track starts from zero, and anything the previous track
@@ -1024,10 +1213,22 @@ fn load_source(
             mixer.fade = None;
             mixer.fade_next = None;
             mixer.queued = None;
+            if let Some(ms) = seek_ms {
+                if let Some(track) = mixer.current.as_mut() {
+                    track.session.seek(ms);
+                    worker.position_ms.store(ms, Ordering::Relaxed);
+                }
+            }
             worker.set_state(EngineState::Ready);
-            *wants_play = true;
+            // Honor a Pause received while this load was pending.
+            if *wants_play {
+                worker.set_state(EngineState::Playing);
+            }
         }
         Err(e) => {
+            if let SourceKind::Stream(id) = source {
+                crate::stream::unregister(id);
+            }
             crate::flog!(1, "load: failed: {e}");
             worker.set_state(EngineState::Error);
             worker.emit(AudioEvent::Error(format!("{e}")));
@@ -1056,6 +1257,8 @@ fn merge_dsp(current: DspParams, incoming: DspParams) -> DspParams {
         pitch_cents: current.pitch_cents,
         sync_pitch: current.sync_pitch,
         dsee_enabled: incoming.dsee_enabled,
+        normalization_enabled: incoming.normalization_enabled,
+        target_lufs: incoming.target_lufs,
     }
 }
 
@@ -1108,6 +1311,27 @@ fn round_up_to_chunk(frames: usize, chunk: usize) -> usize {
 ///
 /// `progress` runs from 0 to 1 across the overlap.
 pub use crate::crossfade::equal_power_gains;
+
+/// Measures a file's full-track integrated LUFS with the decoder alone,
+/// skipping the entire DSP/resampler chain. Returns `None` for silent or
+/// unreadable files.
+pub fn measure_file_lufs(path: &str) -> Result<Option<f32>> {
+    let mut session = DecodeSession::open(path)?;
+    let mut meter = crate::loudness::LoudnessMeter::new(
+        session.sample_rate,
+        session.channels as usize,
+    );
+    let channels = session.channels.max(1) as usize;
+    loop {
+        let frames = session.decode_next_packet()?;
+        if frames == 0 {
+            break;
+        }
+        let samples = (frames * channels).min(session.packet_buffer.len());
+        meter.push_interleaved(&session.packet_buffer[..samples]);
+    }
+    Ok(meter.integrated_lufs().map(|v| v as f32))
+}
 
 /// Mixes `tail` into the head of `head` in place.
 ///
@@ -1632,6 +1856,20 @@ impl OutputStream {
 
         // The decode buffer holds whole resampler chunks, so the
         // resampler always has a full chunk to work with.
+        // `ponytail:` a large metadata block or a forward seek past the
+        // downloaded bytes can still block in `StreamReader::read`. Upgrade
+        // path: decode on its own thread so the worker never waits on I/O.
+        if let SourceKind::Stream(id) = &track.session.source {
+            if let Some(buffer) = crate::stream::get(*id) {
+                if !buffer.failed() && !buffer.is_done() {
+                    let ahead = buffer.len().saturating_sub(buffer.read_pos());
+                    if ahead < PREBUFFER_BYTES {
+                        self.report_position(mixer, worker);
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         let decode_frames = round_up_to_chunk(resample_chunk, resample_chunk).max(CHUNK_FRAMES);
         let mut samples = vec![0.0f32; decode_frames * track.session.channels as usize];
         let decoded = track.session.decode_next(&mut samples)?;
@@ -1912,6 +2150,17 @@ impl OutputStream {
             worker.position_ms.store(position_ms, Ordering::Relaxed);
             worker.emit(AudioEvent::Position(position_ms));
         }
+
+        // The normalization gain moves after the load (a measurement
+        // landing, a ramp, a live toggle, a gapless switch), so the stats
+        // follow the session instead of the value captured at load time.
+        if let Some(gain) = mixer.current.as_ref().map(|t| t.session.track_gain_db()) {
+            publish(&worker.stats, |s| {
+                if (s.track_gain_db - gain).abs() > 0.01 {
+                    s.track_gain_db = gain;
+                }
+            });
+        }
     }
 }
 
@@ -1992,10 +2241,23 @@ impl Mixer {
 }
 
 /// A decoding session: the symphonia decoder plus the DSP chain.
+trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
+
+enum DecoderBackend {
+    Symphonia {
+        decoder: Box<dyn symphonia::core::codecs::Decoder>,
+        format: Box<dyn symphonia::core::formats::FormatReader>,
+        track_id: u32,
+    },
+    FlacCodec {
+        reader: flac_codec::decode::FlacSampleReader<Box<dyn ReadSeek>>,
+        bits_per_sample: u32,
+    },
+}
+
 pub struct DecodeSession {
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
-    format: Box<dyn symphonia::core::formats::FormatReader>,
-    track_id: u32,
+    backend: DecoderBackend,
     pub sample_rate: u32,
     pub channels: u16,
     /// The container the decoder read, as far as it can be named.
@@ -2082,7 +2344,43 @@ pub struct DecodeSession {
     /// `loudnessDb` = +6.69 dB, so the correction is -6.69 dB, which lands
     /// the track at exactly -14.0 LUFS. Adding it instead drove the peak
     /// to +8.7 dBFS and hard-clipped the samples that crossed full scale.
-    track_gain_db: f32,
+    ///
+    /// With normalization off the normalizer applies exactly that
+    /// correction; with it on, it brings the track to the user's target
+    /// loudness instead (see `loudness.rs`).
+    normalizer: crate::loudness::Normalizer,
+}
+
+/// Builds a session's loudness normalizer.
+///
+/// A stream reports its loudness with the player answer; a cached stream
+/// carries it in a sidecar next to the file. A local file may instead
+/// carry a ReplayGain tag. Whatever is known becomes the hint, and the
+/// provider correction stays the gain applied while normalization is off.
+fn track_normalizer(
+    source: &SourceKind,
+    metadata: Option<&crate::metadata::TagInfo>,
+    sample_rate: u32,
+    channels: u16,
+    known_lufs: Option<f32>,
+) -> crate::loudness::Normalizer {
+    let loudness = match source {
+        SourceKind::Stream(id) => crate::stream::get(*id).and_then(|b| b.loudness()),
+        SourceKind::File(path) => {
+            crate::download::read_loudness_sidecar(std::path::Path::new(path))
+        }
+    };
+    let hint = crate::loudness::LoudnessHint::from_sources(
+        loudness,
+        metadata.and_then(|m| m.replay_gain_track_db),
+        known_lufs,
+    );
+    crate::loudness::Normalizer::new(
+        sample_rate,
+        channels as usize,
+        hint,
+        track_gain_correction_db(loudness),
+    )
 }
 
 /// The container a source is in, as far as it can be named.
@@ -2358,12 +2656,23 @@ fn resolve_channels(
 
 impl DecodeSession {
   pub fn open(path: &str) -> Result<Self> {
-    Self::open_source(&SourceKind::File(path.to_string()))
+    Self::open_with_loudness(path, None)
+  }
+
+  pub fn open_with_loudness(path: &str, known_lufs: Option<f32>) -> Result<Self> {
+    Self::open_source_with_loudness(&SourceKind::File(path.to_string()), known_lufs)
   }
 
     /// Opens a source, whether it is a file on disk or a track that is still
     /// downloading.
     pub fn open_source(source: &SourceKind) -> Result<Self> {
+        Self::open_source_with_loudness(source, None)
+    }
+
+    pub fn open_source_with_loudness(
+        source: &SourceKind,
+        known_lufs: Option<f32>,
+    ) -> Result<Self> {
         let (mss, label) = match source {
             SourceKind::File(path) => {
                 let file = std::fs::File::open(path)?;
@@ -2394,8 +2703,11 @@ impl DecodeSession {
                 mss,
                 &format_opts,
                 &MetadataOptions::default(),
-            )
-            .map_err(|e| {
+            );
+
+        let probed = match probed {
+            Ok(p) => p,
+            Err(e) => {
                 // The probe reads through the stream and treats a read error
                 // as "not my format", so a download that died mid-probe
                 // surfaces as "no suitable format reader found". The buffer
@@ -2407,11 +2719,18 @@ impl DecodeSession {
                     }
                     SourceKind::File(_) => None,
                 };
-                match reason {
-                    Some(reason) => anyhow::anyhow!("{reason}"),
-                    None => anyhow::anyhow!("{e}"),
+                if let Some(reason) = reason {
+                    return Err(anyhow::anyhow!("{reason}"));
                 }
-            })?;
+                // `symphonia-bundle-flac` 0.5.5 rejects 32-bit FLAC (RFC 9639)
+                // frame headers as reserved and scans to EOF ("end of stream").
+                // Fall back to `flac-codec` when the source is a valid FLAC.
+                if let Some(session) = Self::open_flac_fallback(source, known_lufs) {
+                    return Ok(session);
+                }
+                return Err(anyhow::anyhow!("{e}"));
+            }
+        };
         let format = probed.format;
 
         let track = format
@@ -2459,21 +2778,14 @@ impl DecodeSession {
         // answer is long gone. The boost travels next to the cached file
         // in a sidecar, so the same track plays at the same level whether
         // it is downloading or already on disk.
-        let track_gain_db = match &source {
-            SourceKind::Stream(id) => {
-                let loudness = crate::stream::get(*id).and_then(|b| b.loudness());
-                track_gain_correction_db(loudness)
-            }
-            SourceKind::File(path) => {
-                let loudness = crate::download::read_loudness_sidecar(std::path::Path::new(path));
-                track_gain_correction_db(loudness)
-            }
-        };
+        let normalizer = track_normalizer(source, metadata.as_ref(), sample_rate, channels, known_lufs);
 
         Ok(Self {
-            decoder,
-            format,
-            track_id,
+            backend: DecoderBackend::Symphonia {
+                decoder,
+                format,
+                track_id,
+            },
             sample_rate,
             channels,
             container,
@@ -2497,7 +2809,87 @@ impl DecodeSession {
             prev_frame: Vec::new(),
             reached_eof: false,
             source: source.clone(),
-            track_gain_db,
+            normalizer,
+        })
+    }
+
+    /// Fallback decoder for RFC 9639 32-bit FLAC files that `symphonia` 0.5.5
+    /// cannot parse.
+    fn open_flac_fallback(source: &SourceKind, known_lufs: Option<f32>) -> Option<Self> {
+        use flac_codec::metadata::Metadata as _;
+        use std::io::Read as _;
+
+        let mut io: Box<dyn ReadSeek> = match source {
+            SourceKind::File(path) => {
+                let file = std::fs::File::open(path).ok()?;
+                Box::new(std::io::BufReader::new(file))
+            }
+            SourceKind::Stream(id) => {
+                let buffer = crate::stream::get(*id)?;
+                Box::new(crate::stream::StreamReader::new(buffer))
+            }
+        };
+
+        let mut magic = [0u8; 4];
+        io.read_exact(&mut magic).ok()?;
+        if &magic != b"fLaC" {
+            return None;
+        }
+        io.seek(std::io::SeekFrom::Start(0)).ok()?;
+
+        let reader = flac_codec::decode::FlacSampleReader::new_seekable(io).ok()?;
+        let sample_rate = reader.sample_rate();
+        let channels = u16::from(reader.channel_count());
+        let bits_per_sample = reader.bits_per_sample();
+        if sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
+            return None;
+        }
+
+        let duration_ms = reader
+            .total_samples()
+            .map(|frames| frames.saturating_mul(1000) / u64::from(sample_rate))
+            .unwrap_or(0);
+        let container = container_name(source);
+        let metadata = match source {
+            SourceKind::File(path) => crate::metadata::read_tags(path).unwrap_or(None),
+            SourceKind::Stream(_) => None,
+        };
+        let normalizer = track_normalizer(source, metadata.as_ref(), sample_rate, channels, known_lufs);
+
+        crate::flog!(
+            1,
+            "flac-codec fallback: {sample_rate} Hz, {channels} ch, {bits_per_sample}-bit"
+        );
+
+        Some(Self {
+            backend: DecoderBackend::FlacCodec {
+                reader,
+                bits_per_sample,
+            },
+            sample_rate,
+            channels,
+            container,
+            codec: "FLAC".to_string(),
+            lossless: true,
+            duration_ms,
+            position_ms: 0,
+            frames_consumed: 0,
+            frames_consumed_frac: 0.0,
+            dsp: DspChain::new(sample_rate as f32, channels as usize),
+            speed: 1.0,
+            resampler: None,
+            resample_chunk: resample_chunk_size(),
+            resample_target: None,
+            resample_pending: Vec::new(),
+            metadata,
+            packet_buffer: Vec::new(),
+            packet_frames: 0,
+            packet_cursor: 0.0,
+            speed_lp: None,
+            prev_frame: Vec::new(),
+            reached_eof: false,
+            source: source.clone(),
+            normalizer,
         })
     }
 
@@ -2510,14 +2902,31 @@ impl DecodeSession {
 
     /// Seeks to `ms`, resetting the decoder and the playhead.
     pub fn seek(&mut self, ms: u64) {
-        let time = Time::new((ms / 1000) as u64, ((ms % 1000) as f64) / 1000.0);
-        let to = SeekTo::Time {
-            time,
-            track_id: Some(self.track_id),
+        let seek_ok = match &mut self.backend {
+            DecoderBackend::Symphonia {
+                format,
+                decoder,
+                track_id,
+            } => {
+                let time = Time::new((ms / 1000) as u64, ((ms % 1000) as f64) / 1000.0);
+                let to = SeekTo::Time {
+                    time,
+                    track_id: Some(*track_id),
+                };
+                if format.seek(SeekMode::Accurate, to).is_ok() {
+                    decoder.reset();
+                    true
+                } else {
+                    false
+                }
+            }
+            DecoderBackend::FlacCodec { reader, .. } => {
+                let target_frame = ms.saturating_mul(u64::from(self.sample_rate)) / 1000;
+                reader.seek(target_frame).is_ok()
+            }
         };
 
-        if self.format.seek(SeekMode::Accurate, to).is_ok() {
-            self.decoder.reset();
+        if seek_ok {
             self.position_ms = ms;
             self.frames_consumed = (ms * self.sample_rate as u64) / 1000;
             self.frames_consumed_frac = 0.0;
@@ -2533,6 +2942,7 @@ impl DecodeSession {
             self.resampler = None;
             self.resample_pending.clear();
             self.dsp.reset();
+            self.normalizer.reset();
         }
     }
 
@@ -2555,7 +2965,27 @@ impl DecodeSession {
     /// the load site: every path that arms the DSP (load, queue, crossfade
     /// partner, live settings) ends in this call.
     pub fn set_dsp_params(&mut self, params: DspParams) {
+        self.normalizer
+            .set_config(params.normalization_enabled, params.target_lufs);
         self.dsp.set_params(effective_dsp(params, self.lossless));
+    }
+
+    /// The level gain applied to this track right now, in dB.
+    ///
+    /// The provider correction while normalization is off; the gain to
+    /// the target loudness while it is on.
+    pub fn track_gain_db(&self) -> f32 {
+        self.normalizer.applied_gain_db()
+    }
+
+    /// Upgrades an untrusted hint to a scanned full-track loudness.
+    pub fn set_trusted_lufs(&mut self, lufs: f32) {
+        self.normalizer.set_trusted_lufs(lufs);
+    }
+
+    /// Whether this session is playing `path` from disk.
+    pub fn matches_file(&self, path: &str) -> bool {
+        matches!(&self.source, SourceKind::File(p) if p == path)
     }
 
     /// The DSP parameters the chain is really running with.
@@ -2607,14 +3037,13 @@ impl DecodeSession {
     /// of -6.69 dB lands the track at exactly -14.0 LUFS; adding it
     /// instead drove the peak to +8.7 dBFS and clipped 0.034% of the
     /// samples.
+    ///
+    /// The loudness meter reads the raw decoded signal, before the user's
+    /// EQ, reverb, volume and gain, so those never skew the measurement.
     pub fn process(&mut self, buffer: &mut [f32]) {
+        self.normalizer.measure(buffer);
         self.dsp.process_interleaved(buffer);
-        if self.track_gain_db.abs() > f32::EPSILON {
-            let factor = 10f32.powf(self.track_gain_db.clamp(-60.0, 12.0) / 20.0);
-            for sample in buffer.iter_mut() {
-                *sample *= factor;
-            }
-        }
+        self.normalizer.apply(buffer, self.channels as usize);
     }
 
     /// Filters a freshly decoded packet for decimation at `speed`.
@@ -2659,6 +3088,74 @@ impl DecodeSession {
         self.speed_lp = Some(filters);
     }
 
+    /// Fetches and decodes the next packet into `packet_buffer`, returning
+    /// its frame count (0 on EOF, with `reached_eof` set).
+    fn decode_next_packet(&mut self) -> Result<usize> {
+        let frame_count = match &mut self.backend {
+            DecoderBackend::Symphonia {
+                format,
+                decoder,
+                track_id,
+            } => loop {
+                let packet = match format.next_packet() {
+                    Ok(p) => p,
+                    Err(SymphoniaError::IoError(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        self.reached_eof = true;
+                        return Ok(0);
+                    }
+                    Err(SymphoniaError::ResetRequired) => {
+                        decoder.reset();
+                        continue;
+                    }
+                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
+                };
+
+                if packet.track_id() != *track_id {
+                    continue;
+                }
+
+                let decoded = match decoder.decode(&packet) {
+                    Ok(d) => d,
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
+                };
+
+                let spec = *decoded.spec();
+                let frame_count = decoded.frames();
+                let mut sample_buf = SampleBuffer::<f32>::new(frame_count as u64, spec);
+                sample_buf.copy_interleaved_ref(decoded);
+                self.packet_buffer = sample_buf.samples().to_vec();
+                break frame_count;
+            },
+            DecoderBackend::FlacCodec {
+                reader,
+                bits_per_sample,
+            } => {
+                let mut i32_buf = vec![0i32; 4096 * self.channels as usize];
+                let n = reader
+                    .read(&mut i32_buf)
+                    .map_err(|e| anyhow::anyhow!("flac decode error: {e}"))?;
+                if n == 0 {
+                    self.reached_eof = true;
+                    return Ok(0);
+                }
+                let scale = 1.0f32 / (1u64 << bits_per_sample.saturating_sub(1)) as f32;
+                self.packet_buffer = i32_buf[..n]
+                    .iter()
+                    .map(|&s| (s as f32 * scale).clamp(-1.0, 1.0))
+                    .collect();
+                n / self.channels as usize
+            }
+        };
+        let channels = self.channels as usize;
+        if sanitize_speed(self.speed) > 1.0 && frame_count > 0 {
+            self.apply_speed_lp(channels, sanitize_speed(self.speed));
+        }
+        Ok(frame_count)
+    }
+
     /// Decodes the next chunk into `out`, returning the number of samples.
     ///
     /// The loop keeps pulling packets until the output buffer is full or the
@@ -2694,48 +3191,16 @@ impl DecodeSession {
         while total + channels <= out.len() {
             // Fetch and decode the next packet when the current one is spent.
             if !have_packet {
-                let packet = match self.format.next_packet() {
-                    Ok(p) => p,
-                    Err(SymphoniaError::IoError(e))
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        // Mark EOF so the next call returns 0 instead of
-                        // re-emitting the stale packet tail forever.
-                        self.reached_eof = true;
-                        break;
-                    }
-                    Err(SymphoniaError::ResetRequired) => {
-                        self.decoder.reset();
-                        continue;
-                    }
-                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
-                };
-
-                if packet.track_id() != self.track_id {
-                    continue;
-                }
-
-                let decoded = match self.decoder.decode(&packet) {
-                    Ok(d) => d,
-                    Err(SymphoniaError::DecodeError(_)) => continue,
-                    Err(e) => return Err(anyhow::anyhow!("decode error: {e}")),
-                };
-
-                let spec = *decoded.spec();
-                let frame_count = decoded.frames();
-                let mut sample_buf = SampleBuffer::<f32>::new(frame_count as u64, spec);
-                sample_buf.copy_interleaved_ref(decoded);
-
-                self.packet_buffer = sample_buf.samples().to_vec();
-                if speed > 1.0 && frame_count > 0 {
-                    self.apply_speed_lp(channels, speed);
-                }
-                self.packet_frames = frame_count as usize;
+                let frame_count = self.decode_next_packet()?;
+                self.packet_frames = frame_count;
                 self.packet_cursor = 0.0;
                 have_packet = true;
 
                 if frame_count == 0 {
                     have_packet = false;
+                    if self.reached_eof {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -3487,6 +3952,22 @@ mod tests {
         assert_eq!(merged.gain_db, -2.0);
     }
 
+    /// The normalization toggle and target ride the DSP push, so a live
+    /// change reaches every session the merged params are applied to.
+    #[test]
+    fn a_dsp_push_carries_normalization() {
+        let current = DspParams::default();
+        let mut incoming = DspParams::default();
+        incoming.normalization_enabled = true;
+        incoming.target_lufs = -18.0;
+
+        let merged = merge_dsp(current, incoming);
+
+        assert!(merged.normalization_enabled);
+        assert_eq!(merged.target_lufs, -18.0);
+        assert!(!DspParams::default().normalization_enabled);
+    }
+
     #[test]
     fn crossfade_mixes_tail_into_head() {
         // The crossfade math is pure, so exercise it through the helper.
@@ -3806,6 +4287,46 @@ mod tests {
         }
     }
 
+    /// A failed download never stays pending, and teardown cancels it.
+    #[test]
+    fn a_failed_stream_is_rejected_before_pending() {
+        let buffer = crate::stream::StreamBuffer::new();
+        buffer.fail("HTTP 403");
+        let handle = crate::stream::register(Arc::clone(&buffer));
+
+        let mut pending = Some(PendingLoad {
+            source: SourceKind::Stream(handle),
+            seek_ms: None,
+        });
+        if let Some(load) = pending.take() {
+            match load.source {
+                SourceKind::Stream(id) => {
+                    let b = crate::stream::get(id).unwrap();
+                    assert!(b.failed(), "a failed stream must not stay pending");
+                    crate::stream::unregister(id);
+                }
+                SourceKind::File(_) => {}
+            }
+        }
+        assert!(pending.is_none());
+        assert!(buffer.cancelled(), "unregister cancels the abandoned download");
+    }
+
+    /// Cancelling a pending load releases its stream handle.
+    #[test]
+    fn cancelling_a_pending_load_cancels_the_download() {
+        let buffer = crate::stream::StreamBuffer::new();
+        let handle = crate::stream::register(Arc::clone(&buffer));
+        let mut pending = Some(PendingLoad {
+            source: SourceKind::Stream(handle),
+            seek_ms: Some(1500),
+        });
+        cancel_pending(&mut pending);
+        assert!(pending.is_none());
+        assert!(buffer.cancelled());
+        assert!(crate::stream::get(handle).is_none());
+    }
+
     /// The resampler must not drop frames when the device rate matches the
     /// source rate, which is the common case on a 44.1 kHz desktop.
     #[test]
@@ -3814,5 +4335,58 @@ mod tests {
         let frames = 4096usize;
         let samples: Vec<f32> = (0..frames * channels).map(|i| (i as f32 * 0.01).sin()).collect();
         assert_eq!(samples.len(), frames * channels);
+    }
+
+    #[test]
+    fn flac_32bit_falls_back_to_flac_codec_and_seeks() {
+        let path = std::env::temp_dir().join(format!(
+            "fouca_32bit_test_{}.audio",
+            std::process::id()
+        ));
+        let sample_rate = 44_100u32;
+        let frames = 8_820usize; // 200 ms
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = ((i as f64 * 440.0 * std::f64::consts::TAU) / sample_rate as f64).sin();
+            let s = (v * 0.5 * i32::MAX as f64) as i32;
+            samples.push(s);
+            samples.push(s);
+        }
+
+        let mut writer = flac_codec::encode::FlacSampleWriter::create(
+            &path,
+            flac_codec::encode::Options::default(),
+            sample_rate,
+            32,
+            2,
+            Some(samples.len() as u64),
+        )
+        .expect("create 32-bit flac");
+        writer.write(&samples).expect("write samples");
+        writer.finalize().expect("finalize 32-bit flac");
+
+        let mut session = DecodeSession::open(path.to_str().unwrap())
+            .expect("32-bit FLAC must open via flac-codec fallback");
+        assert_eq!(session.codec, "FLAC");
+        assert!(session.lossless);
+        assert_eq!(session.sample_rate, sample_rate);
+        assert_eq!(session.channels, 2);
+        assert!(session.duration_ms >= 199 && session.duration_ms <= 201);
+
+        let mut out = vec![0.0f32; 2048];
+        let read = session.decode_next(&mut out).expect("decode 32-bit FLAC");
+        assert_eq!(read, out.len());
+        assert!(out.iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+        assert!(out.iter().any(|s| s.abs() > 0.01));
+
+        session.seek(50);
+        let mut after_seek = vec![0.0f32; 1024];
+        let read_after = session
+            .decode_next(&mut after_seek)
+            .expect("decode after seek");
+        assert_eq!(read_after, after_seek.len());
+        assert!(after_seek.iter().any(|s| s.abs() > 0.01));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

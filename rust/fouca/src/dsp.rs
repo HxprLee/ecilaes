@@ -69,6 +69,14 @@ pub struct DspParams {
     pub sync_pitch: bool,
     /// Whether the high-frequency restoration (DSEE HX) stage runs.
     pub dsee_enabled: bool,
+    /// Whether per-track loudness normalization is on.
+    ///
+    /// The chain itself ignores this and `target_lufs`: the decode
+    /// session's `Normalizer` reads them, so a live toggle never
+    /// rebuilds a filter.
+    pub normalization_enabled: bool,
+    /// The loudness normalization aims for, in LUFS.
+    pub target_lufs: f32,
 }
 
 impl Default for DspParams {
@@ -87,6 +95,8 @@ impl Default for DspParams {
             pitch_cents: 0.0,
             sync_pitch: true,
             dsee_enabled: false,
+            normalization_enabled: false,
+            target_lufs: -14.0,
         }
     }
 }

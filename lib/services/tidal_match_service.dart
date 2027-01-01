@@ -145,16 +145,34 @@ class TidalMatchService {
       if (!await file.exists()) return;
       final decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map<String, dynamic>) return;
+      final numericId = RegExp(r'^\d+$');
       var migrated = false;
       for (final entry in decoded.entries) {
         final value = entry.value;
         if (value is! Map<String, dynamic>) continue;
-        final match = TidalMatch.fromJson(value.cast<String, dynamic>());
+        var match = TidalMatch.fromJson(value.cast<String, dynamic>());
+        // Numeric ids belong to the retired legacy proxy. Expire the match
+        // so streaming forces a fresh Conductor lookup while localTwinFor()
+        // can still serve any existing downloaded twin.
+        final isLegacyNumeric =
+            value['tidalId'] is num || numericId.hasMatch(match.tidalId);
+        if (isLegacyNumeric && match.tidalId.isNotEmpty) {
+          match = TidalMatch(
+            tidalId: match.tidalId,
+            verdict: match.verdict,
+            score: match.score,
+            title: match.title,
+            artist: match.artist,
+            durationMs: match.durationMs,
+            resolvedAt: match.resolvedAt,
+            expiresAt: DateTime.fromMillisecondsSinceEpoch(0),
+            downloadedPath: match.downloadedPath,
+            manual: match.manual,
+          );
+          migrated = true;
+        }
         _matches[entry.key] = match;
-        if (value['tidalId'] is num) migrated = true;
       }
-      // Numeric ids belong to the retired legacy proxy. Keep the verdict and
-      // downloaded twin, but force a fresh Conductor match next time.
       if (migrated) await _persist();
     } catch (e) {
       debugPrint('TidalMatchService: could not load the index: $e');
@@ -179,7 +197,9 @@ class TidalMatchService {
 
   Future<String?> localTwinFor(String id) async {
     await load();
-    final match = get(id);
+    // Look up directly (ignoring expiry) so a downloaded twin stays playable
+    // even when a legacy/stale remote tidalId has been expired for re-matching.
+    final match = _matches[id];
     if (match?.downloadedPath == null) return null;
     final file = File(match!.downloadedPath!);
     if (await file.exists()) return file.path;
@@ -198,6 +218,30 @@ class TidalMatchService {
     );
     await _persist();
     return null;
+  }
+
+  /// Marks a song as temporarily unavailable on Conductor (e.g. after a 404
+  /// that persisted through re-matching), preserving any local downloaded twin.
+  Future<void> markUnavailable(
+    String id, {
+    Duration ttl = const Duration(hours: 24),
+  }) async {
+    await load();
+    final existing = _matches[id];
+    final now = DateTime.now();
+    _matches[id] = TidalMatch(
+      tidalId: '',
+      verdict: TidalVerdict.rejected,
+      score: 0,
+      title: existing?.title ?? '',
+      artist: existing?.artist ?? '',
+      durationMs: existing?.durationMs ?? 0,
+      resolvedAt: now,
+      expiresAt: now.add(ttl),
+      downloadedPath: existing?.downloadedPath,
+      manual: false,
+    );
+    await _persist();
   }
 
   Future<void> setDownloadedPath(String id, String path) async {
@@ -240,10 +284,26 @@ class TidalMatchService {
     required int durationMs,
     Duration budget = const Duration(seconds: 2),
     bool manual = false,
+    Set<String> excludeTidalIds = const {},
   }) async {
     await load();
     final cached = get(id);
-    if (!manual && cached != null) return TidalResolution(cached);
+    if (!manual &&
+        cached != null &&
+        !excludeTidalIds.contains(cached.tidalId)) {
+      return TidalResolution(cached);
+    }
+
+    if (excludeTidalIds.isNotEmpty) {
+      return _search(
+        id,
+        title: title,
+        artist: artist,
+        durationMs: durationMs,
+        manual: manual,
+        excludeTidalIds: excludeTidalIds,
+      ).timeout(budget, onTimeout: () => null);
+    }
 
     final existing = _inFlight[id];
     if (existing != null) {
@@ -271,7 +331,9 @@ class TidalMatchService {
     required String artist,
     required int durationMs,
     required bool manual,
+    Set<String> excludeTidalIds = const {},
   }) async {
+    final existingDownloadedPath = _matches[id]?.downloadedPath;
     if (manual) _matches.remove(id);
 
     final instances =
@@ -283,11 +345,19 @@ class TidalMatchService {
           timeout: const Duration(milliseconds: 1800),
         );
 
-    final hits =
-        await client.search('${_leadArtist(artist)} $title'.trim());
+    List<TidalSearchHit> hits;
+    try {
+      hits = await client.search('${_leadArtist(artist)} $title'.trim());
+    } on HifiException {
+      // A Conductor outage is a missing match, not a fatal error: the
+      // priority resolver must continue to the next provider without
+      // persisting a 7-day rejection for a transient timeout.
+      return null;
+    }
     final now = DateTime.now();
 
     final gated = hits.where((hit) {
+      if (excludeTidalIds.contains(hit.id)) return false;
       if (hit.durationMs == null || durationMs <= 0) return true;
       return (hit.durationMs! - durationMs).abs() <= 3000;
     });
@@ -309,6 +379,7 @@ class TidalMatchService {
       }
     }
     if (best == null) {
+      if (excludeTidalIds.isNotEmpty) return null;
       _matches[id] = TidalMatch(
         tidalId: '',
         verdict: TidalVerdict.rejected,
@@ -318,6 +389,7 @@ class TidalMatchService {
         durationMs: durationMs,
         resolvedAt: now,
         expiresAt: now.add(const Duration(days: 7)),
+        downloadedPath: existingDownloadedPath,
         manual: manual,
       );
       await _persist();
@@ -342,6 +414,7 @@ class TidalMatchService {
           : now.add(verdict == TidalVerdict.candidate
               ? const Duration(days: 1)
               : const Duration(days: 7)),
+      downloadedPath: existingDownloadedPath,
       manual: manual,
     );
     _matches[id] = match;

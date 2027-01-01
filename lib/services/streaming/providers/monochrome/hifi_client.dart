@@ -73,6 +73,8 @@ class TidalPlayResponse {
   final bool? lossless;
   final String? format;
   final String? source;
+  /// ReplayGain in dB from Conductor's play envelope, when present.
+  final double? replayGainDb;
   final String instance;
 
   const TidalPlayResponse({
@@ -84,6 +86,7 @@ class TidalPlayResponse {
     this.lossless,
     this.format,
     this.source,
+    this.replayGainDb,
   });
 
   String? get absoluteUrl {
@@ -114,9 +117,69 @@ class TidalSearchHit {
   });
 }
 
+/// Creates an [http.Client] that trusts Let's Encrypt's ISRG Root YE.
+http.Client createMonochromeHttpClient() {
+  final context = SecurityContext(withTrustedRoots: true)
+    ..setTrustedCertificatesBytes(utf8.encode(isrgRootYePem));
+  return IOClient(HttpClient(context: context));
+}
+
+http.Client? _sharedMonochromeHttpClient;
+
+/// Process-wide shared HTTP client for Monochrome/Conductor requests.
+///
+/// Must not be closed by callers.
+http.Client sharedMonochromeHttpClient() =>
+    _sharedMonochromeHttpClient ??= createMonochromeHttpClient();
+
+/// Normalizes a unix timestamp that may be expressed in milliseconds to
+/// seconds.
+int? normalizeUnixSeconds(int? raw) {
+  if (raw == null || raw <= 0) return raw;
+  if (raw > 1000000000000) return raw ~/ 1000;
+  return raw;
+}
+
+/// Reads the persisted Conductor session from [store].
+HifiSession? readHifiSession(HifiStateStore store) {
+  final raw = store.get(HifiClient.sessionKey);
+  if (raw == null || raw.isEmpty) return null;
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final session = HifiSession.fromJson(decoded);
+    return HifiSession(
+      session.value,
+      normalizeUnixSeconds(session.expiresAt) ?? 0,
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Persists or clears the Conductor session in [store].
+Future<void> saveHifiSession(HifiStateStore store, HifiSession? session) {
+  if (session == null) return store.set(HifiClient.sessionKey, null);
+  final normalized = HifiSession(
+    session.value,
+    normalizeUnixSeconds(session.expiresAt) ?? 0,
+  );
+  return store.set(HifiClient.sessionKey, jsonEncode(normalized.toJson()));
+}
+
 class HifiException implements Exception {
   final String message;
-  const HifiException(this.message);
+  final int? statusCode;
+  final String? errorCode;
+  const HifiException(this.message, {this.statusCode, this.errorCode});
+
+  bool get isSessionError =>
+      statusCode == 401 ||
+      const {'SESSION_REQUIRED', 'SESSION_EXPIRED', 'INVALID_SESSION'}
+          .contains(errorCode?.toUpperCase());
+
+  bool get isNotFound => statusCode == 404 && !isSessionError;
+
   @override
   String toString() => message;
 }
@@ -178,7 +241,7 @@ class HifiClient {
   final List<String> _instances;
   final HifiStateStore store;
   final HifiSessionResolver? sessionResolver;
-  http.Client? _injectedClient;
+  final http.Client? _injectedClient;
   Duration timeout;
 
   HifiClient({
@@ -195,13 +258,7 @@ class HifiClient {
         store = store ?? MemoryHifiStateStore(),
         _injectedClient = client;
 
-  http.Client get _http => _injectedClient ??= _createDefaultClient();
-
-  static http.Client _createDefaultClient() {
-    final context = SecurityContext(withTrustedRoots: true)
-      ..setTrustedCertificatesBytes(utf8.encode(isrgRootYePem));
-    return IOClient(HttpClient(context: context));
-  }
+  http.Client get _http => _injectedClient ?? sharedMonochromeHttpClient();
 
   List<String> get instances => List.unmodifiable(_instances);
 
@@ -209,28 +266,32 @@ class HifiClient {
   String? lastInstance;
 
   static const _downMs = 10 * 60 * 1000;
-  static const _sessionKey = 'monochrome.session';
+  static const sessionKey = 'monochrome.session';
   static const _renewAheadSeconds = 30 * 60;
   Future<String?> get sessionToken async {
-    final saved = _readSession();
+    final saved = readHifiSession(store);
     final now = _nowSeconds;
-    if (saved != null && saved.expiresAt - _renewAheadSeconds > now) {
-      return saved.value.isEmpty ? '' : saved.value;
+    if (saved != null &&
+        saved.value.isNotEmpty &&
+        saved.expiresAt - _renewAheadSeconds > now) {
+      return saved.value;
     }
     final fresh = await sessionResolver?.resolve();
-    if (fresh == null) return saved?.value;
-    await store.set(_sessionKey, jsonEncode(fresh.toJson()));
-    return fresh.value;
-  }
-
-  HifiSession? _readSession() {
-    final raw = store.get(_sessionKey);
-    if (raw == null || raw.isEmpty) return null;
-    try {
-      return HifiSession.fromJson(jsonDecode(raw) as Map<String, dynamic>);
-    } catch (_) {
-      return null;
+    if (fresh != null && fresh.value.isNotEmpty) {
+      final normalized = HifiSession(
+        fresh.value,
+        normalizeUnixSeconds(fresh.expiresAt) ?? 0,
+      );
+      await saveHifiSession(store, normalized);
+      return normalized.value;
     }
+    if (saved != null && saved.value.isNotEmpty && saved.isValidAt(now)) {
+      return saved.value;
+    }
+    if (saved != null) {
+      await saveHifiSession(store, null);
+    }
+    return null;
   }
 
   int get _nowSeconds => DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -272,11 +333,17 @@ class HifiClient {
             '/v2/play/${Uri.encodeQueryComponent(id)}?$query$suffix';
         try {
           final response = await _send(instance, path, headers: _jsonHeaders);
-          if (response.statusCode == 401 &&
+          final errorCode = response.statusCode < 200 || response.statusCode >= 300
+              ? _extractErrorCode(response.body)
+              : null;
+          final isSessionErr = response.statusCode == 401 ||
+              const {'SESSION_REQUIRED', 'SESSION_EXPIRED', 'INVALID_SESSION'}
+                  .contains(errorCode?.toUpperCase());
+          if (isSessionErr &&
               sessionResolver != null &&
               !attemptedSessionRefresh) {
             attemptedSessionRefresh = true;
-            await store.set(_sessionKey, null);
+            await saveHifiSession(store, null);
             continue;
           }
           final retryAfter = _rateLimitSeconds(response);
@@ -284,18 +351,24 @@ class HifiClient {
             await _noteRateLimit(instance, retryAfter);
             lastError = HifiException(
               '$instance is busy, retry in ${retryAfter}s',
+              statusCode: 429,
+              errorCode: errorCode,
             );
             break;
           }
           if (response.statusCode >= 400 && response.statusCode < 500) {
             lastError = HifiException(
-              '$instance returned ${response.statusCode}',
+              _statusMessage(instance, response.statusCode, errorCode),
+              statusCode: response.statusCode,
+              errorCode: errorCode,
             );
-            if (response.statusCode == 404) break;
+            break;
           }
           if (response.statusCode < 200 || response.statusCode >= 300) {
             lastError = HifiException(
-              '$instance returned ${response.statusCode}',
+              _statusMessage(instance, response.statusCode, errorCode),
+              statusCode: response.statusCode,
+              errorCode: errorCode,
             );
             break;
           }
@@ -309,17 +382,23 @@ class HifiClient {
           }
           await store.set(_downKey(instance), null);
           lastInstance = instance;
-          final exp = _intOf(decoded['exp']);
+          final exp = normalizeUnixSeconds(
+            _intOf(decoded['exp'] ?? decoded['expires'] ?? decoded['expiresAt']),
+          );
           return TidalPlayResponse(
             url: url,
             instance: instance,
             rid: decoded['rid'] as String?,
-            expiresAt:
-                exp == null ? null : DateTime.fromMillisecondsSinceEpoch(exp * 1000),
+            expiresAt: (exp == null || exp <= 0)
+                ? null
+                : DateTime.fromMillisecondsSinceEpoch(exp * 1000),
             quality: decoded['quality'] as String?,
             lossless: decoded['lossless'] as bool?,
             format: decoded['format'] as String?,
             source: decoded['source'] as String?,
+            replayGainDb: _doubleOf(
+              decoded['replayGainDb'] ?? decoded['replay_gain_db'] ?? decoded['replayGain'],
+            ),
           );
         } on TimeoutException {
           await _noteDown(instance);
@@ -335,6 +414,7 @@ class HifiClient {
         }
       }
     }
+    if (lastError is HifiException) throw lastError;
     throw HifiException(lastError.toString());
   }
 
@@ -399,8 +479,11 @@ class HifiClient {
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
           if (response.statusCode >= 500) await _noteDown(instance);
+          final errorCode = _extractErrorCode(response.body);
           lastError = HifiException(
-            '$instance returned ${response.statusCode}',
+            _statusMessage(instance, response.statusCode, errorCode),
+            statusCode: response.statusCode,
+            errorCode: errorCode,
           );
           continue;
         }
@@ -421,6 +504,7 @@ class HifiClient {
         lastError = HifiException('$instance failed: $e');
       }
     }
+    if (lastError is HifiException) throw lastError;
     throw HifiException(lastError.toString());
   }
 
@@ -521,3 +605,27 @@ int? _intOf(dynamic value) {
   if (value is String) return int.tryParse(value);
   return null;
 }
+
+double? _doubleOf(dynamic value) {
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value);
+  return null;
+}
+
+String? _extractErrorCode(String body) {
+  final trimmed = body.trimLeft();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    final decoded = jsonDecode(trimmed);
+    if (decoded is Map<String, dynamic>) {
+      final err = decoded['error'] ?? decoded['code'];
+      if (err is String && err.isNotEmpty) return err;
+    }
+  } catch (_) {}
+  return null;
+}
+
+String _statusMessage(String instance, int statusCode, String? errorCode) =>
+    errorCode != null
+        ? '$instance returned $statusCode ($errorCode)'
+        : '$instance returned $statusCode';

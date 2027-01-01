@@ -90,6 +90,10 @@ pub struct DspSettings {
     pub pitch_cents: f32,
     pub sync_pitch: bool,
     pub dsee_enabled: bool,
+    /// Whether per-track loudness normalization is on.
+    pub normalization_enabled: bool,
+    /// The loudness normalization aims for, in LUFS.
+    pub target_lufs: f32,
 }
 
 impl From<DspParams> for DspSettings {
@@ -108,6 +112,8 @@ impl From<DspParams> for DspSettings {
             pitch_cents: p.pitch_cents,
             sync_pitch: p.sync_pitch,
             dsee_enabled: p.dsee_enabled,
+            normalization_enabled: p.normalization_enabled,
+            target_lufs: p.target_lufs,
         }
     }
 }
@@ -193,6 +199,8 @@ impl From<DspSettings> for DspParams {
             pitch_cents: s.pitch_cents,
             sync_pitch: s.sync_pitch,
             dsee_enabled: s.dsee_enabled,
+            normalization_enabled: s.normalization_enabled,
+            target_lufs: s.target_lufs,
         }
     }
 }
@@ -237,9 +245,9 @@ impl FoucaBridge {
     }
 
     /// Loads a file and starts decoding it.
-    pub fn load_file(&self, path: String) {
+    pub fn load_file(&self, path: String, known_lufs: Option<f32>) {
         if let Ok(engine) = self.engine.lock() {
-            engine.load(&path);
+            engine.load_with_loudness(&path, known_lufs);
         }
     }
 
@@ -247,9 +255,16 @@ impl FoucaBridge {
     ///
     /// The engine crossfades into it, so the file has to be readable when
     /// the current track runs out.
-    pub fn queue_next(&self, path: String) {
+    pub fn queue_next(&self, path: String, known_lufs: Option<f32>) {
         if let Ok(engine) = self.engine.lock() {
-            engine.queue_next(&path);
+            engine.queue_next_with_loudness(&path, known_lufs);
+        }
+    }
+
+    /// Upgrades a loaded or queued file's loudness after a full-track scan.
+    pub fn set_track_loudness(&self, path: String, lufs: f32) {
+        if let Ok(engine) = self.engine.lock() {
+            engine.set_track_loudness(&path, lufs);
         }
     }
 
@@ -494,7 +509,7 @@ pub async fn open_progressive_stream(
         });
     } else {
         network_runtime().spawn(async move {
-            crate::download::fetch_segments(urls, headers, buffer, cache, None).await;
+            crate::download::fetch_segments(urls, headers, buffer, cache, None, loudness).await;
         });
     }
 
@@ -513,63 +528,63 @@ pub async fn download_to_file(
     video_id: String,
     output_path: String,
 ) -> anyhow::Result<()> {
-    let plan = crate::innertube_stream::extract(&crate::innertube::shared(), &video_id)
-        .await
-        .map_err(|reason| anyhow::anyhow!(reason))?;
-
-    let path = std::path::Path::new(&output_path);
-    let cache = crate::download::CacheWriter::create(path)
-        .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
-
-    // The download writes into a buffer and into the file at the same
-    // time, so the same code path serves both the progressive and the
-    // cached path.
-    let buffer = crate::stream::StreamBuffer::new();
-    buffer.set_loudness(plan.loudness());
-    buffer.set_bitrate_kbps(plan.bitrate_kbps());
-
-    let inner_tube = crate::innertube::shared();
-    match plan {
-        crate::innertube_stream::YtStreamPlan::Direct(info) => {
-            if let Some(total) = info.content_length {
-                buffer.expect_total();
-                buffer.set_total(total);
+    // ponytail: file downloads run on network_runtime with a sink buffer
+    // (no RAM copy) and are registered so cancel_all_downloads can stop them.
+    let output_path2 = output_path.clone();
+    let buffer: Arc<crate::stream::StreamBuffer> = network_runtime()
+        .spawn(async move {
+            let output_path = output_path2;
+            let plan = crate::innertube_stream::extract(&crate::innertube::shared(), &video_id)
+                .await
+                .map_err(|reason| anyhow::anyhow!(reason))?;
+            let path = std::path::Path::new(&output_path);
+            let cache = crate::download::CacheWriter::create(path)
+                .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
+            let buffer = crate::stream::StreamBuffer::new_sink();
+            let _reg = DownloadRegistration(crate::stream::register_download(Arc::clone(&buffer)));
+            let loudness = plan.loudness();
+            buffer.set_loudness(loudness);
+            buffer.set_bitrate_kbps(plan.bitrate_kbps());
+            match plan {
+                crate::innertube_stream::YtStreamPlan::Direct(info) => {
+                    if let Some(total) = info.content_length {
+                        buffer.expect_total();
+                        buffer.set_total(total);
+                    }
+                    let inner_tube = crate::innertube::shared();
+                    crate::download::download(
+                        inner_tube,
+                        video_id,
+                        info,
+                        Arc::clone(&buffer),
+                        Some(cache),
+                    )
+                    .await;
+                }
+                crate::innertube_stream::YtStreamPlan::Fragments { urls, headers, .. } => {
+                    crate::download::fetch_segments(
+                        urls,
+                        headers.into_iter().collect(),
+                        Arc::clone(&buffer),
+                        Some(cache),
+                        None,
+                        loudness,
+                    )
+                    .await;
+                }
             }
-            crate::download::download(
-                inner_tube,
-                video_id,
-                info,
-                Arc::clone(&buffer),
-                Some(cache),
-            )
-            .await;
-        }
-        crate::innertube_stream::YtStreamPlan::Fragments { urls, headers, .. } => {
-            crate::download::fetch_segments(
-                urls,
-                headers.into_iter().collect(),
-                Arc::clone(&buffer),
-                Some(cache),
-                None,
-            )
-            .await;
-        }
+            Ok::<_, anyhow::Error>(Arc::clone(&buffer))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("download task panicked: {e}"))??;
+    if buffer.cancelled() {
+        return Err(anyhow::anyhow!("the download was cancelled"));
     }
-
-    // The cache writer renames the `.part` file only when the download
-    // finished cleanly, so the file's presence is the success signal.
     if std::path::Path::new(&output_path).exists() {
         Ok(())
     } else {
-        // The downloader knows why it stopped (a dead link, a stall, a
-        // different file); a bare "was not written" hides that from the
-        // user.
-        let reason = buffer
-            .error()
-            .unwrap_or_else(|| "the download did not finish".to_string());
-        Err(anyhow::anyhow!(
-            "{reason}, so {output_path} was not written"
-        ))
+        let reason = buffer.error().unwrap_or_else(|| "the download did not finish".to_string());
+        Err(anyhow::anyhow!("{reason}, so {output_path} was not written"))
     }
 }
 
@@ -594,6 +609,11 @@ pub async fn open_progressive_urls(
 
     let buffer = crate::stream::StreamBuffer::new();
     buffer.set_loudness(loudness);
+    // A single-URL download states its size on the first response; flag it
+    // before spawning so the decoder cannot race the downloader's first byte.
+    if urls.len() == 1 {
+        buffer.expect_total();
+    }
 
     let handle = crate::stream::register(Arc::clone(&buffer));
 
@@ -611,7 +631,7 @@ pub async fn open_progressive_urls(
     };
 
     network_runtime().spawn(async move {
-        crate::download::fetch_segments(urls, headers, buffer, cache, proxy_prefix).await;
+        crate::download::fetch_segments(urls, headers, buffer, cache, proxy_prefix, loudness).await;
     });
 
     Ok(handle)
@@ -632,26 +652,53 @@ pub async fn download_urls_to_file(
         return Err(anyhow::anyhow!("the manifest named no audio segments"));
     }
 
-    let path = std::path::Path::new(&output_path);
-    let cache = crate::download::CacheWriter::create(path)
-        .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
-
-    let buffer = crate::stream::StreamBuffer::new();
-    buffer.set_loudness(loudness);
-
-    crate::download::fetch_segments(urls, headers, Arc::clone(&buffer), Some(cache), proxy_prefix)
-        .await;
-
+    let output_path2 = output_path.clone();
+    let buffer: Arc<crate::stream::StreamBuffer> = network_runtime()
+        .spawn(async move {
+            let output_path = output_path2;
+            let path = std::path::Path::new(&output_path);
+            let cache = crate::download::CacheWriter::create(path)
+                .map_err(|e| anyhow::anyhow!("could not open {output_path}: {e}"))?;
+            let buffer = crate::stream::StreamBuffer::new_sink();
+            let _reg = DownloadRegistration(crate::stream::register_download(Arc::clone(&buffer)));
+            buffer.set_loudness(loudness);
+            crate::download::fetch_segments(urls, headers, Arc::clone(&buffer), Some(cache), proxy_prefix, loudness).await;
+            Ok::<_, anyhow::Error>(Arc::clone(&buffer))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("download task panicked: {e}"))??;
+    if buffer.cancelled() {
+        return Err(anyhow::anyhow!("the download was cancelled"));
+    }
     if std::path::Path::new(&output_path).exists() {
         Ok(())
     } else {
-        let reason = buffer
-            .error()
-            .unwrap_or_else(|| "the download did not finish".to_string());
-        Err(anyhow::anyhow!(
-            "{reason}, so {output_path} was not written"
-        ))
+        let reason = buffer.error().unwrap_or_else(|| "the download did not finish".to_string());
+        Err(anyhow::anyhow!("{reason}, so {output_path} was not written"))
     }
+}
+
+
+struct DownloadRegistration(u64);
+impl Drop for DownloadRegistration {
+    fn drop(&mut self) {
+        crate::stream::unregister_download(self.0);
+    }
+}
+
+/// Cancels a progressive stream and removes its handle from the registry.
+pub fn cancel_stream(handle: u64) {
+    crate::stream::unregister(handle);
+}
+
+/// Cancels all in-flight background file downloads.
+pub fn cancel_all_downloads() {
+    crate::stream::cancel_all_downloads();
+}
+
+/// Measures a file's full-track integrated LUFS without running the DSP.
+pub fn measure_file_lufs(path: String) -> anyhow::Result<Option<f32>> {
+    crate::core::measure_file_lufs(&path)
 }
 
 /// Reads tags from `path`. Returns `None` when the file has no tags.

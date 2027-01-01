@@ -35,6 +35,8 @@ import 'youtube_datasource.dart';
 import 'album_art_cache.dart';
 import 'audio_cache_service.dart';
 import 'fouca/fouca_engine.dart';
+import 'loudness_cache_service.dart';
+import 'loudness_scan_service.dart';
 import 'playback_pitch.dart';
 import 'playback_history_service.dart';
 import '../widgets/components/app_toast.dart';
@@ -68,9 +70,14 @@ class _ResolvedSource {
   /// The handle of the progressive stream, if there is one.
   final int? streamHandle;
 
-  const _ResolvedSource.file(this.localPath) : streamHandle = null;
+  final TidalQuality? monochromeQuality;
 
-  const _ResolvedSource.stream(this.streamHandle) : localPath = null;
+  const _ResolvedSource.file(this.localPath, {this.monochromeQuality})
+      : streamHandle = null;
+
+  const _ResolvedSource.stream(this.streamHandle,
+      {this.monochromeQuality})
+      : localPath = null;
 
   /// Whether this is a progressive stream.
   bool get isStream => streamHandle != null;
@@ -98,6 +105,16 @@ class MyAudioHandler extends BaseAudioHandler {
 
   // Consecutive error counter to prevent infinite error-skip loops
   int _consecutiveErrors = 0;
+  bool _monochromeRetryAttempted = false;
+  (SongSource, String)? _reservedPlaybackCache;
+
+  void _releaseReservedPlaybackPath() {
+    final reserved = _reservedPlaybackCache;
+    if (reserved != null) {
+      _reservedPlaybackCache = null;
+      audioCacheService.releasePlaybackPath(reserved.$1, reserved.$2);
+    }
+  }
 
   bool _isDisposed = false;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -109,15 +126,14 @@ class MyAudioHandler extends BaseAudioHandler {
   bool _hasRecordedCurrent = false;
   String? _lastTrackId;
 
+  // Tracks local files whose Song metadata already carried a ReplayGain tag
+  // so the lazy full-track LUFS scanner skips them.
+  final Set<String> _taggedReplayGainPaths = {};
+
   // Radio queue auto-fill guard
   bool _isFillingRadio = false;
   Timer? _radioFillDebounce;
   int _radioFillAttempts = 0;
-
-  // Audio normalization
-  bool _normalizationEnabled = false;
-  double _normalizationTargetLufs = -14.0;
-  final Map<String, double> _gainMap = {};
 
   // Playback speed & pitch — applied to _player via setPlaybackSpeed/setPlaybackPitch
   // and read back through player.speed / player.pitch streams.
@@ -183,9 +199,6 @@ class MyAudioHandler extends BaseAudioHandler {
   // ---------------------------------------------------------------------------
 
   Future<void> _init() async {
-    _normalizationEnabled = settingsSignal.audioNormalization.value;
-    _normalizationTargetLufs = settingsSignal.normalizationTargetLufs.value;
-
     _subscriptions.add(
       mediaItem.listen((item) {
         if (!_isDisposed && item != null) _updateWidget();
@@ -271,6 +284,26 @@ class MyAudioHandler extends BaseAudioHandler {
   void _onEngineError(String reason) {
     if (_isDisposed) return;
 
+    _releaseReservedPlaybackPath();
+
+    // A Monochrome signed URL can expire between resolution and download.
+    // Invalidate the cached play answer and let the active load retry once
+    // with a fresh URL; the engine already cancelled the failed download.
+    final item =
+        (_currentIndex >= 0 && _currentIndex < queue.value.length)
+            ? queue.value[_currentIndex]
+            : null;
+    if (item != null && !_monochromeRetryAttempted) {
+      final asset = audioSignal.servingAudioAsset.value;
+      if (asset?.source == SongSource.monochrome) {
+        _monochromeRetryAttempted = true;
+        monochromeStreamService.playCache.invalidate(asset!.providerId);
+        unawaited(_retryPlaybackAfterEngineError());
+        return;
+      }
+    }
+    _monochromeRetryAttempted = false;
+
     audioSignal.lastPlaybackError.value = reason;
     ToastService.show(reason, variant: AppToastVariant.error);
     playbackState.add(
@@ -280,9 +313,21 @@ class MyAudioHandler extends BaseAudioHandler {
     );
   }
 
+  Future<void> _retryPlaybackAfterEngineError() async {
+    final token = _LoadToken(++_loadGeneration);
+    _activeToken = token;
+    try {
+      await _playCurrentWithToken(token);
+    } catch (_) {
+      // _playCurrentWithToken surfaces its own errors.
+    }
+  }
+
   /// Handles the end of the current item.
   void _onPlaybackCompleted() {
     if (_isDisposed) return;
+
+    _releaseReservedPlaybackPath();
 
     // Keep the radio continuation chain fresh as the playhead advances.
     final current = mediaItem.value;
@@ -327,13 +372,9 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> setPlaylist(List<Song> songs) async {
     await _artCache.init();
 
-    _gainMap
+    _taggedReplayGainPaths
       ..clear()
-      ..addEntries(
-        songs
-            .where((s) => s.gainDb != 0.0)
-            .map((s) => MapEntry(s.path, s.gainDb)),
-      );
+      ..addAll(songs.where((s) => s.gainDb != 0.0).map((s) => s.path));
 
     final mediaItems = songs.map(_toMediaItem).toList(growable: false);
     queue.add(mediaItems);
@@ -545,6 +586,7 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> stop() async {
     final engine = await _requireEngine();
     await engine.stop();
+    _releaseReservedPlaybackPath();
     await super.stop();
     _updateWidget();
   }
@@ -621,24 +663,6 @@ class MyAudioHandler extends BaseAudioHandler {
     _updateWidget();
   }
 
-  // ---------------------------------------------------------------------------
-  // Normalization
-  // ---------------------------------------------------------------------------
-
-  void setNormalizationEnabled(bool enabled) {
-    _normalizationEnabled = enabled;
-    final current = mediaItem.value;
-    if (current != null) _applyNormalization(current.id);
-  }
-
-  void setNormalizationTargetLufs(double lufs) {
-    _normalizationTargetLufs = lufs;
-    if (_normalizationEnabled) {
-      final current = mediaItem.value;
-      if (current != null) _applyNormalization(current.id);
-    }
-  }
-
   Future<void> setPlaybackSpeed(double speed) async {
     try {
       final engine = await _requireEngine();
@@ -705,28 +729,15 @@ class MyAudioHandler extends BaseAudioHandler {
 
   /// The DSP parameters built from the current settings.
   ///
-  /// The normalisation gain is folded in as the `gainDb` slot, so the
-  /// engine can apply it without a second call.
-  ///
-  /// A streamed track is skipped: the native engine already corrects
-  /// YouTube's loudness, and adding the target term on top of that would
-  /// be a second gain path. It is also the wrong gain — a stream carries
-  /// no ReplayGain tags, so `trackGain` is zero and the target term
-  /// would push a loud track straight past full scale.
+  /// Loudness normalization is decided per track inside the engine: it
+  /// knows each track's loudness (YouTube's reported boost, a ReplayGain
+  /// tag, or its own BS.1770 measurement of the decoded audio), so only
+  /// the toggle and the target travel from here. `gainDb` stays at unity
+  /// so no second gain path can stack on top of the engine's.
   DspSettings _currentDsp() {
-    final trackId = mediaItem.value?.id;
-    var gainDb = 0.0;
-    if (_normalizationEnabled && trackId != null && !trackId.isStreaming) {
-      var trackGain = _gainMap[trackId] ?? 0.0;
-      if (trackGain.isNaN || trackGain.isInfinite) trackGain = 0;
-      // The target term is the offset from the reference loudness the
-      // track gain is measured against (-14 LUFS).
-      gainDb = trackGain + (_normalizationTargetLufs + 14.0);
-    }
-
     return DspSettings(
       volume: 1.0,
-      gainDb: gainDb,
+      gainDb: 0.0,
       eqEnabled: settingsSignal.eqEnabled.value,
       eqGainsDb: settingsSignal.eqGainsDb.value.toList(),
       eqPreampDb: settingsSignal.eqPreampDb.value,
@@ -742,28 +753,14 @@ class MyAudioHandler extends BaseAudioHandler {
       ),
       syncPitch: settingsSignal.syncPitchWithSpeed.value,
       dseeEnabled: settingsSignal.dseeHxEnabled.value,
+      normalizationEnabled: settingsSignal.audioNormalization.value,
+      targetLufs: settingsSignal.normalizationTargetLufs.value,
     );
   }
 
   /// Pushes the current DSP settings into the engine.
   Future<void> pushDspSettings() async {
     await setDsp(_currentDsp());
-  }
-
-  void setGainMap(Map<String, double> gainMap) {
-    _gainMap
-      ..clear()
-      ..addAll(gainMap);
-  }
-
-  void updateGain(String path, double gainDb) {
-    _gainMap[path] = gainDb;
-  }
-
-  void _applyNormalization(String trackId) {
-    // The engine applies the gain in its DSP chain, so the volume stays at
-    // unity.
-    pushDspSettings();
   }
 
   // ---------------------------------------------------------------------------
@@ -878,16 +875,24 @@ class MyAudioHandler extends BaseAudioHandler {
   /// concurrently — each call is serialized via [_activeToken] and any
   /// superseded call bails out at the next await boundary.
   Future<void> _playCurrent() async {
+    _monochromeRetryAttempted = false;
+    final token = _LoadToken(++_loadGeneration);
+    _activeToken = token;
+    await _playCurrentWithToken(token);
+  }
+
+  Future<void> _playCurrentWithToken(_LoadToken token) async {
     if (_isDisposed || queue.value.isEmpty) return;
+
+    // A new load replaces the previous progressive writer, so its cache
+    // reservation has to go before a new one is made.
+    _releaseReservedPlaybackPath();
 
     final engine = await _requireEngine();
 
     // Pause the engine immediately so the previous track doesn't keep
     // playing while we resolve a new source.
     if (engine.state == FoucaEngineState.playing) await engine.pause();
-
-    final token = _LoadToken(++_loadGeneration);
-    _activeToken = token;
 
     final baseItem = queue.value[_currentIndex];
     _syncQueueSignal();
@@ -903,17 +908,28 @@ class MyAudioHandler extends BaseAudioHandler {
       // Cancellation past this point is fine: a newer load will overwrite
       // mediaItem with its own item.
       mediaItem.add(item);
-      _applyNormalization(item.id);
 
       final source = await _resolveSource(item, token);
-      _throwIfCancelled(token);
+      try {
+        _throwIfCancelled(token);
+      } catch (_) {
+        if (source.isStream) {
+          unawaited(FoucaEngine.cancelStream(source.streamHandle!));
+        }
+        rethrow;
+      }
 
       // A progressive stream is played straight from the download buffer,
       // so the first samples come out long before the track is fully
       // fetched.
       if (source.isStream) {
-        await engine.loadStream(source.streamHandle!);
-        _throwIfCancelled(token);
+        try {
+          await engine.loadStream(source.streamHandle!);
+          _throwIfCancelled(token);
+        } catch (_) {
+          unawaited(FoucaEngine.cancelStream(source.streamHandle!));
+          rethrow;
+        }
 
         await engine.play();
         _consecutiveErrors = 0;
@@ -928,12 +944,19 @@ class MyAudioHandler extends BaseAudioHandler {
         throw StateError('no playable source for this track');
       }
 
-      await engine.setFile(localPath);
+      final knownLufs = await loudnessCacheService.get(localPath);
+      await engine.setFile(localPath, knownLufs: knownLufs);
       _throwIfCancelled(token);
 
       await engine.play();
       _consecutiveErrors = 0;
       audioSignal.lastPlaybackError.value = null;
+
+      if (knownLufs == null &&
+          settingsSignal.audioNormalization.value &&
+          !_taggedReplayGainPaths.contains(localPath)) {
+        unawaited(_scanAndApplyLoudness(localPath, engine));
+      }
 
       // The engine crossfades into the next track, so it has to be told
       // about it while the current one is still playing.
@@ -1042,6 +1065,9 @@ class MyAudioHandler extends BaseAudioHandler {
       return _ResolvedSource.file(item.id);
     }
 
+    audioSignal.servingAudioAsset.value = null;
+    audioSignal.servingQualityLabel.value = null;
+
     // 1. A downloaded copy is an ordinary local file and wins.
     final twin = await tidalMatchService.localTwinFor(item.id);
     _throwIfCancelled(token);
@@ -1066,20 +1092,23 @@ class MyAudioHandler extends BaseAudioHandler {
       _throwIfCancelled(token);
       try {
         final source = await _resolveFrom(asset, item, token);
-        audioSignal.servingAudioAsset.value = asset;
-        audioSignal.servingQualityLabel.value =
-            asset.source == SongSource.monochrome
-                ? switch (monochromeStreamService.lastResolvedQuality) {
-                    TidalQuality.hiResLossless => 'Hi-Res Lossless',
-                    TidalQuality.lossless => 'Lossless',
-                    TidalQuality.high => 'High',
-                    TidalQuality.low => 'Low',
-                    null => null,
-                  }
-                : null;
+        _setServingAsset(asset, quality: source.monochromeQuality);
         return source;
       } on _LoadCancelled {
         rethrow; // a superseded load must not fall through to another provider
+      } on HifiException catch (e) {
+        if (asset.source == SongSource.monochrome && e.isNotFound) {
+          final retried = await _rematchAndRetryMonochrome(asset, item, token);
+          if (retried != null) return retried;
+        }
+        if (asset.source == SongSource.monochrome && e.isSessionError) {
+          failures.add(
+            '${asset.source.name}: session expired — verify in Settings → '
+            'Streaming Providers → Check Monochrome session ($e)',
+          );
+        } else {
+          failures.add('${asset.source.name}: $e');
+        }
       } catch (e) {
         failures.add('${asset.source.name}: $e');
       }
@@ -1088,6 +1117,59 @@ class MyAudioHandler extends BaseAudioHandler {
       throw Exception('no audio provider could serve ${item.id}');
     }
     throw Exception(failures.join('; '));
+  }
+
+  void _setServingAsset(AudioAssetRef asset, {TidalQuality? quality}) {
+    audioSignal.servingAudioAsset.value = asset;
+    audioSignal.servingQualityLabel.value = asset.source == SongSource.monochrome
+        ? switch (quality) {
+            TidalQuality.hiResLossless => 'Hi-Res Lossless',
+            TidalQuality.lossless => 'Lossless',
+            TidalQuality.high => 'High',
+            TidalQuality.low => 'Low',
+            null => null,
+          }
+        : null;
+  }
+
+  Future<_ResolvedSource?> _rematchAndRetryMonochrome(
+    AudioAssetRef staleAsset,
+    MediaItem item,
+    _LoadToken token,
+  ) async {
+    monochromeStreamService.playCache.invalidate(staleAsset.providerId);
+    _throwIfCancelled(token);
+    final fresh = await tidalMatchService.resolve(
+      item.id,
+      title: item.title,
+      artist: item.artist ?? '',
+      durationMs: item.duration?.inMilliseconds ?? 0,
+      excludeTidalIds: {staleAsset.providerId},
+    );
+    _throwIfCancelled(token);
+    final freshId = fresh?.match.tidalId ?? '';
+    if (fresh == null ||
+        fresh.match.verdict == TidalVerdict.rejected ||
+        freshId.isEmpty ||
+        freshId == staleAsset.providerId) {
+      await tidalMatchService.markUnavailable(item.id);
+      return null;
+    }
+    final freshAsset = AudioAssetRef(SongSource.monochrome, freshId);
+    try {
+      final source = await _resolveFrom(freshAsset, item, token);
+      _setServingAsset(freshAsset, quality: source.monochromeQuality);
+      return source;
+    } on _LoadCancelled {
+      rethrow;
+    } on HifiException catch (e) {
+      if (e.isNotFound) {
+        await tidalMatchService.markUnavailable(item.id);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Resolves one audio asset: cache hit → progressive → full download.
@@ -1103,18 +1185,30 @@ class MyAudioHandler extends BaseAudioHandler {
     final source = asset.source;
     final providerId = asset.providerId;
 
+    await audioCacheService.init();
+    _throwIfCancelled(token);
     final cached = audioCacheService.getCachedPath(source, providerId);
     if (cached != null) {
+      TidalQuality? quality;
+      if (source == SongSource.monochrome) {
+        quality =
+            await monochromeStreamService.qualityForCachedFile(
+          providerId,
+          cached,
+        );
+        _throwIfCancelled(token);
+      }
       debugPrint('MyAudioHandler: cache hit for ${asset.path}');
-      return _ResolvedSource.file(cached);
+      return _ResolvedSource.file(cached, monochromeQuality: quality);
     }
 
     final String downloadBase;
     final bool useCache;
-    if (settingsSignal.enableStreamCaching.value) {
+    if (settingsSignal.enableStreamCaching.value &&
+        !audioCacheService.isCaching(source, providerId)) {
       await audioCacheService.init();
       downloadBase = await audioCacheService.filePathFor(source, providerId);
-      useCache = true;
+      useCache = !audioCacheService.isCaching(source, providerId);
     } else {
       final tmp = Directory.systemTemp;
       downloadBase = '${tmp.path}/ecilaes_stream_${source.name}_$providerId';
@@ -1122,18 +1216,38 @@ class MyAudioHandler extends BaseAudioHandler {
     }
     _throwIfCancelled(token);
 
-    final progressive = await _openProgressive(
-      source,
-      providerId,
-      useCache ? downloadBase : '',
-    );
-    _throwIfCancelled(token);
+    if (useCache) {
+      _releaseReservedPlaybackPath();
+      audioCacheService.reservePlaybackPath(source, providerId, downloadBase);
+      _reservedPlaybackCache = (source, providerId);
+    }
+    final ProgressiveStream? progressive;
+    try {
+      progressive = await _openProgressive(
+        source,
+        providerId,
+        useCache ? downloadBase : '',
+      );
+    } catch (_) {
+      if (useCache) _releaseReservedPlaybackPath();
+      rethrow;
+    }
     if (progressive != null) {
+      if (_isDisposed || token != _activeToken) {
+        unawaited(FoucaEngine.cancelStream(progressive.handle));
+        if (useCache) _releaseReservedPlaybackPath();
+        throw const _LoadCancelled();
+      }
       debugPrint(
         'MyAudioHandler: streaming ${asset.path} progressively '
         '(handle ${progressive.handle})',
       );
-      return _ResolvedSource.stream(progressive.handle);
+      return _ResolvedSource.stream(
+        progressive.handle,
+        monochromeQuality: source == SongSource.monochrome
+            ? monochromeStreamService.qualityFor(providerId)
+            : null,
+      );
     }
 
     // The provider has no progressive path, so the file-first path takes
@@ -1146,9 +1260,14 @@ class MyAudioHandler extends BaseAudioHandler {
       );
     }
 
-    final file = await providerRegistry
-        .streamService(source)
-        .downloadAudioToFile(providerId, downloadBase);
+    final File? file;
+    try {
+      file = await providerRegistry
+          .streamService(source)
+          .downloadAudioToFile(providerId, downloadBase);
+    } finally {
+      if (useCache) _releaseReservedPlaybackPath();
+    }
     _throwIfCancelled(token);
     if (file == null) {
       throw Exception('download failed for ${asset.path}');
@@ -1157,7 +1276,12 @@ class MyAudioHandler extends BaseAudioHandler {
       'MyAudioHandler: ✓ downloaded ${file.path} '
       '(${(await file.length() ~/ 1024)} KB)',
     );
-    return _ResolvedSource.file(file.path);
+    return _ResolvedSource.file(
+      file.path,
+      monochromeQuality: source == SongSource.monochrome
+          ? monochromeStreamService.qualityFor(providerId)
+          : null,
+    );
   }
 
   /// Tells the engine which track plays next, so it can crossfade into it.
@@ -1176,10 +1300,26 @@ class MyAudioHandler extends BaseAudioHandler {
     if (next.id.isStreaming) return;
 
     try {
-      await (await _requireEngine()).queueNext(next.id);
+      final engine = await _requireEngine();
+      final knownLufs = await loudnessCacheService.get(next.id);
+      await engine.queueNext(next.id, knownLufs: knownLufs);
+      if (knownLufs == null &&
+          settingsSignal.audioNormalization.value &&
+          !_taggedReplayGainPaths.contains(next.id)) {
+        unawaited(_scanAndApplyLoudness(next.id, engine));
+      }
     } catch (e) {
       debugPrint('MyAudioHandler: queueNext failed: $e');
     }
+  }
+
+  Future<void> _scanAndApplyLoudness(
+    String localPath,
+    FoucaEngine engine,
+  ) async {
+    final lufs = await loudnessScanService.scanAndCache(localPath);
+    if (lufs == null || _isDisposed) return;
+    await engine.setTrackLoudness(localPath, lufs);
   }
 
   /// Opens a progressive stream for [providerId] through its provider.
@@ -1199,6 +1339,8 @@ class MyAudioHandler extends BaseAudioHandler {
         providerId,
         cachePath: cachePath,
       );
+    } on HifiException {
+      rethrow;
     } on Exception catch (e) {
       // The native resolver reports *why* YouTube refused the track. That
       // reason is the most useful thing the user can be told, so it is
@@ -1210,7 +1352,7 @@ class MyAudioHandler extends BaseAudioHandler {
   /// Resolves the next tracks' first assets and caches them, without
   /// blocking the UI. A failed match simply leaves the later play to
   /// resolve again.
-  void _preCacheUpcoming({int limit = 2}) {
+  void _preCacheUpcoming({int limit = 1}) {
     if (_isDisposed ||
         queue.value.isEmpty ||
         !settingsSignal.enablePreCaching.value) {
@@ -1226,23 +1368,13 @@ class MyAudioHandler extends BaseAudioHandler {
   }
 
   Future<void> _preCacheAsset(MediaItem next) async {
-    try {
-      final asset = await providerPriorityService.firstForDownload(
-        next.id,
-        next.title,
-        next.artist ?? '',
-        next.duration?.inMilliseconds ?? 0,
-      );
-      if (asset == null || _isDisposed) return;
-      if (audioCacheService.getCachedPath(asset.source, asset.providerId) !=
-          null) {
-        return;
-      }
-      if (audioCacheService.isCaching(asset.source, asset.providerId)) return;
-      await audioCacheService.cacheStream(asset.source, asset.providerId);
-    } catch (e) {
-      debugPrint('MyAudioHandler: pre-cache failed for ${next.id}: $e');
-    }
+    if (_isDisposed) return;
+    await audioCacheService.preCacheSong(
+      id: next.id,
+      title: next.title,
+      artist: next.artist ?? '',
+      durationMs: next.duration?.inMilliseconds ?? 0,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1330,6 +1462,7 @@ class MyAudioHandler extends BaseAudioHandler {
     // next check.
     _loadGeneration++;
     _activeToken = null;
+    _releaseReservedPlaybackPath();
 
     _radioFillDebounce?.cancel();
     _historyTimer?.cancel();

@@ -280,6 +280,108 @@ void main() {
     );
     await expectLater(none.search('q'), throwsA(isA<HifiException>()));
   });
+
+  test('HifiException preserves statusCode and parsed errorCode', () async {
+    final fake = _FakeClient({
+      'conductor.test': (_, _) => _json({'error': 'NOT_FOUND'}, 404),
+    });
+    final client = HifiClient(
+      instances: ['https://conductor.test'],
+      client: fake,
+      sessionResolver: _sessionResolver,
+    );
+    await expectLater(
+      client.play('x:missing'),
+      throwsA(isA<HifiException>()
+          .having((e) => e.statusCode, 'statusCode', 404)
+          .having((e) => e.errorCode, 'errorCode', 'NOT_FOUND')
+          .having((e) => e.isNotFound, 'isNotFound', isTrue)
+          .having((e) => e.isSessionError, 'isSessionError', isFalse)),
+    );
+  });
+
+  test('403/404 with SESSION_REQUIRED clears session and retries once',
+      () async {
+    var calls = 0;
+    final fake = _FakeClient({
+      'conductor.test': (uri, _) {
+        calls++;
+        if (calls == 1) {
+          expect(uri.queryParameters['s'], 'stale');
+          return _json({'error': 'SESSION_REQUIRED'}, 403);
+        }
+        expect(uri.queryParameters['s'], 'fresh');
+        return _json({
+          'url': 'https://cdn.test/a.flac',
+          'rid': 'rid-session',
+        });
+      },
+    });
+    final store = MemoryHifiStateStore();
+    await saveHifiSession(
+      store,
+      HifiSession(
+        'stale',
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600,
+      ),
+    );
+    final client = HifiClient(
+      instances: ['https://conductor.test'],
+      client: fake,
+      store: store,
+      sessionResolver: _ChangingSession(['fresh']),
+    );
+
+    final play = await client.play('x:opaque-1');
+    expect(calls, 2);
+    expect(play.rid, 'rid-session');
+  });
+
+  test('expired session is not returned when resolver fails; ms exp normalizes',
+      () async {
+    final store = MemoryHifiStateStore();
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    await saveHifiSession(
+      store,
+      HifiSession('expired', nowSec - 60),
+    );
+    final client = HifiClient(
+      instances: ['https://conductor.test'],
+      client: _FakeClient({}),
+      store: store,
+      sessionResolver: _NullSession(),
+    );
+    expect(await client.sessionToken, isNull);
+    expect(readHifiSession(store), isNull);
+
+    // Millisecond expiry timestamp is normalized to unix seconds.
+    final msExp = (nowSec + 7200) * 1000;
+    expect(normalizeUnixSeconds(msExp), nowSec + 7200);
+    await saveHifiSession(store, HifiSession('valid-ms', msExp));
+    expect(await client.sessionToken, 'valid-ms');
+  });
+
+  test('non-expired session within renew-ahead window is used as fallback',
+      () async {
+    final store = MemoryHifiStateStore();
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    await saveHifiSession(
+      store,
+      HifiSession('grace-session', nowSec + 300),
+    );
+    final client = HifiClient(
+      instances: ['https://conductor.test'],
+      client: _FakeClient({}),
+      store: store,
+      sessionResolver: _NullSession(),
+    );
+    expect(await client.sessionToken, 'grace-session');
+  });
+}
+
+class _NullSession implements HifiSessionResolver {
+  @override
+  Future<HifiSession?> resolve() async => null;
 }
 
 class _ChangingSession implements HifiSessionResolver {

@@ -38,6 +38,7 @@ class _MatchStub implements TidalMatchService {
     required int durationMs,
     Duration budget = const Duration(seconds: 2),
     bool manual = false,
+    Set<String> excludeTidalIds = const {},
   }) async =>
       result;
 
@@ -170,5 +171,52 @@ void main() {
       SongSource.youtubeMusic,
       SongSource.monochrome,
     ]);
+  });
+
+  test('firstForDownload excludes skipped providers', () async {
+    settingsSignal.providerPriorityDownload.value = [
+      SongSource.monochrome,
+      SongSource.youtubeMusic,
+    ];
+    final service =
+        ProviderPriorityService(matchService: _MatchStub(_confirmed('x:11')));
+    final asset = await service.firstForDownload(
+      'yt:abc',
+      'Song',
+      'Artist',
+      200000,
+      exclude: const {SongSource.monochrome},
+    );
+    expect(asset, AudioAssetRef(SongSource.youtubeMusic, 'abc'));
+  });
+
+  test('firstForPreCache follows streaming priority and respects exclude',
+      () async {
+    settingsSignal.providerPriorityStream.value = [
+      SongSource.monochrome,
+      SongSource.youtubeMusic,
+    ];
+    settingsSignal.providerPriorityDownload.value = [
+      SongSource.youtubeMusic,
+      SongSource.monochrome,
+    ];
+    final service =
+        ProviderPriorityService(matchService: _MatchStub(_confirmed('x:55')));
+    final top = await service.firstForPreCache(
+      'yt:abc',
+      'Song',
+      'Artist',
+      200000,
+    );
+    expect(top, AudioAssetRef(SongSource.monochrome, 'x:55'));
+
+    final fallback = await service.firstForPreCache(
+      'yt:abc',
+      'Song',
+      'Artist',
+      200000,
+      exclude: const {SongSource.monochrome},
+    );
+    expect(fallback, AudioAssetRef(SongSource.youtubeMusic, 'abc'));
   });
 }

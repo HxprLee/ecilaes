@@ -15,13 +15,19 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/song.dart';
 import '../models/song_extensions.dart';
 import '../signals/settings_signal.dart';
+import 'provider_priority_service.dart';
 import 'streaming/provider_registry.dart';
+import 'streaming/providers/monochrome/hifi_client.dart';
+import 'streaming/providers/monochrome/monochrome_stream_service.dart';
+import 'tidal_match_service.dart';
+import 'fouca/fouca_engine.dart';
 
 /// Manages persistent disk caching of streaming audio.
 ///
@@ -38,8 +44,51 @@ class AudioCacheService {
   /// Active downloads keyed by `<source.name>:<providerId>`.
   final Map<String, Future<File?>> _activeDownloads = {};
 
+  /// Cache paths reserved by an in-flight progressive playback, so
+  /// pre-caching does not open the same `.part` file a second time.
+  final Map<String, String> _reservedPaths = {};
+
   /// In-memory set of known-cached keys (`source.name:providerId`).
   final Set<String> _cachedKeys = {};
+
+  /// Song ids currently being resolved/pre-cached via [preCacheSong], so
+  /// radio prefetch and queue pre-cache don't duplicate work for the same song.
+  final Set<String> _inFlightPreCaches = {};
+
+  /// Overrides the cache root path in unit tests.
+  @visibleForTesting
+  void setCacheDirForTest(String? path) {
+    _cacheDirPath = path;
+  }
+
+  /// Maximum number of concurrent background cache downloads.
+  static const int maxConcurrentDownloads = 2;
+
+  int _runningDownloads = 0;
+  int _cancelGeneration = 0;
+
+  @visibleForTesting
+  Future<void> Function()? onCancelAllDownloads;
+  final Queue<Completer<void>> _downloadWaiters = Queue<Completer<void>>();
+
+  /// Runs [action] inside the bounded background-download semaphore.
+  @visibleForTesting
+  Future<T> runWithDownloadSlot<T>(Future<T> Function() action) async {
+    while (_runningDownloads >= maxConcurrentDownloads) {
+      final waiter = Completer<void>();
+      _downloadWaiters.add(waiter);
+      await waiter.future;
+    }
+    _runningDownloads++;
+    try {
+      return await action();
+    } finally {
+      _runningDownloads--;
+      if (_downloadWaiters.isNotEmpty) {
+        _downloadWaiters.removeFirst().complete();
+      }
+    }
+  }
 
   /// Initialize the cache root directory.
   Future<void> init() async {
@@ -129,14 +178,30 @@ class AudioCacheService {
 
   /// Whether a download is currently in progress for the given key.
   bool isCaching(SongSource source, String providerId) =>
-      _activeDownloads.containsKey(_makeKey(source, providerId));
+      _activeDownloads.containsKey(_makeKey(source, providerId)) ||
+      _reservedPaths.containsKey(_makeKey(source, providerId));
+
+  /// Reserves [path] while a progressive playback writes to it, so
+  /// [cacheStream] does not start a second writer on the same `.part` file.
+  void reservePlaybackPath(SongSource source, String providerId, String path) {
+    _reservedPaths[_makeKey(source, providerId)] = path;
+  }
+
+  /// Releases a reservation once progressive playback has stopped.
+  void releasePlaybackPath(SongSource source, String providerId) {
+    _reservedPaths.remove(_makeKey(source, providerId));
+  }
 
   /// Cache an audio stream for [source] + [providerId].
   ///
   /// Delegates to `providerRegistry.streamService(source)` to download the file.
   /// Deduplicates concurrent requests for the same key.
   /// Returns the cached [File] on success, or null on failure.
-  Future<File?> cacheStream(SongSource source, String providerId) async {
+  Future<File?> cacheStream(
+    SongSource source,
+    String providerId, {
+    void Function(Object error)? onError,
+  }) async {
     if (!settingsSignal.enablePreCaching.value) return null;
     await init();
     if (!settingsSignal.enablePreCaching.value) return null;
@@ -147,12 +212,14 @@ class AudioCacheService {
     final existing = getCachedPath(source, providerId);
     if (existing != null) return File(existing);
 
+    if (_reservedPaths.containsKey(key)) return null;
+
     // Already downloading
     if (_activeDownloads.containsKey(key)) {
       return _activeDownloads[key];
     }
 
-    final future = _downloadStream(source, providerId);
+    final future = _downloadStream(source, providerId, onError: onError);
     _activeDownloads[key] = future;
 
     try {
@@ -162,53 +229,83 @@ class AudioCacheService {
     }
   }
 
-  Future<File?> _downloadStream(SongSource source, String providerId) async {
-    try {
-      // Ensure source subdirectory exists.
-      final sourceDir = Directory(await _sourceDir(source));
-      if (!await sourceDir.exists()) {
-        await sourceDir.create(recursive: true);
-      }
-
-      // Delegate to the registered stream service for this provider.
-      final streamService = providerRegistry.streamService(source);
-      final outputBase = await _filePath(source, providerId);
-      if (!settingsSignal.enablePreCaching.value) return null;
-      debugPrint('AudioCache: Downloading $providerId via ${source.name}...');
-      final file = await streamService.downloadAudioToFile(
-        providerId,
-        outputBase,
-      );
-
-      if (file == null) {
-        debugPrint('AudioCache: download failed for $providerId');
-        return null;
-      }
-
-      final bytes = await file.length();
-      if (bytes < _minValidCacheBytes) {
-        debugPrint(
-          'AudioCache: wrote $bytes bytes for $providerId, treating as poison',
-        );
+  Future<File?> _downloadStream(
+    SongSource source,
+    String providerId, {
+    void Function(Object error)? onError,
+  }) {
+    final gen = _cancelGeneration;
+    final key = _makeKey(source, providerId);
+    return runWithDownloadSlot(() async {
         try {
-          await file.delete();
-        } catch (_) {}
-        return null;
-      }
+          if (gen != _cancelGeneration ||
+              !settingsSignal.enablePreCaching.value ||
+              _reservedPaths.containsKey(key)) {
+            return null;
+          }
+          final existing = getCachedPath(source, providerId);
+          if (existing != null) return File(existing);
 
-      debugPrint(
-        'AudioCache: ✓ Cached $providerId (${(bytes / 1024 / 1024).toStringAsFixed(2)} MB, '
-        '${streamService.lastStreamMimeType ?? "?"})',
-      );
-      return file;
-    } catch (e) {
-      debugPrint('AudioCache: Error caching $providerId: $e');
-      return null;
-    }
+          // Ensure source subdirectory exists.
+          final sourceDir = Directory(await _sourceDir(source));
+          if (!await sourceDir.exists()) {
+            await sourceDir.create(recursive: true);
+          }
+
+          // Delegate to the registered stream service for this provider.
+          final streamService = providerRegistry.streamService(source);
+          final outputBase = await _filePath(source, providerId);
+          if (!settingsSignal.enablePreCaching.value) return null;
+          debugPrint('AudioCache: Downloading $providerId via ${source.name}...');
+          final file = await streamService.downloadAudioToFile(
+            providerId,
+            outputBase,
+          );
+
+          if (file == null) {
+            debugPrint('AudioCache: download failed for $providerId');
+            onError?.call(Exception('download failed for $providerId'));
+            return null;
+          }
+
+          final bytes = await file.length();
+          if (bytes < _minValidCacheBytes) {
+            debugPrint(
+              'AudioCache: wrote $bytes bytes for $providerId, treating as poison',
+            );
+            try {
+              await file.delete();
+            } catch (_) {}
+            onError?.call(
+              Exception('poison cache for $providerId (${bytes}B)'),
+            );
+            return null;
+          }
+
+          debugPrint(
+            'AudioCache: ✓ Cached $providerId (${(bytes / 1024 / 1024).toStringAsFixed(2)} MB, '
+            '${streamService.lastStreamMimeType ?? "?"})',
+          );
+          return file;
+        } catch (e) {
+          debugPrint('AudioCache: Error caching $providerId: $e');
+          onError?.call(e);
+          return null;
+        }
+      });
   }
 
   /// Cancel all active downloads (e.g. on dispose).
-  void cancelAll() => _activeDownloads.clear();
+  void cancelAll() {
+    _cancelGeneration++;
+    _activeDownloads.clear();
+    _reservedPaths.clear();
+    _inFlightPreCaches.clear();
+    while (_downloadWaiters.isNotEmpty) {
+      _downloadWaiters.removeFirst().complete();
+    }
+    unawaited((onCancelAllDownloads ?? FoucaEngine.cancelAllDownloads)());
+  }
 
   /// Get all cached provider IDs for [source].
   Future<List<String>> getDownloadedIds(SongSource source) async {
@@ -217,11 +314,12 @@ class AudioCacheService {
     if (!await dir.exists()) return [];
 
     final List<String> ids = [];
+    const ext = '.audio';
     try {
       await for (final entity in dir.list()) {
-        if (entity is File && entity.path.endsWith('.audio')) {
-          final filename = entity.path.split('/').last;
-          ids.add(filename.substring(0, filename.length - 4));
+        if (entity is File && entity.path.endsWith(ext)) {
+          final filename = entity.uri.pathSegments.last;
+          ids.add(filename.substring(0, filename.length - ext.length));
         }
       }
     } catch (e) {
@@ -230,21 +328,125 @@ class AudioCacheService {
     return ids;
   }
 
-  /// Pre-fetch audio streams for upcoming songs. Only streaming songs with
-  /// a known provider id are processed; songs already cached or in-flight
-  /// are skipped. Uses [unawaited] internally so it never blocks the caller.
-  void prefetchRadioSongs(List<Song> songs, {int limit = 5}) {
+  /// Resolves the highest-priority streaming provider for a song (following
+  /// [AudioIntent.stream] so pre-caching warms what playback will use next)
+  /// and caches it. Handles Monochrome 404 re-matching with `excludeTidalIds`
+  /// and falls back to the next provider (e.g. YouTube Music) on failure.
+  Future<File?> preCacheSong({
+    required String id,
+    required String title,
+    required String artist,
+    required int durationMs,
+    ProviderPriorityService? priorityService,
+    TidalMatchService? matchService,
+  }) async {
+    if (!settingsSignal.enablePreCaching.value || !id.isStreaming) return null;
+    if (!_inFlightPreCaches.add(id)) return null;
+    try {
+      await init();
+      if (!settingsSignal.enablePreCaching.value) return null;
+      final priority = priorityService ?? providerPriorityService;
+      final matches = matchService ?? tidalMatchService;
+
+      if (await matches.localTwinFor(id) != null) return null;
+
+      final asset = await priority.firstForPreCache(
+        id,
+        title,
+        artist,
+        durationMs,
+      );
+      if (asset == null) return null;
+
+      final existing = getCachedPath(asset.source, asset.providerId);
+      if (existing != null) return File(existing);
+      if (isCaching(asset.source, asset.providerId)) return null;
+
+      Object? cacheError;
+      final file = await cacheStream(
+        asset.source,
+        asset.providerId,
+        onError: (e) => cacheError = e,
+      );
+      if (file != null || asset.source != SongSource.monochrome) {
+        return file;
+      }
+
+      if (cacheError is HifiException && (cacheError as HifiException).isNotFound) {
+        monochromeStreamService.playCache.invalidate(asset.providerId);
+        final fresh = await matches.resolve(
+          id,
+          title: title,
+          artist: artist,
+          durationMs: durationMs,
+          excludeTidalIds: {asset.providerId},
+        );
+        final freshId = fresh?.match.tidalId ?? '';
+        if (fresh != null &&
+            fresh.match.verdict != TidalVerdict.rejected &&
+            freshId.isNotEmpty &&
+            freshId != asset.providerId) {
+          final existingFresh = getCachedPath(SongSource.monochrome, freshId);
+          if (existingFresh != null) return File(existingFresh);
+          if (!isCaching(SongSource.monochrome, freshId)) {
+            Object? retryError;
+            final retried = await cacheStream(
+              SongSource.monochrome,
+              freshId,
+              onError: (e) => retryError = e,
+            );
+            if (retried != null) return retried;
+            if (retryError is HifiException &&
+                (retryError as HifiException).isNotFound) {
+              await matches.markUnavailable(id);
+            }
+          }
+        } else {
+          await matches.markUnavailable(id);
+        }
+      }
+
+      if (cacheError != null) {
+        final fallback = await priority.firstForPreCache(
+          id,
+          title,
+          artist,
+          durationMs,
+          exclude: const {SongSource.monochrome},
+        );
+        if (fallback == null) return null;
+        final existingFallback =
+            getCachedPath(fallback.source, fallback.providerId);
+        if (existingFallback != null) return File(existingFallback);
+        if (isCaching(fallback.source, fallback.providerId)) return null;
+        return await cacheStream(fallback.source, fallback.providerId);
+      }
+      return null;
+    } catch (e) {
+      debugPrint('AudioCache: pre-cache failed for $id: $e');
+      return null;
+    } finally {
+      _inFlightPreCaches.remove(id);
+    }
+  }
+
+  /// Pre-fetch audio streams for upcoming radio songs using the active
+  /// streaming priority order (Monochrome when prioritized, with YouTube
+  /// fallback). Uses [unawaited] internally so it never blocks the caller.
+  void prefetchRadioSongs(List<Song> songs, {int limit = 1}) {
     if (!settingsSignal.enablePreCaching.value) return;
-    int fetched = 0;
+    int queued = 0;
     for (final song in songs) {
-      if (fetched >= limit) break;
-      final source = song.path.streamingSource;
-      if (source == null) continue;
-      final providerId = song.path.streamingId;
-      if (getCachedPath(source, providerId) != null) continue;
-      if (isCaching(source, providerId)) continue;
-      unawaited(cacheStream(source, providerId));
-      fetched++;
+      if (queued >= limit) break;
+      if (!song.path.isStreaming) continue;
+      if (_inFlightPreCaches.contains(song.path)) continue;
+      unawaited(preCacheSong(
+        id: song.path,
+        title: song.title,
+        artist: song.artist,
+        durationMs: song.duration?.inMilliseconds ?? 0,
+      ));
+      queued++;
     }
   }
 }

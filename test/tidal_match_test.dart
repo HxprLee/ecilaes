@@ -30,15 +30,17 @@ import 'package:flutter_test/flutter_test.dart';
 class _Hifi extends HifiClient {
   _Hifi(this.answer) : super(instances: const ['https://hifi.example.test']);
 
-  final List<TidalSearchHit> Function(String query) answer;
+    final List<TidalSearchHit> Function(String query) answer;
 
   int calls = 0;
   Completer<void>? gate;
+  Object? error;
 
   @override
   Future<List<TidalSearchHit>> search(String query) async {
     calls++;
     await gate?.future;
+    if (error != null) throw error!;
     return answer(query);
   }
 }
@@ -349,6 +351,154 @@ void main() {
         manual: true,
       );
       expect(service.get('yt:x')?.expiresAt, isNull);
+    });
+
+    test('legacy numeric tidalId entries are expired while keeping local twins',
+        () async {
+      final dir = await _tempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final twin = File('${dir.path}/legacy.flac');
+      await twin.writeAsString('audio');
+
+      final futureExp =
+          DateTime.now().add(const Duration(days: 20)).toIso8601String();
+      final indexFile = File('${dir.path}/ecilaes_match_index.json');
+      await indexFile.writeAsString(jsonEncode({
+        'yt:num': {
+          'tidalId': 123456,
+          'verdict': 'confirmed',
+          'score': 1.0,
+          'title': 'Legacy Num',
+          'artist': 'Artist',
+          'durationMs': 180000,
+          'resolvedAt': DateTime.now().toIso8601String(),
+          'expiresAt': futureExp,
+          'downloadedPath': twin.path,
+          'manual': false,
+        },
+        'yt:strnum': {
+          'tidalId': '654321',
+          'verdict': 'confirmed',
+          'score': 1.0,
+          'title': 'Legacy Str Num',
+          'artist': 'Artist',
+          'durationMs': 180000,
+          'resolvedAt': DateTime.now().toIso8601String(),
+          'expiresAt': futureExp,
+          'downloadedPath': null,
+          'manual': false,
+        },
+      }));
+
+      final service = await _service(dir, _Hifi((_) => const []));
+      expect(service.get('yt:num'), isNull);
+      expect(service.get('yt:strnum'), isNull);
+      expect(await service.localTwinFor('yt:num'), twin.path);
+    });
+
+    test('markUnavailable persists a short-TTL rejection', () async {
+      final dir = await _tempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = await _service(dir, _Hifi((_) => [_good]));
+      await service.markUnavailable('yt:missing');
+      final entry = service.get('yt:missing');
+      expect(entry?.verdict, TidalVerdict.rejected);
+      expect(entry?.tidalId, isEmpty);
+      expect(entry?.expiresAt, isNotNull);
+    });
+
+    test('resolve with excludeTidalIds skips the failed hit and picks alternate',
+        () async {
+      final dir = await _tempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final bad = TidalSearchHit(
+        id: 'x:bad',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+      );
+      final alt = TidalSearchHit(
+        id: 'x:alt',
+        title: 'Bohemian Rhapsody (Remastered)',
+        artist: 'Queen',
+        durationMs: 354500,
+      );
+      final service = await _service(dir, _Hifi((_) => [bad, alt]));
+
+      final first = await service.resolve(
+        'yt:queen',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+      );
+      expect(first?.match.tidalId, 'x:bad');
+
+      final second = await service.resolve(
+        'yt:queen',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+        excludeTidalIds: const {'x:bad'},
+      );
+      expect(second?.match.tidalId, 'x:alt');
+      expect(service.get('yt:queen')?.tidalId, 'x:alt');
+    });
+
+    test('resolve with excludeTidalIds returns null without clobbering twin',
+        () async {
+      final dir = await _tempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final twin = File('${dir.path}/queen.flac');
+      await twin.writeAsString('audio');
+      final only = TidalSearchHit(
+        id: 'x:only',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+      );
+      final service = await _service(dir, _Hifi((_) => [only]));
+      service.seed({
+        'yt:queen': TidalMatch(
+          tidalId: 'x:only',
+          verdict: TidalVerdict.confirmed,
+          score: 1,
+          title: 'Bohemian Rhapsody',
+          artist: 'Queen',
+          durationMs: 354000,
+          resolvedAt: DateTime.now(),
+          expiresAt: DateTime.now().add(const Duration(days: 30)),
+          downloadedPath: twin.path,
+        ),
+      });
+
+      final res = await service.resolve(
+        'yt:queen',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+        excludeTidalIds: const {'x:only'},
+      );
+      expect(res, isNull);
+      expect(await service.localTwinFor('yt:queen'), twin.path);
+    });
+
+    test('a Conductor timeout is treated as no match, not a 7-day rejection',
+        () async {
+      final dir = await _tempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final hifi = _Hifi((_) => const [])..error =
+          const HifiException('https://conductor.monochrome.st timed out');
+      final service = await _service(dir, hifi);
+
+      final res = await service.resolve(
+        'yt:offline',
+        title: 'Bohemian Rhapsody',
+        artist: 'Queen',
+        durationMs: 354000,
+      );
+      expect(res, isNull);
+      expect(hifi.calls, 1);
+      expect(service.get('yt:offline'), isNull);
     });
   });
 }

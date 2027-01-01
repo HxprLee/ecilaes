@@ -38,17 +38,33 @@ class MonochromeSessionResolver implements HifiSessionResolver {
   MonochromeSessionResolver({
     Future<String?> Function()? challenge,
     MonochromeSessionService? service,
+    this.timeout = const Duration(seconds: 15),
   })  : _challenge = challenge,
         _service = service ?? monochromeSessionService;
 
   final Future<String?> Function()? _challenge;
   final MonochromeSessionService _service;
+  final Duration timeout;
+
+  Future<HifiSession?>? _inFlight;
 
   static const tokenScript =
-      "document.getElementsByName('cf-turnstile-response')[0]?.value ?? ''";
+      "(document.getElementsByName('cf-turnstile-response')[0]?.value || "
+      "(typeof window.turnstile !== 'undefined' && window.turnstile?.getResponse?.()) || '')";
 
   @override
-  Future<HifiSession?> resolve() async {
+  Future<HifiSession?> resolve() {
+    final existing = _inFlight;
+    if (existing != null) return existing;
+    final future = _resolveOnce();
+    _inFlight = future;
+    future.whenComplete(() {
+      if (identical(_inFlight, future)) _inFlight = null;
+    });
+    return future;
+  }
+
+  Future<HifiSession?> _resolveOnce() async {
     final token = await (_challenge ?? _challengeInWebView)();
     if (token == null || token.trim().isEmpty) return null;
     return _service.exchange(token);
@@ -56,22 +72,37 @@ class MonochromeSessionResolver implements HifiSessionResolver {
 
   Future<String?> _challengeInWebView() async {
     final controller = webViewPlatform.controller();
-    await controller.loadRequest(Uri.parse(monochromeChallengeUrl));
     final completer = Completer<String?>();
-    final timer = Timer.periodic(const Duration(milliseconds: 500), (t) async {
-      final value = await controller.runJavaScriptReturningResult(tokenScript);
-      final token = turnstileTokenFromJs(value);
-      if (token.isNotEmpty) {
-        t.cancel();
-        if (!completer.isCompleted) completer.complete(token);
-      }
-    });
-    return completer.future.timeout(
-      const Duration(minutes: 2),
-      onTimeout: () {
-        timer.cancel();
-        return null;
-      },
-    );
+    Timer? timer;
+    try {
+      await controller.loadRequest(Uri.parse(monochromeChallengeUrl));
+      timer = Timer.periodic(const Duration(milliseconds: 500), (t) async {
+        try {
+          final value =
+              await controller.runJavaScriptReturningResult(tokenScript);
+          final token = turnstileTokenFromJs(value);
+          if (token.isNotEmpty) {
+            t.cancel();
+            if (!completer.isCompleted) completer.complete(token);
+          }
+        } catch (_) {
+          // The page may still be loading or Turnstile not initialized yet.
+        }
+      });
+      return await completer.future.timeout(
+        timeout,
+        onTimeout: () {
+          timer?.cancel();
+          return null;
+        },
+      );
+    } catch (_) {
+      timer?.cancel();
+      return null;
+    } finally {
+      timer?.cancel();
+    }
   }
 }
+
+final monochromeSessionResolver = MonochromeSessionResolver();

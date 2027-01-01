@@ -35,6 +35,7 @@ pub mod innertube;
 pub mod innertube_auth;
 pub mod innertube_catalog;
 pub mod innertube_stream;
+pub mod loudness;
 pub mod metadata;
 pub mod stream;
 pub mod wsola;
