@@ -33,6 +33,8 @@ use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::{Client, Response, StatusCode};
+
 use crate::innertube::{InnerTube, StreamInfo};
 use crate::stream::{LoudnessMode, StreamBuffer};
 
@@ -49,11 +51,62 @@ const MAX_REFRESHES: usize = 3;
 /// How long a player request may take.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// How long a single chunk request may take.
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a connection may take to establish.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a transfer may go without receiving any bytes.
+///
+/// A whole-request timeout killed slow but steady FLAC downloads; this one
+/// only fires when the link actually stalls.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How many times one fragment is tried before the whole track fails.
 const SEGMENT_TRIES: usize = 3;
+
+/// The HTTP client used for progressive downloads.
+///
+/// `read_timeout` is the *per-read* idle timeout: each response read and
+/// `chunk()` call gets a fresh deadline, so a transfer that keeps moving
+/// never times out regardless of total file size.
+fn http_client() -> &'static Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_IDLE_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+/// Reads one chunk with a fresh idle deadline on every call.
+///
+/// `Err(())` means the transfer stalled or broke; `Ok(None)` is clean EOF.
+async fn next_chunk(response: &mut Response) -> Result<Option<Vec<u8>>, ()> {
+    let chunk = tokio::time::timeout(READ_IDLE_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| ())?;
+    match chunk {
+        Ok(Some(b)) => Ok(Some(b.to_vec())),
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// A fatal HTTP status that must not be retried, with its reason.
+fn fatal_status(status: StatusCode) -> Option<String> {
+    if matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::GONE
+    ) {
+        Some(format!("HTTP {}", status.as_u16()))
+    } else {
+        None
+    }
+}
 
 /// The prefix that marks a ReplayGain sidecar value.
 ///
@@ -105,7 +158,8 @@ pub fn spawn_download(
 /// The cache file is what the app reads on the next play, so the progressive
 /// path is only a transport change: the bytes on disk end up the same.
 pub struct CacheWriter {
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
+    part_path: std::path::PathBuf,
     /// Where the file is moved to once it is complete.
     ///
     /// The bytes land in a `.part` file first, so a half-written file is
@@ -125,6 +179,8 @@ pub struct CacheWriter {
     /// answer is gone and the tagless `.audio` file carries no bitrate of
     /// its own to read.
     bitrate_kbps: Option<u32>,
+    /// Whether this writer has already been finished or aborted.
+    done: bool,
 }
 
 impl CacheWriter {
@@ -133,13 +189,28 @@ impl CacheWriter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let part_path = path.with_extension("part");
+        // ponytail: unique .part name (pid+seq appended to full path) so
+        // parallel writers to same final_path never clobber; upgrading not
+        // needed - atomic rename makes last finisher win whole file.
+        static NEXT_PART_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_PART_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut os = path.as_os_str().to_os_string();
+        os.push(format!(".{}.{seq}.part", std::process::id()));
+        let part_path = std::path::PathBuf::from(os);
         Ok(Self {
-            writer: BufWriter::new(File::create(&part_path)?),
+            writer: Some(BufWriter::new(File::create(&part_path)?)),
+            part_path,
             final_path: path.to_path_buf(),
             loudness: None,
             bitrate_kbps: None,
+            done: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn part_path(&self) -> &std::path::Path {
+        &self.part_path
     }
 
     /// Remembers the loudness correction and how to read it.
@@ -153,14 +224,41 @@ impl CacheWriter {
     }
 
     fn write(&mut self, chunk: &[u8]) -> bool {
-        self.writer.write_all(chunk).is_ok()
+        let ok = match self.writer.as_mut() {
+            Some(w) => w.write_all(chunk).is_ok(),
+            None => false,
+        };
+        if !ok {
+            self.abort();
+            return false;
+        }
+        true
     }
 
     /// Moves the finished file into place.
+    ///
+    /// A failed flush aborts instead of renaming a truncated `.part` file.
     fn finish(&mut self) {
-        let _ = self.writer.flush();
-        let part_path = self.final_path.with_extension("part");
-        let _ = std::fs::rename(&part_path, &self.final_path);
+        if self.done {
+            return;
+        }
+        // Flush and drop handle before rename (Windows cannot rename open file).
+        let flushed = match self.writer.as_mut() {
+            Some(w) => w.flush().is_ok(),
+            None => false,
+        };
+        drop(self.writer.take());
+        if !flushed {
+            self.abort();
+            return;
+        }
+        self.done = true;
+        if std::fs::rename(&self.part_path, &self.final_path).is_err() {
+            let _ = std::fs::remove_file(&self.part_path);
+            if !self.final_path.exists() {
+                return;
+            }
+        }
         self.write_loudness_sidecar();
         self.write_bitrate_sidecar();
     }
@@ -209,8 +307,19 @@ impl CacheWriter {
     }
 
     /// Throws the half-written file away.
-    fn abort(&mut self) {        let part_path = self.final_path.with_extension("part");
-        let _ = std::fs::remove_file(part_path);
+    pub fn abort(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        drop(self.writer.take());
+        let _ = std::fs::remove_file(&self.part_path);
+    }
+}
+
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -280,6 +389,28 @@ fn total_from_content_range(value: &str) -> Option<u64> {
     value.rsplit('/').next()?.trim().parse::<u64>().ok()
 }
 
+/// Clamps a chunked `Range` end byte to `total - 1` when the total is known.
+fn clamped_range_end(at: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(t) if t > at => (at + DOWNLOAD_CHUNK - 1).min(t - 1),
+        _ => at + DOWNLOAD_CHUNK - 1,
+    }
+}
+
+/// Formats an actionable failure message for incomplete YouTube downloads.
+fn format_incomplete_error(
+    detail: Option<&str>,
+    client_name: &str,
+    at: u64,
+    total: Option<u64>,
+) -> String {
+    let detail = detail.unwrap_or("unknown error");
+    let total_str = total.map_or_else(|| "?".to_string(), |t| t.to_string());
+    format!(
+        "the download stopped before the track was complete ({detail}, client {client_name}, at {at}/{total_str})"
+    )
+}
+
 /// The whole song, a chunk at a time, into the buffer the decoder reads
 /// from.
 pub async fn download(
@@ -293,6 +424,7 @@ pub async fn download(
     let mut total: Option<u64> = None;
     let mut refreshes = 0;
     let mut stalls = 0;
+    let mut last_error: Option<String> = None;
 
     // This path always expects a total: it arrives with the first response.
     // Flagging it here (not when the size lands) keeps the decoder's wait
@@ -308,33 +440,62 @@ pub async fn download(
     }
 
     loop {
+        if buffer.cancelled() {
+            if let Some(writer) = cache.as_mut() {
+                writer.abort();
+            }
+            return;
+        }
         let mut fetched = None;
+        let mut needs_refresh = false;
+        let end = clamped_range_end(at, total);
         for attempt in 0..DOWNLOAD_TRIES {
+            if buffer.cancelled() {
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
             let mut request = inner_tube
                 .stream_client()
                 .get(&info.url)
-                .header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1))
-                .timeout(CHUNK_TIMEOUT);
+                .header("Range", format!("bytes={at}-{end}"));
             for (k, v) in &info.headers {
                 request = request.header(k, v);
             }
             match request.send().await {
                 Ok(r) if r.status().is_success() => {
                     fetched = Some(r);
+                    last_error = None;
                     break;
                 }
-                _ => {
+                Ok(r) => {
+                    let code = r.status();
+                    last_error = Some(format!("HTTP {}", code.as_u16()));
+                    if matches!(code, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                        needs_refresh = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                }
+                Err(e) => {
+                    last_error = Some(e.to_string());
                     tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                 }
             }
         }
 
         let Some(mut response) = fetched else {
-            // The link probably ran out, so a fresh one for the same format
-            // picks up where this stopped.
+            // The link probably ran out or was refused, so rotate visitorData
+            // when needed and pick up from `at` with a fresh link.
             if refreshes < MAX_REFRESHES {
                 refreshes += 1;
                 inner_tube.invalidate_stream(&video_id).await;
+                if needs_refresh {
+                    inner_tube
+                        .refresh_visitor_data(info.visitor_data.as_deref())
+                        .await;
+                }
                 let fresh = tokio::time::timeout(STREAM_TIMEOUT, inner_tube.stream(&video_id))
                     .await;
                 if let Ok(Ok(fresh)) = fresh {
@@ -346,7 +507,12 @@ pub async fn download(
                     }
                 }
             }
-            buffer.fail("the download stopped before the track was complete");
+            buffer.fail(format_incomplete_error(
+                last_error.as_deref(),
+                info.client_name,
+                at,
+                total,
+            ));
             if let Some(writer) = cache.as_mut() {
                 writer.abort();
             }
@@ -385,7 +551,6 @@ pub async fn download(
         }
 
         let before = at;
-        let mut cut = false;
         // A server that ignored the range sent the song from its start, so
         // what is already here is skipped.
         let mut skip = if response.status().as_u16() == 200 {
@@ -394,8 +559,15 @@ pub async fn download(
             0
         };
 
+        let mut eof = false;
         loop {
-            match response.chunk().await {
+            if buffer.cancelled() {
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
+            match next_chunk(&mut response).await {
                 Ok(Some(bytes)) => {
                     let fresh = &bytes[skip.min(bytes.len())..];
                     skip -= skip.min(bytes.len());
@@ -411,15 +583,15 @@ pub async fn download(
                         }
                     }
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    cut = true;
+                Ok(None) => {
+                    eof = true;
                     break;
                 }
+                Err(()) => break,
             }
         }
 
-        if total.is_none_or(|t| at >= t) && !cut {
+        if eof && total.is_none_or(|t| at >= t) {
             buffer.finish(true);
             if let Some(writer) = cache.as_mut() {
                 writer.finish();
@@ -440,12 +612,190 @@ pub async fn download(
     }
 }
 
+/// Downloads one direct URL (Conductor's signed FLAC link) into `buffer`,
+/// pushing bytes as they arrive so playback starts mid-download.
+///
+/// A dropped connection resumes with `Range: bytes={at}-`; a server that
+/// ignores the range and answers 200 is handled by skipping the first `at`
+/// bytes. A changed total or a fatal status stops immediately instead of
+/// splicing two different tracks together.
+pub async fn download_single_url(
+    url: String,
+    headers: Vec<(String, String)>,
+    buffer: Arc<StreamBuffer>,
+    mut cache: Option<CacheWriter>,
+    proxy_prefix: Option<String>,
+) {
+    let client = http_client();
+    let mut at = 0u64;
+    let mut total: Option<u64> = None;
+    let mut no_progress = 0usize;
+
+    loop {
+        if buffer.cancelled() {
+            if let Some(writer) = cache.as_mut() {
+                writer.abort();
+            }
+            return;
+        }
+
+        // A direct refusal is retried through the instance origin once.
+        let use_proxy = no_progress > 0 && proxy_prefix.is_some();
+        let target = match (&proxy_prefix, use_proxy) {
+            (Some(prefix), true) => format!("{prefix}{url}"),
+            _ => url.clone(),
+        };
+
+        let mut request = client
+            .get(&target)
+            .header("Range", format!("bytes={at}-"));
+        for (k, v) in &headers {
+            request = request.header(k, v);
+        }
+
+        let mut response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                no_progress += 1;
+                if no_progress >= DOWNLOAD_TRIES {
+                    buffer.fail(format!("the download stopped: {e}"));
+                    if let Some(writer) = cache.as_mut() {
+                        writer.abort();
+                    }
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(300 * no_progress as u64)).await;
+                continue;
+            }
+        };
+
+        if let Some(reason) = fatal_status(response.status()) {
+            buffer.fail(reason);
+            if let Some(writer) = cache.as_mut() {
+                writer.abort();
+            }
+            return;
+        }
+        if !response.status().is_success() {
+            no_progress += 1;
+            if no_progress >= DOWNLOAD_TRIES {
+                buffer.fail(format!("HTTP {}", response.status().as_u16()));
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300 * no_progress as u64)).await;
+            continue;
+        }
+
+        let is_range = response.status() == StatusCode::PARTIAL_CONTENT;
+        let range = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok());
+        let mut size = range.and_then(total_from_content_range);
+        let range_start = range.and_then(|v| {
+            v.split_whitespace()
+                .nth(1)
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+        if size.is_none() && at == 0 {
+            size = response.content_length();
+        }
+        if is_range && range_start != Some(at) {
+            // A range that starts elsewhere cannot be appended.
+            no_progress += 1;
+            if no_progress >= DOWNLOAD_TRIES {
+                buffer.fail("the server sent the wrong byte range");
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300 * no_progress as u64)).await;
+            continue;
+        }
+
+        match check_size(total, size) {
+            SizeVerdict::First(t) => {
+                total = Some(t);
+                buffer.set_total(t);
+            }
+            SizeVerdict::Changed => {
+                buffer.fail("the server started sending a different file");
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
+            SizeVerdict::Same => {}
+        }
+
+        let before = at;
+        // A 200 reply to a resume sends the whole file from byte 0.
+        let mut skip = if is_range { 0 } else { at as usize };
+
+        let mut eof = false;
+        loop {
+            if buffer.cancelled() {
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
+            match next_chunk(&mut response).await {
+                Ok(Some(bytes)) => {
+                    let fresh = &bytes[skip.min(bytes.len())..];
+                    skip -= skip.min(bytes.len());
+                    at += fresh.len() as u64;
+                    buffer.push(fresh);
+                    if let Some(writer) = cache.as_mut() {
+                        if !writer.write(fresh) {
+                            cache = None;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    eof = true;
+                    break;
+                }
+                Err(()) => break,
+            }
+        }
+
+        // Clean EOF or reaching the stated total finishes the download;
+        // a dropped connection resumes on the next iteration.
+        if eof && total.is_none_or(|t| at >= t) {
+            buffer.finish(true);
+            if let Some(writer) = cache.as_mut() {
+                writer.finish();
+            }
+            return;
+        }
+
+        no_progress = if at > before { 0 } else { no_progress + 1 };
+        if no_progress >= DOWNLOAD_TRIES {
+            buffer.fail("the download stopped making progress");
+            if let Some(writer) = cache.as_mut() {
+                writer.abort();
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300 * no_progress as u64)).await;
+    }
+}
+
 /// Fetches a list of media fragments, in order, into `buffer`.
 ///
 /// This is the DASH path: a manifest names many small files instead of one,
 /// so there is no single total to check and no link to refresh. Each fragment
 /// is fetched in turn and its bytes are pushed into the buffer (and the cache)
 /// as they arrive, so the decoder plays while the rest downloads.
+///
+/// A single URL is the whole track, so it takes the progressive path above
+/// instead of collecting the whole body before pushing any of it.
 ///
 /// `headers` are the manifest's request headers, and `proxy_prefix` is the
 /// instance origin: when a segment host refuses the direct request, the same
@@ -460,8 +810,23 @@ pub async fn fetch_segments(
     buffer: Arc<StreamBuffer>,
     mut cache: Option<CacheWriter>,
     proxy_prefix: Option<String>,
+    loudness: Option<(f64, LoudnessMode)>,
 ) {
-    let client = reqwest::Client::new();
+    if let Some(writer) = cache.as_mut() {
+        writer.set_loudness(loudness);
+    }
+    if urls.len() == 1 {
+        return download_single_url(
+            urls.into_iter().next().unwrap(),
+            headers,
+            buffer,
+            cache,
+            proxy_prefix,
+        )
+        .await;
+    }
+
+    let client = http_client();
     let mut written = 0u64;
 
     for (index, url) in urls.iter().enumerate() {
@@ -469,6 +834,12 @@ pub async fn fetch_segments(
         let mut fetched = false;
 
         for attempt in 0..SEGMENT_TRIES {
+            if buffer.cancelled() {
+                if let Some(writer) = cache.as_mut() {
+                    writer.abort();
+                }
+                return;
+            }
             // The first tries go direct; a refused host is retried through
             // the instance origin.
             let target = match (&proxy_prefix, attempt) {
@@ -476,7 +847,7 @@ pub async fn fetch_segments(
                 _ => url.clone(),
             };
 
-            let mut request = client.get(&target).timeout(CHUNK_TIMEOUT);
+            let mut request = client.get(&target);
             for (k, v) in &headers {
                 request = request.header(k, v);
             }
@@ -484,35 +855,22 @@ pub async fn fetch_segments(
             match request.send().await {
                 Ok(mut response) if response.status().is_success() => {
                     let expected = response.content_length();
-                    // A single URL is the whole track, so its range total is
-                    // the song's size: record it up front and the average
-                    // bitrate can be shown while it still downloads. A
-                    // fragment list's total is not the song's, so it is not
-                    // trusted there.
-                    if urls.len() == 1 {
-                        if let Some(total) = response
-                            .headers()
-                            .get("content-range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(total_from_content_range)
-                            .filter(|t| *t > 0)
-                        {
-                            buffer.set_total(total);
-                        }
-                    }
-                    // Collect the whole segment before writing any of it: a
-                    // retry after a mid-segment drop must not append the
-                    // same bytes twice.
                     let mut body = Vec::with_capacity(expected.unwrap_or(0) as usize);
-                    let mut failed = false;
+                    let mut eof = false;
                     loop {
-                        match response.chunk().await {
+                        if buffer.cancelled() {
+                            if let Some(writer) = cache.as_mut() {
+                                writer.abort();
+                            }
+                            return;
+                        }
+                        match next_chunk(&mut response).await {
                             Ok(Some(bytes)) => body.extend_from_slice(&bytes),
-                            Ok(None) => break,
-                            Err(_) => {
-                                failed = true;
+                            Ok(None) => {
+                                eof = true;
                                 break;
                             }
+                            Err(()) => break,
                         }
                     }
 
@@ -520,7 +878,7 @@ pub async fn fetch_segments(
                     // to arrive, and the segment has to carry something. A
                     // short read means the connection died mid-segment,
                     // which a retry can fix.
-                    if !failed && expected.is_none_or(|e| e == body.len() as u64) && !body.is_empty()
+                    if eof && expected.is_none_or(|e| e == body.len() as u64) && !body.is_empty()
                     {
                         written += body.len() as u64;
                         buffer.push(&body);
@@ -538,6 +896,17 @@ pub async fn fetch_segments(
                     last_status = Some("the audio segment stopped arriving".to_string());
                 }
                 Ok(response) => {
+                    if let Some(reason) = fatal_status(response.status()) {
+                        buffer.fail(format!(
+                            "segment {} of {} failed ({reason})",
+                            index + 1,
+                            urls.len()
+                        ));
+                        if let Some(writer) = cache.as_mut() {
+                            writer.abort();
+                        }
+                        return;
+                    }
                     last_status = Some(format!("HTTP {}", response.status()));
                 }
                 Err(e) => {
@@ -655,6 +1024,7 @@ mod tests {
             buffer,
             None,
             None,
+            None,
         ));
 
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -683,6 +1053,7 @@ mod tests {
             vec!["http://127.0.0.1:1/1".to_string(), "http://127.0.0.1:1/2".to_string()],
             Vec::new(),
             buffer,
+            None,
             None,
             None,
         ));
@@ -827,5 +1198,274 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Aborting a cache writer removes its `.part` file and leaves no final file.
+    #[test]
+    fn aborting_cache_writer_removes_part_file() {
+        let dir = std::env::temp_dir().join("fouca_cache_abort_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+
+        let mut writer = CacheWriter::create(&audio).expect("the writer should open");
+        let part = writer.part_path().to_path_buf();
+        assert!(writer.write(b"partial audio"));
+        assert!(part.exists(), ".part should exist while writing");
+
+        writer.abort();
+        assert!(!part.exists(), ".part must be removed on abort");
+        assert!(!audio.exists(), "final file must not exist on abort");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancelled single-URL download stops immediately and removes its `.part` file.
+    #[test]
+    fn cancelled_single_url_aborts_cache_without_network() {
+        let dir = std::env::temp_dir().join("fouca_single_url_cancel_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let buffer = StreamBuffer::new();
+        buffer.cancel();
+        let writer = CacheWriter::create(&audio).expect("the writer should open");
+        let part = writer.part_path().to_path_buf();
+
+        runtime.block_on(download_single_url(
+            "http://127.0.0.1:1/track.flac".to_string(),
+            Vec::new(),
+            Arc::clone(&buffer),
+            Some(writer),
+            None,
+        ));
+
+        assert!(!part.exists(), "cancelled download must delete .part");
+        assert!(!audio.exists(), "cancelled download must not publish final file");
+        assert!(!buffer.failed(), "cancellation is not a download failure");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A single-URL download resumes from the last received byte on a drop
+    /// and writes its loudness sidecar on completion.
+    #[test]
+    fn single_url_resumes_with_range_and_writes_loudness() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join("fouca_single_url_resume_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let saw_range = Arc::new(std::sync::Mutex::new(None::<String>));
+        let server_range = Arc::clone(&saw_range);
+
+        let payload = b"fLaC0123456789abcdefghij".to_vec();
+        let server_payload = payload.clone();
+        let total = payload.len();
+        let split = 8usize;
+
+        std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 2048];
+                let n = socket.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                server_hits.fetch_add(1, Ordering::Relaxed);
+                if attempt == 0 {
+                    // Send a partial body then drop the socket mid-transfer.
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total,
+                        total
+                    );
+                    let _ = socket.write_all(head.as_bytes());
+                    let _ = socket.write_all(&server_payload[..split]);
+                } else {
+                    let range_hdr = text
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .map(|l| l.to_string());
+                    *server_range.lock().unwrap() = range_hdr;
+                    let rest = &server_payload[split..];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        split,
+                        total - 1,
+                        total,
+                        rest.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes());
+                    let _ = socket.write_all(rest);
+                }
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let buffer = StreamBuffer::new();
+        buffer.expect_total();
+        let writer = CacheWriter::create(&audio).expect("the writer should open");
+
+        runtime.block_on(fetch_segments(
+            vec![format!("http://{addr}/track.flac")],
+            Vec::new(),
+            Arc::clone(&buffer),
+            Some(writer),
+            None,
+            Some((-4.25, LoudnessMode::ApplyReplayGain)),
+        ));
+
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let range = saw_range.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            range.to_ascii_lowercase().contains(&format!("bytes={split}-")),
+            "expected resume from byte {split}, got {range:?}"
+        );
+        assert!(!buffer.failed(), "resumed download should succeed");
+        assert_eq!(buffer.total_bytes(), Some(total as u64));
+        assert_eq!(std::fs::read(&audio).unwrap(), payload);
+        assert_eq!(
+            read_loudness_sidecar(&audio),
+            Some((-4.25, LoudnessMode::ApplyReplayGain))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fatal HTTP status (e.g. 403) fails immediately without retrying.
+    #[test]
+    fn single_url_fatal_status_does_not_retry() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req);
+                server_hits.fetch_add(1, Ordering::Relaxed);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let buffer = StreamBuffer::new();
+
+        runtime.block_on(download_single_url(
+            format!("http://{addr}/expired.flac"),
+            Vec::new(),
+            Arc::clone(&buffer),
+            None,
+            None,
+        ));
+
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "403 must not retry");
+        assert!(buffer.failed());
+        assert_eq!(buffer.error().as_deref(), Some("HTTP 403"));
+    }
+
+    #[test]
+    fn dropping_cache_writer_removes_part_file() {
+        let dir = std::env::temp_dir().join("fouca_cache_drop_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        let part;
+        {
+            let mut writer = CacheWriter::create(&audio).expect("the writer should open");
+            part = writer.part_path().to_path_buf();
+            assert!(writer.write(b"partial"));
+            assert!(part.exists());
+        }
+        assert!(!part.exists(), "Drop must remove .part");
+        assert!(!audio.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cache_writers_do_not_corrupt_final_file() {
+        let dir = std::env::temp_dir().join("fouca_cache_concurrent_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the temp dir should be writable");
+        let audio = dir.join("track.audio");
+        let payload_a = vec![b'A'; 8192];
+        let payload_b = vec![b'B'; 8192];
+        let mut wa = CacheWriter::create(&audio).expect("writer A");
+        let mut wb = CacheWriter::create(&audio).expect("writer B");
+        assert_ne!(wa.part_path(), wb.part_path());
+        assert!(wa.write(&payload_a));
+        assert!(wb.write(&payload_b));
+        wa.finish();
+        wb.finish();
+        let final_bytes = std::fs::read(&audio).expect("final file");
+        assert!(
+            final_bytes == payload_a || final_bytes == payload_b,
+            "final file must be one complete payload, got {} bytes head={:?}",
+            final_bytes.len(),
+            &final_bytes[..final_bytes.len().min(8)]
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "part"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .part should remain: {:?}", leftovers.iter().map(|e| e.path()).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamped_range_end_respects_known_total() {
+        assert_eq!(clamped_range_end(0, None), DOWNLOAD_CHUNK - 1);
+        assert_eq!(clamped_range_end(0, Some(500_000)), 499_999);
+        assert_eq!(
+            clamped_range_end(2_097_152, Some(2_393_707)),
+            2_393_706
+        );
+        assert_eq!(
+            clamped_range_end(0, Some(2_393_707)),
+            DOWNLOAD_CHUNK - 1
+        );
+    }
+
+    #[test]
+    fn format_incomplete_error_includes_detail_client_and_progress() {
+        let msg = format_incomplete_error(Some("HTTP 403"), "VISIONOS", 1_048_576, Some(2_393_707));
+        assert!(msg.contains("the download stopped before the track was complete"));
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("client VISIONOS"));
+        assert!(msg.contains("1048576/2393707"));
+
+        let unknown = format_incomplete_error(None, "IOS", 0, None);
+        assert!(unknown.contains("unknown error"));
+        assert!(unknown.contains("client IOS"));
+        assert!(unknown.contains("0/?"));
     }
 }

@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1800714940;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 755072239;
 
 // Section: executor
 
@@ -225,6 +225,7 @@ fn wire__crate__api__FoucaBridge_load_file_impl(
                 flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FoucaBridge>,
             >>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_known_lufs = <Option<f32>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, ()>((move || {
@@ -243,7 +244,11 @@ fn wire__crate__api__FoucaBridge_load_file_impl(
                     }
                     let api_that_guard = api_that_guard.unwrap();
                     let output_ok = Ok::<_, ()>({
-                        crate::api::FoucaBridge::load_file(&*api_that_guard, api_path);
+                        crate::api::FoucaBridge::load_file(
+                            &*api_that_guard,
+                            api_path,
+                            api_known_lufs,
+                        );
                     })?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -575,6 +580,7 @@ fn wire__crate__api__FoucaBridge_queue_next_impl(
                 flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FoucaBridge>,
             >>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_known_lufs = <Option<f32>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, ()>((move || {
@@ -593,7 +599,11 @@ fn wire__crate__api__FoucaBridge_queue_next_impl(
                     }
                     let api_that_guard = api_that_guard.unwrap();
                     let output_ok = Ok::<_, ()>({
-                        crate::api::FoucaBridge::queue_next(&*api_that_guard, api_path);
+                        crate::api::FoucaBridge::queue_next(
+                            &*api_that_guard,
+                            api_path,
+                            api_known_lufs,
+                        );
                     })?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -920,6 +930,63 @@ fn wire__crate__api__FoucaBridge_set_speed_impl(
         },
     )
 }
+fn wire__crate__api__FoucaBridge_set_track_loudness_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "FoucaBridge_set_track_loudness",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FoucaBridge>,
+            >>::sse_decode(&mut deserializer);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            let api_lufs = <f32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::FoucaBridge::set_track_loudness(
+                            &*api_that_guard,
+                            api_path,
+                            api_lufs,
+                        );
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__FoucaBridge_set_volume_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1121,6 +1188,75 @@ fn wire__crate__api__FoucaBridge_stop_impl(
         },
     )
 }
+fn wire__crate__api__cancel_all_downloads_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cancel_all_downloads",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::cancel_all_downloads();
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__cancel_stream_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cancel_stream",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_handle = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::cancel_stream(api_handle);
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__detect_file_type_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1300,6 +1436,41 @@ fn wire__crate__api__engine_stats_default_impl(
                     let output_ok = Ok::<_, ()>(crate::api::EngineStats::default())?;
                     std::result::Result::Ok(output_ok)
                 })())
+            }
+        },
+    )
+}
+fn wire__crate__api__measure_file_lufs_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "measure_file_lufs",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::measure_file_lufs(api_path)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
             }
         },
     )
@@ -1532,6 +1703,8 @@ impl SseDecode for crate::api::DspSettings {
         let mut var_pitchCents = <f32>::sse_decode(deserializer);
         let mut var_syncPitch = <bool>::sse_decode(deserializer);
         let mut var_dseeEnabled = <bool>::sse_decode(deserializer);
+        let mut var_normalizationEnabled = <bool>::sse_decode(deserializer);
+        let mut var_targetLufs = <f32>::sse_decode(deserializer);
         return crate::api::DspSettings {
             volume: var_volume,
             gain_db: var_gainDb,
@@ -1546,6 +1719,8 @@ impl SseDecode for crate::api::DspSettings {
             pitch_cents: var_pitchCents,
             sync_pitch: var_syncPitch,
             dsee_enabled: var_dseeEnabled,
+            normalization_enabled: var_normalizationEnabled,
+            target_lufs: var_targetLufs,
         };
     }
 }
@@ -1958,19 +2133,25 @@ fn pde_ffi_dispatcher_primary_impl(
             data_len,
         ),
         17 => wire__crate__api__FoucaBridge_set_speed_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__FoucaBridge_set_volume_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__FoucaBridge_stats_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__FoucaBridge_status_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__FoucaBridge_stop_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__detect_file_type_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__download_to_file_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__download_urls_to_file_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__dsp_settings_default_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__engine_stats_default_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__open_progressive_stream_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__open_progressive_urls_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__read_cover_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__read_tags_impl(port, ptr, rust_vec_len, data_len),
+        18 => {
+            wire__crate__api__FoucaBridge_set_track_loudness_impl(port, ptr, rust_vec_len, data_len)
+        }
+        19 => wire__crate__api__FoucaBridge_set_volume_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__FoucaBridge_stats_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__FoucaBridge_status_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__FoucaBridge_stop_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__cancel_all_downloads_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__cancel_stream_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__detect_file_type_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__download_to_file_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__download_urls_to_file_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__dsp_settings_default_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__engine_stats_default_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__measure_file_lufs_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__open_progressive_stream_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__open_progressive_urls_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__read_cover_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__read_tags_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2021,6 +2202,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::DspSettings {
             self.pitch_cents.into_into_dart().into_dart(),
             self.sync_pitch.into_into_dart().into_dart(),
             self.dsee_enabled.into_into_dart().into_dart(),
+            self.normalization_enabled.into_into_dart().into_dart(),
+            self.target_lufs.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2223,6 +2406,8 @@ impl SseEncode for crate::api::DspSettings {
         <f32>::sse_encode(self.pitch_cents, serializer);
         <bool>::sse_encode(self.sync_pitch, serializer);
         <bool>::sse_encode(self.dsee_enabled, serializer);
+        <bool>::sse_encode(self.normalization_enabled, serializer);
+        <f32>::sse_encode(self.target_lufs, serializer);
     }
 }
 

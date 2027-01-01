@@ -63,11 +63,9 @@ class PlaybackSection extends StatelessWidget {
                               showLeading: false,
                               trailing: Switch(
                                 value: settingsSignal.audioNormalization.value,
-                                onChanged: (value) {
-                                  settingsSignal.updateAudioNormalization(value);
-                                  audioSignal.audioHandler
-                                      .setNormalizationEnabled(value);
-                                },
+                                // The DSP effect in audioSignal pushes the
+                                // new value to the engine.
+                                onChanged: settingsSignal.updateAudioNormalization,
                                 activeThumbColor: Theme.of(context).colorScheme.secondary,
                               ),
                             );
@@ -91,10 +89,7 @@ class PlaybackSection extends StatelessWidget {
                                     step: 1.0,
                                     formatValue: (v) => v.toStringAsFixed(0),
                                     parseValue: (s) => double.tryParse(s),
-                                    onChanged: (value) {
-                                      settingsSignal.updateNormalizationTargetLufs(value);
-                                      audioSignal.audioHandler.setNormalizationTargetLufs(value);
-                                    },
+                                    onChanged: settingsSignal.updateNormalizationTargetLufs,
                                   ),
                                 ),
                               ],

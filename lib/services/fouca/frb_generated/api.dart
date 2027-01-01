@@ -12,7 +12,8 @@ import 'stream.dart';
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `network_runtime`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `DownloadRegistration`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `drop`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 /// Opens a progressive YouTube stream and returns its handle.
 ///
@@ -77,6 +78,17 @@ Future<void> downloadUrlsToFile({
   proxyPrefix: proxyPrefix,
 );
 
+/// Cancels a progressive stream and removes its handle from the registry.
+Future<void> cancelStream({required BigInt handle}) =>
+    FoucaCore.instance.api.crateApiCancelStream(handle: handle);
+
+/// Cancels all in-flight background file downloads.
+Future<void> cancelAllDownloads() => FoucaCore.instance.api.crateApiCancelAllDownloads();
+
+/// Measures a file's full-track integrated LUFS without running the DSP.
+Future<double?> measureFileLufs({required String path}) =>
+    FoucaCore.instance.api.crateApiMeasureFileLufs(path: path);
+
 /// Reads tags from `path`. Returns `None` when the file has no tags.
 Future<TagInfo?> readTags({required String path}) =>
     FoucaCore.instance.api.crateApiReadTags(path: path);
@@ -101,7 +113,7 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   Future<BigInt> durationMs();
 
   /// Loads a file and starts decoding it.
-  Future<void> loadFile({required String path});
+  Future<void> loadFile({required String path, double? knownLufs});
 
   /// Plays a progressive stream by its handle.
   Future<void> loadStream({required BigInt handle});
@@ -135,7 +147,7 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   ///
   /// The engine crossfades into it, so the file has to be readable when
   /// the current track runs out.
-  Future<void> queueNext({required String path});
+  Future<void> queueNext({required String path, double? knownLufs});
 
   /// Seeks to `position_ms`.
   Future<void> seek({required BigInt positionMs});
@@ -170,6 +182,9 @@ abstract class FoucaBridge implements RustOpaqueInterface {
   /// Sets the playback speed.
   Future<void> setSpeed({required double speed});
 
+  /// Upgrades a loaded or queued file's loudness after a full-track scan.
+  Future<void> setTrackLoudness({required String path, required double lufs});
+
   /// Sets the master volume.
   Future<void> setVolume({required double volume});
 
@@ -202,6 +217,12 @@ class DspSettings {
   final bool syncPitch;
   final bool dseeEnabled;
 
+  /// Whether per-track loudness normalization is on.
+  final bool normalizationEnabled;
+
+  /// The loudness normalization aims for, in LUFS.
+  final double targetLufs;
+
   const DspSettings({
     required this.volume,
     required this.gainDb,
@@ -216,6 +237,8 @@ class DspSettings {
     required this.pitchCents,
     required this.syncPitch,
     required this.dseeEnabled,
+    required this.normalizationEnabled,
+    required this.targetLufs,
   });
 
   static Future<DspSettings> default_() => FoucaCore.instance.api.crateApiDspSettingsDefault();
@@ -234,7 +257,9 @@ class DspSettings {
       speed.hashCode ^
       pitchCents.hashCode ^
       syncPitch.hashCode ^
-      dseeEnabled.hashCode;
+      dseeEnabled.hashCode ^
+      normalizationEnabled.hashCode ^
+      targetLufs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -253,7 +278,9 @@ class DspSettings {
           speed == other.speed &&
           pitchCents == other.pitchCents &&
           syncPitch == other.syncPitch &&
-          dseeEnabled == other.dseeEnabled;
+          dseeEnabled == other.dseeEnabled &&
+          normalizationEnabled == other.normalizationEnabled &&
+          targetLufs == other.targetLufs;
 }
 
 /// A snapshot of how the engine is playing.

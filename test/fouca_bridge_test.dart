@@ -27,6 +27,8 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:ecilaes/services/fouca/fouca_engine.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -218,7 +220,8 @@ void main() {
     }
 
     // The EQ gains are padded to the ten bands the engine expects, so a
-    // short list must not throw.
+    // short list must not throw, and the normalization fields must reach
+    // the bridge without error.
     await engine.setDspSettings(
       const DspSettings(
         eqEnabled: true,
@@ -226,6 +229,8 @@ void main() {
         eqPreampDb: 1.5,
         reverbEnabled: true,
         reverbMix: 0.4,
+        normalizationEnabled: true,
+        targetLufs: -18.0,
       ),
     );
 
@@ -255,5 +260,63 @@ void main() {
       isNotEmpty,
       reason: 'the failure must carry a reason',
     );
+  });
+
+  test('measureFileLufs scans a WAV file and setTrackLoudness accepts it', () async {
+    if (!_hasNativeLibrary) {
+      markTestSkipped('native library not built');
+      return;
+    }
+
+    final dir = await Directory.systemTemp.createTemp('fouca_lufs_bridge_');
+    final wav = File('${dir.path}/tone.wav');
+    try {
+      const sampleRate = 48000;
+      const secs = 2;
+      const frames = sampleRate * secs;
+      const dataLen = frames * 4;
+      final amp = math.pow(10.0, -14.0 / 20.0).toDouble();
+      final bd = ByteData(44 + dataLen);
+      void writeAscii(int offset, String s) {
+        for (var i = 0; i < s.length; i++) {
+          bd.setUint8(offset + i, s.codeUnitAt(i));
+        }
+      }
+
+      writeAscii(0, 'RIFF');
+      bd.setUint32(4, 36 + dataLen, Endian.little);
+      writeAscii(8, 'WAVEfmt ');
+      bd.setUint32(16, 16, Endian.little);
+      bd.setUint16(20, 1, Endian.little);
+      bd.setUint16(22, 2, Endian.little);
+      bd.setUint32(24, sampleRate, Endian.little);
+      bd.setUint32(28, sampleRate * 4, Endian.little);
+      bd.setUint16(32, 4, Endian.little);
+      bd.setUint16(34, 16, Endian.little);
+      writeAscii(36, 'data');
+      bd.setUint32(40, dataLen, Endian.little);
+      for (var i = 0; i < frames; i++) {
+        final v = amp * math.sin(2.0 * math.pi * 1000.0 * i / sampleRate);
+        final s = (v * 32767.0).round().clamp(-32768, 32767);
+        bd.setInt16(44 + i * 4, s, Endian.little);
+        bd.setInt16(44 + i * 4 + 2, s, Endian.little);
+      }
+      await wav.writeAsBytes(bd.buffer.asUint8List());
+
+      final lufs = await FoucaEngine.measureFileLufs(wav.path);
+      expect(lufs, isNotNull);
+      expect(lufs!, closeTo(-14.0, 0.25));
+
+      final engine = await FoucaEngine.create();
+      if (engine != null) {
+        await engine.setFile(wav.path, knownLufs: lufs);
+        await engine.setTrackLoudness(wav.path, lufs);
+        await engine.dispose();
+      }
+    } finally {
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    }
   });
 }

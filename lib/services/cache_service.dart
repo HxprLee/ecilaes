@@ -17,6 +17,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'loudness_cache_service.dart';
 import 'song_cache.dart';
 
 class CacheStats {
@@ -79,6 +80,8 @@ class CacheService {
     return CacheStats(sizeBytes: 0, fileCount: 0);
   }
 
+  Future<CacheStats> getLoudnessStats() => loudnessCacheService.getStats();
+
   Future<CacheStats> getYtDataStats() async {
     final cacheDir = await SongCache.cacheDir;
     return getDirectoryStats('$cacheDir/yt_cache');
@@ -134,6 +137,8 @@ class CacheService {
     }
   }
 
+  Future<void> clearLoudnessCache() => loudnessCacheService.clear();
+
   Future<void> clearYtData() async {
     final cacheDir = await SongCache.cacheDir;
     await clearDirectory('$cacheDir/yt_cache');
@@ -154,6 +159,7 @@ class CacheService {
     await clearArtistArt();
     await clearLyrics();
     await clearMetadata();
+    await clearLoudnessCache();
     await clearAudioCache();
     await clearYtData();
   }

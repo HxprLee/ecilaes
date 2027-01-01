@@ -90,6 +90,16 @@ class DspSettings {
   /// Whether the high-frequency restoration (DSEE HX) stage runs.
   final bool dseeEnabled;
 
+  /// Whether per-track loudness normalization is on.
+  ///
+  /// The engine measures (or looks up) each track's integrated loudness
+  /// and brings it to [targetLufs]. Off, it only applies the provider's
+  /// own level correction.
+  final bool normalizationEnabled;
+
+  /// The loudness normalization aims for, in LUFS.
+  final double targetLufs;
+
   const DspSettings({
     this.volume = 1.0,
     this.gainDb = 0.0,
@@ -104,6 +114,8 @@ class DspSettings {
     this.pitchCents = 0.0,
     this.syncPitch = true,
     this.dseeEnabled = false,
+    this.normalizationEnabled = false,
+    this.targetLufs = -14.0,
   });
 }
 
@@ -302,6 +314,8 @@ class FoucaEngineStats {
         pitchCents: stats.dsp.pitchCents,
         syncPitch: stats.dsp.syncPitch,
         dseeEnabled: stats.dsp.dseeEnabled,
+        normalizationEnabled: stats.dsp.normalizationEnabled,
+        targetLufs: stats.dsp.targetLufs,
       ),
     );
   }
@@ -522,10 +536,34 @@ class FoucaEngine {
     );
   }
 
+  /// Cancels a progressive stream and removes its Rust handle.
+  /// Safe no-op when bridge not initialized (headless tests).
+  static Future<void> cancelStream(int handle) async {
+    if (!_bridgeInitialized) return;
+    await api.cancelStream(handle: BigInt.from(handle));
+  }
+
+  /// Cancels all in-flight background file downloads.
+  /// Safe no-op when bridge not initialized.
+  static Future<void> cancelAllDownloads() async {
+    if (!_bridgeInitialized) return;
+    await api.cancelAllDownloads();
+  }
+
   /// Loads a file and starts decoding it.
-  Future<void> setFile(String path) async {
+  ///
+  /// [knownLufs] is a cached full-track integrated LUFS; when present the
+  /// normalizer applies the exact gain from sample 0 without metering.
+  Future<void> setFile(String path, {double? knownLufs}) async {
     if (_disposed) return;
-    await _bridge.loadFile(path: path);
+    await _bridge.loadFile(path: path, knownLufs: knownLufs);
+  }
+
+  /// Upgrades the loudness of a loaded or queued file after a background
+  /// full-track scan. The normalizer slews to the new gain smoothly.
+  Future<void> setTrackLoudness(String path, double lufs) async {
+    if (_disposed) return;
+    await _bridge.setTrackLoudness(path: path, lufs: lufs);
   }
 
   /// Starts or resumes playback.
@@ -603,6 +641,8 @@ class FoucaEngine {
     double pitchCents = 0.0,
     bool syncPitch = true,
     bool dseeEnabled = false,
+    bool normalizationEnabled = false,
+    double targetLufs = -14.0,
   }) async {
     if (_disposed) return;
 
@@ -626,6 +666,8 @@ class FoucaEngine {
         pitchCents: pitchCents,
         syncPitch: syncPitch,
         dseeEnabled: dseeEnabled,
+        normalizationEnabled: normalizationEnabled,
+        targetLufs: targetLufs,
       ),
     );
   }
@@ -645,6 +687,8 @@ class FoucaEngine {
     pitchCents: settings.pitchCents,
     syncPitch: settings.syncPitch,
     dseeEnabled: settings.dseeEnabled,
+    normalizationEnabled: settings.normalizationEnabled,
+    targetLufs: settings.targetLufs,
   );
 
   /// Sets the crossfade length for the transition into the next track.
@@ -669,9 +713,23 @@ class FoucaEngine {
   ///
   /// The engine crossfades into it, so it has to be ready before the
   /// current track runs out.
-  Future<void> queueNext(String path) async {
+  Future<void> queueNext(String path, {double? knownLufs}) async {
     if (_disposed) return;
-    await _bridge.queueNext(path: path);
+    await _bridge.queueNext(path: path, knownLufs: knownLufs);
+  }
+
+  /// Measures a file's full-track integrated LUFS without running the DSP.
+  ///
+  /// Returns null when the native library is unavailable or the file is
+  /// silent/unreadable.
+  static Future<double?> measureFileLufs(String path) async {
+    if (!await _ensureBridgeInitialized()) return null;
+    try {
+      return await api.measureFileLufs(path: path);
+    } catch (e) {
+      debugPrint('Fouca: measureFileLufs failed for $path: $e');
+      return null;
+    }
   }
 
 

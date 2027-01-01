@@ -32,6 +32,7 @@ pub mod dsee;
 pub mod dsp;
 pub mod download;
 pub mod innertube;
+pub mod loudness;
 pub mod metadata;
 pub mod stream;
 pub mod wsola;

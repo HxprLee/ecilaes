@@ -604,7 +604,10 @@ class AudioSignal {
         );
       }),
     );
-    // The DSP settings (EQ, reverb) go straight to the engine.
+    // The DSP settings (EQ, reverb, DSEE, loudness normalization) go
+    // straight to the engine. The normalization toggle and target are
+    // read here too, so a change (or the restored value after
+    // `loadSettings`) reaches the engine without a manual push.
     _effectDisposals.add(
       effect(() {
         // Every parameter is read, so the effect re-runs when any of them
@@ -617,6 +620,8 @@ class AudioSignal {
         settingsSignal.reverbRoomSize.value;
         settingsSignal.reverbDamping.value;
         settingsSignal.dseeHxEnabled.value;
+        settingsSignal.audioNormalization.value;
+        settingsSignal.normalizationTargetLufs.value;
         audioHandler.pushDspSettings();
       }),
     );
@@ -1325,7 +1330,7 @@ class AudioSignal {
 
     radioPrefetchBatch.addAll(songs);
     ytRadioSongs.addAll(songs);
-    audioCacheService.prefetchRadioSongs(songs, limit: 5);
+    audioCacheService.prefetchRadioSongs(songs, limit: 1);
 
     // Add the batch to the queue in one operation.
     await _addRadioBatch(songs);
@@ -1374,7 +1379,7 @@ class AudioSignal {
     if (songs.isEmpty) return;
     radioPrefetchBatch.addAll(songs);
     ytRadioSongs.addAll(songs);
-    audioCacheService.prefetchRadioSongs(songs, limit: 5);
+    audioCacheService.prefetchRadioSongs(songs, limit: 1);
   }
 
   /// Stop radio mode — no more auto-filling will occur.
