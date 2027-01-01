@@ -1,4 +1,6 @@
 # Miscellaneous
+.cursor/plans/
+docs/
 *.class
 *.log
 *.pyc
